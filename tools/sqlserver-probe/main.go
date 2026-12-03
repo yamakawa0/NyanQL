@@ -27,10 +27,46 @@ const (
 )
 
 func main() {
-	if err := run(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	err := run(ctx)
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		err = errors.New("試験全体で時間切れ")
+	}
+	cancel()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+type probeDialer struct {
+	probeCtx context.Context
+	host     string
+}
+
+// HostDialerを実装し、DNSの名前解決もDialContextの期限内で行う。
+func (d probeDialer) HostName() string { return d.host }
+
+func (d probeDialer) DialContext(dialCtx context.Context, network, addr string) (net.Conn, error) {
+	deadline, _ := d.probeCtx.Deadline()
+	dialer := net.Dialer{Deadline: deadline, KeepAlive: 30 * time.Second}
+	conn, err := dialer.DialContext(dialCtx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	// dialCtxは接続完了時にドライバが取り消す。ソケットの寿命には試験全体の期限を使う。
+	stop := context.AfterFunc(d.probeCtx, func() { conn.Close() })
+	return &probeConn{Conn: conn, stop: stop}, nil
+}
+
+type probeConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *probeConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
 }
 
 func connectionURL() (string, error) {
@@ -85,19 +121,19 @@ func dbError(step string, err error) error {
 	}
 }
 
-func run() error {
+func run(ctx context.Context) error {
 	dsn, err := connectionURL()
 	if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlserver", dsn)
+	connector, err := mssql.NewConnector(dsn)
 	if err != nil {
 		return dbError("接続設定の読込", err)
 	}
+	connector.Dialer = probeDialer{probeCtx: ctx, host: os.Getenv("NYANQL_PROBE_HOST")}
+	db := sql.OpenDB(connector)
 	defer db.Close()
 	db.SetMaxOpenConns(2)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	writer, err := db.Conn(ctx)
 	if err != nil {
 		return dbError("接続", err)
