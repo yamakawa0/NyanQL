@@ -42,6 +42,8 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/parser"
 	"github.com/gorilla/websocket"
 	"github.com/mattn/go-sqlite3"
 	mssql "github.com/microsoft/go-mssqldb"
@@ -16847,6 +16849,7 @@ type r06Connector struct {
 	meta            []r06Meta
 	extra           [][]driver.Value
 	metaCalls       int
+	execCalls       int
 	query           string
 	calls           int
 	args            []driver.NamedValue
@@ -16870,6 +16873,10 @@ type r06Conn struct {
 
 func (c *r06Conn) CheckNamedValue(v *driver.NamedValue) error {
 	return new(mssql.Conn).CheckNamedValue(v)
+}
+func (c *r06Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	c.probe.execCalls++
+	return c.SQLiteConn.ExecContext(ctx, q, args)
 }
 func (c *r06Conn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	c.probe.calls++
@@ -17289,7 +17296,8 @@ func TestR06JSONAcrossRoutes(t *testing.T) {
 	}
 }
 
-func TestR06PreciseAPIExample(t *testing.T) {
+func setupR06PreciseExample(t *testing.T) (*r06Connector, *APIConfigSnapshot) {
+	t.Helper()
 	resetJavascriptInclude(t)
 	prev, kind := db, dbType
 	c := &r06Connector{columns: []string{"id", "amount"}, meta: []r06Meta{{name: "BIGINT"}, {"DECIMAL", 38, 18, true}}, row: []driver.Value{int64(math.MaxInt64), []byte(r06WideDecimal)}}
@@ -17304,13 +17312,48 @@ func TestR06PreciseAPIExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"precise": {SQL: []string{file}, ParamCheck: check}}, "", [32]byte{})
+	root, err := filepath.Abs("api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, newAPIConfigSnapshot(map[string]APIConfig{"precise": {SQL: []string{file}, ParamCheck: check}}, root, [32]byte{})
+}
+
+// ドライバは入力にかかわらず同じ1行を返す。実際のバインド引数を別に検査する。
+func r06PreciseExampleBody(ok bool) map[string]any {
+	if !ok {
+		return map[string]any{"success": false, "status": float64(400), "error": "id または amount の書式・範囲が不正です"}
+	}
+	return map[string]any{"success": true, "status": float64(200), "result": []any{map[string]any{"id": "9223372036854775807", "amount": r06WideDecimal}}}
+}
+
+func assertR06PreciseExampleSQL(t *testing.T, c *r06Connector, before int, id, amount any, ok bool) {
+	t.Helper()
+	wantCalls := 0
+	if ok {
+		wantCalls = 1
+	}
+	if c.calls-before != wantCalls || c.execCalls != 0 {
+		t.Fatalf("対象SQLのQuery回数=%d（期待%d） Exec回数=%d", c.calls-before, wantCalls, c.execCalls)
+	}
+	if !ok {
+		return
+	}
+	const bound = "SELECT CAST(@p1 AS BIGINT) AS id, CAST(@p2 AS DECIMAL(38,18)) AS amount;"
+	want := []driver.NamedValue{{Ordinal: 1, Value: id}, {Ordinal: 2, Value: amount}}
+	if strings.Join(strings.Fields(c.query), " ") != bound || !reflect.DeepEqual(c.args, want) {
+		t.Fatalf("生成SQLまたは引数の型・値・順序が不一致 SQL=%s 引数=%#v", c.query, c.args)
+	}
+}
+
+func TestR06PreciseAPIExample(t *testing.T) {
+	c, snapshot := setupR06PreciseExample(t)
 	for _, tc := range []struct {
 		id, amount any
 		ok         bool
 	}{
 		{"9223372036854775807", r06WideDecimal, true}, {"-9223372036854775808", "-99999999999999999999.999999999999999999", true}, {"0", "0", true}, {"0", "1.2", true},
-		{"9223372036854775808", "0", false}, {"-9223372036854775809", "0", false}, {1, "0", false}, {"1", 0.1, false}, {"1e3", "0", false}, {"0", "123456789012345678901", false}, {"0", "0.1234567890123456789", false}, {"0", "+1", false}, {"01", "0", false}, {"0", " 0", false}, {"1\n", "0", false}, {"0", "0\n", false}, {nil, "0", false},
+		{"9223372036854775808", "1.2", false}, {int64(9007199254740993), "1.2", false}, {"-9223372036854775809", "0", false}, {1, "0", false}, {"1", 0.1, false}, {"1e3", "0", false}, {"0", "123456789012345678901", false}, {"0", "0.1234567890123456789", false}, {"0", "+1", false}, {"01", "0", false}, {"0", " 0", false}, {"1\n", "0", false}, {"0", "0\n", false}, {nil, "0", false},
 	} {
 		before := c.calls
 		body, err := json.Marshal(map[string]any{"id": tc.id, "amount": tc.amount})
@@ -17321,13 +17364,11 @@ func TestR06PreciseAPIExample(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handleRequestWithSnapshot(snapshot, rec, req)
-		if tc.ok {
-			if rec.Code != 200 || c.calls != before+1 || len(c.args) != 2 || c.args[0].Value != tc.id || c.args[1].Value != tc.amount || !strings.Contains(c.query, "CAST(@p2 AS DECIMAL(38,18))") {
-				t.Fatalf("正常入力の引数検証 %v %v %s", tc, c.args, rec.Body.String())
-			}
-		} else if rec.Code != 400 || c.calls != before {
-			t.Fatalf("不正入力 %v HTTP=%d DB呼出し=%d", tc, rec.Code, c.calls-before)
+		want := r06PreciseExampleBody(tc.ok)
+		if rec.Code != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, rec.Body.Bytes()), want) {
+			t.Fatalf("HTTPステータスまたは本文が不一致 %d %s", rec.Code, rec.Body.String())
 		}
+		assertR06PreciseExampleSQL(t, c, before, tc.id, tc.amount, tc.ok)
 	}
 }
 
@@ -17424,4 +17465,152 @@ func TestR06ColumnMetadataPanicRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestR06PreciseAPIExampleRoutes(t *testing.T) {
+	c, snapshot := setupR06PreciseExample(t)
+	api := snapshot.Definitions["precise"]
+	schema, err := resolveAPISchema(api)
+	if err != nil || schema.InputSource != schemaSourceSQL {
+		t.Fatalf("同梱SQLからの入力スキーマ生成に失敗 %v", err)
+	}
+	properties, _ := schema.Input["properties"].(map[string]any)
+	for _, key := range []string{"id", "amount"} {
+		field, _ := properties[key].(map[string]any)
+		if field["type"] != "string" {
+			t.Fatalf("同梱SQLの%sは文字列スキーマではありません", key)
+		}
+	}
+	callMe := writeTestScript(t, `nyanCallMe({api:"precise", id:nyanAllParams.id, amount:nyanAllParams.amount});`)
+	direct := writeR06PreciseCaller(t, api.ParamCheck)
+	for _, tc := range []struct {
+		name, payload      string
+		ok, schemaRejected bool
+	}{
+		{"正常な精密文字列", `{"id":"9223372036854775807","amount":"` + r06WideDecimal + `"}`, true, false},
+		{"数値型", `{"id":9007199254740993,"amount":"1.2"}`, false, true},
+		{"範囲外文字列", `{"id":"9223372036854775808","amount":"1.2"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateJSONSchemaValue(normalizedMCPInputSchema(schema.Input), decodeTestJSONObject(t, []byte(tc.payload))); (err != nil) != tc.schemaRejected {
+				t.Fatalf("MCP入力スキーマ判定=%v", err)
+			}
+			for _, route := range []string{"JSON-RPC", "内部APIディスパッチ", "nyanCallMe", "MCP HTTP", "MCP stdio", "nyanRunSQL"} {
+				t.Run(route, func(t *testing.T) {
+					p := decodeTestJSONObject(t, []byte(tc.payload))
+					want := r06PreciseExampleBody(tc.ok)
+					before := c.calls
+					switch route {
+					case "JSON-RPC":
+						req := httptest.NewRequest("POST", "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"precise","params":`+tc.payload+`}`))
+						req.Header.Set("Content-Type", "application/json")
+						w := httptest.NewRecorder()
+						handleJSONRPCWithSnapshot(snapshot, w, req)
+						frame := map[string]any{"jsonrpc": "2.0", "id": float64(1)}
+						if tc.ok {
+							frame["result"] = map[string]any{"success": true, "result": want["result"]}
+						} else {
+							frame["error"] = map[string]any{"code": float64(-32602), "message": "Invalid params", "data": map[string]any{"message": "Request check failed", "detail": want["error"], "checkResult": want}}
+						}
+						if w.Code != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, w.Body.Bytes()), frame) {
+							t.Fatalf("JSON-RPC応答 %d %s", w.Code, w.Body.String())
+						}
+					case "内部APIディスパッチ":
+						result, err := executeAPIWithSnapshot(snapshot, "precise", p)
+						if err != nil || result.CheckRejected != (!tc.ok) || result.Status != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(result.Body)), want) {
+							t.Fatalf("ディスパッチ結果 CheckRejected=%t Status=%d Body=%s err=%v", result.CheckRejected, result.Status, result.Body, err)
+						}
+					case "nyanCallMe":
+						body, err := runScriptWithSnapshot(snapshot, []string{callMe}, p)
+						if err != nil || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(body)), want) {
+							t.Fatalf("nyanCallMe応答=%s err=%v", body, err)
+						}
+					case "MCP HTTP", "MCP stdio":
+						assertR06PreciseMCP(t, snapshot, route, tc.payload, want, tc.schemaRejected)
+					case "nyanRunSQL":
+						body, err := runScriptWithSnapshot(snapshot, []string{direct}, p)
+						if tc.ok {
+							var rows []any
+							if err != nil || json.Unmarshal([]byte(body), &rows) != nil || !reflect.DeepEqual(rows, want["result"]) {
+								t.Fatalf("直接SQLの行結果=%s err=%v", body, err)
+							}
+						} else if err == nil || !strings.Contains(err.Error(), "精密数値の入力が不正です") || body != "" {
+							t.Fatalf("呼出し元JSによる拒否=%v 本文=%s", err, body)
+						}
+					}
+					assertR06PreciseExampleSQL(t, c, before, "9223372036854775807", r06WideDecimal, tc.ok)
+				})
+			}
+		})
+	}
+}
+
+func assertR06PreciseMCP(t *testing.T, snapshot *APIConfigSnapshot, route, payload string, want map[string]any, schemaRejected bool) {
+	t.Helper()
+	msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"precise","arguments":` + payload + `}}`
+	server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: "precise"}}}
+	var data []byte
+	if route == "MCP HTTP" {
+		w := performTestMCPRequest(t, snapshot, server, msg, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("MCP HTTPステータス=%d", w.Code)
+		}
+		data = w.Body.Bytes()
+	} else {
+		server.Transport = "stdio"
+		state := mcpStdioReady
+		reply, respond := handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(msg))
+		if !respond {
+			t.Fatal("MCP stdio応答なし")
+		}
+		var err error
+		data, err = json.Marshal(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var frame struct {
+		JSONRPC string
+		ID      int
+		Error   json.RawMessage
+		Result  struct {
+			IsError           bool
+			Content           []struct{ Type, Text string }
+			StructuredContent map[string]any
+		}
+	}
+	if err := json.Unmarshal(data, &frame); err != nil {
+		t.Fatal(err)
+	}
+	r := frame.Result
+	if frame.JSONRPC != "2.0" || frame.ID != 1 || frame.Error != nil || r.IsError != (want["success"] == false) || len(r.Content) != 1 || r.Content[0].Type != "text" {
+		t.Fatalf("MCPツール応答=%s", data)
+	}
+	if schemaRejected {
+		if r.Content[0].Text != "Tool arguments did not match the input schema" || r.StructuredContent != nil {
+			t.Fatalf("数値型のスキーマ拒否応答=%s", data)
+		}
+	} else if !reflect.DeepEqual(r.StructuredContent, want) || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(r.Content[0].Text)), want) {
+		t.Fatalf("MCPのtext・structuredContentとAPI応答が不一致 %s", data)
+	}
+}
+
+// 配布READMEの直接呼出し例に、同梱ファイルから関数宣言だけをコピーする。
+// API用の判定式は実行せず、検証ロジックの二重管理も避ける。
+func writeR06PreciseCaller(t *testing.T, checkPath string) string {
+	t.Helper()
+	prog, err := parser.ParseFile(nil, checkPath, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range prog.Body {
+		if d, ok := stmt.(*ast.FunctionDeclaration); ok && d.Function.Name.Name.String() == "validPreciseValues" {
+			return writeTestScript(t, d.Function.Source+`
+const {id, amount} = nyanAllParams;
+if (!validPreciseValues(id, amount)) throw new Error("精密数値の入力が不正です");
+nyanRunSQL("./sql/sqlserver/precise_values.sql", {id, amount});`)
+		}
+	}
+	t.Fatal("同梱のvalidPreciseValues関数が見つかりません")
+	return ""
 }
