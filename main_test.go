@@ -15590,6 +15590,11 @@ func (c *sqlServerTestTLS) Write(b []byte) (int, error) {
 
 // 指定段階まで実際の固定ドライバと通信する。無応答時も相手が切断したことを観測する。
 func serveSQLServerTestConn(raw net.Conn, cert tls.Certificate, stall string, entered chan<- string) error {
+	return serveSQLServerTestSession(raw, cert, stall, entered, nil)
+}
+
+// ログイン成功後だけを差し替える。TLS、ログイン、試験側のソケット期限は既存試験と共通。
+func serveSQLServerTestSession(raw net.Conn, cert tls.Certificate, stall string, entered chan<- string, session func(net.Conn) error) error {
 	defer raw.Close()
 	raw.SetDeadline(time.Now().Add(4 * time.Second)) // 試験自体の打ち切り
 	wait := func(stage string) error {
@@ -15630,6 +15635,9 @@ func serveSQLServerTestConn(raw net.Conn, cert tls.Certificate, stall string, en
 	ack := []byte{0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 0, 0, 0, 1}
 	if err := writeSQLServerTestPacket(secure, 4, append(ack, done...)); err != nil {
 		return err
+	}
+	if session != nil {
+		return session(secure)
 	}
 	for {
 		kind, _, err := readSQLServerTestPacket(secure)
@@ -18166,7 +18174,7 @@ func TestR03SQLSharedTimeout(t *testing.T) {
 }
 
 func TestR03SQLRequestCancellation(t *testing.T) {
-	for _, route := range []string{"HTTP", "JSON-RPC", "MCP-HTTP", "HTTP-paramCheck", "HTTP-outCheck", "孫API", "Push"} {
+	for _, route := range []string{"HTTP", "JSON-RPC", "MCP-HTTP", "HTTP-paramCheck", "HTTP-outCheck", "HTTP-getter-paramCheck", "HTTP-getter-outCheck", "孫API", "Push"} {
 		t.Run(route, func(t *testing.T) {
 
 			c, reader := setupR05DB(t)
@@ -18177,11 +18185,14 @@ func TestR03SQLRequestCancellation(t *testing.T) {
 			writeTestFile(t, file, "INSERT t OUTPUT inserted.id VALUES(1)")
 			writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
 			check := writeTestScript(t, fmt.Sprintf(`nyanRunSQL(%q); ({success:true,status:200})`, file))
+			if strings.Contains(route, "getter") {
+				check = writeTestScript(t, fmt.Sprintf(`({get success(){nyanRunSQL(%q);return true}, status:200})`, file))
+			}
 			def := APIConfig{SQL: []string{file}}
 			switch route {
-			case "HTTP-paramCheck":
+			case "HTTP-paramCheck", "HTTP-getter-paramCheck":
 				def.ParamCheck = check
-			case "HTTP-outCheck":
+			case "HTTP-outCheck", "HTTP-getter-outCheck":
 				def.Script = writeTestScript(t, `({success:true,status:200})`)
 				def.SQL = nil
 				def.OutCheck = check
@@ -18431,4 +18442,366 @@ func TestR03SQLDeadlineBeforeCommit(t *testing.T) {
 			t.Fatal("期限後のROLLBACK・接続解放に失敗")
 		}
 	})
+}
+
+func TestR03SharedBeginFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"通常エラー", nil}, {"明示取消し", context.Canceled}, {"SQL期限", context.DeadlineExceeded}, {"接続不良", driver.ErrBadConn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _ := setupR05DB(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				e := &sqlExecution{ctx: ctx}
+				defer e.close()
+				begins := 0
+				c.observe = func(ctx context.Context, stage, _ string) error {
+					if stage != "Begin" {
+						return nil
+					}
+					begins++
+					switch tc.cause {
+					case context.Canceled:
+						cancel()
+						return waitForR03SQL(ctx)
+					case context.DeadlineExceeded:
+						return waitForR03SQL(ctx)
+					case driver.ErrBadConn:
+						return driver.ErrBadConn
+					default:
+						return errors.New("試験用の開始失敗")
+					}
+				}
+				_, err := e.Exec("UPDATE t SET n=1")
+				if err == nil || tc.cause != nil && !errors.Is(err, tc.cause) || e.failure != err || e.tx != nil {
+					t.Fatal("開始時の失敗を保持していません")
+				}
+				inUse := db.Stats().InUse
+				// JS所有者がSQL例外を捕捉した後、まだcloseを呼ばない状態で別の要求を実行する。
+				next, stop := context.WithTimeout(context.Background(), time.Second)
+				defer stop()
+				file := filepath.Join(t.TempDir(), "next.sql")
+				writeTestFile(t, file, "SELECT 1 AS id")
+				body, nextErr := executeSQLAPIInExecution(next, "next", []string{file}, nil, nil)
+				if inUse != 0 || nextErr != nil || body == nil || e.releaseConn != nil {
+					t.Errorf("開始失敗後 InUse=%d 後続SELECT成功=%t 解放処理残留=%t", inUse, nextErr == nil && body != nil, e.releaseConn != nil)
+				}
+				if _, err2 := e.Exec("UPDATE t SET n=2"); err2 != err || !errors.Is(e.commit(), err) || begins != 1 {
+					t.Fatal("開始失敗後の再実行または確定")
+				}
+				e.close()
+				if db.Stats().InUse != 0 {
+					t.Fatal("所有者終了後の接続が残っています")
+				}
+			})
+		})
+	}
+}
+
+func TestR03CheckGetterCancellation(t *testing.T) {
+	for _, stage := range []string{"paramCheck", "outCheck"} {
+		for _, fn := range []string{"nyanRunSQL", "nyanCallMe"} {
+			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+				t.Run(stage+"/"+fn+"/"+cause.Error(), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						c, _ := setupR05DB(t)
+						file := filepath.Join(t.TempDir(), "op.sql")
+						writeTestFile(t, file, "SELECT 1 AS id")
+						snap := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{file}}}, "", [32]byte{})
+						call := fmt.Sprintf("nyanRunSQL(%q)", file)
+						if fn == "nyanCallMe" {
+							call = "nyanCallMe({api:'op'})"
+						}
+						check := writeTestScript(t, "({get success(){"+call+";return true},status:200})")
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						c.observe = func(ctx context.Context, stage, _ string) error {
+							if stage == "Query" {
+								if cause == context.Canceled {
+									cancel()
+								}
+								return waitForR03SQL(ctx)
+							}
+							return nil
+						}
+						var err error
+						var body string
+						var status int
+						if stage == "paramCheck" {
+							var allowed bool
+							allowed, status, _, body, err = runCheckScriptInExecution(ctx, snap, check, nil, nil, nil)
+							if allowed {
+								t.Fatal("チェックが成功扱い")
+							}
+						} else {
+							var handled bool
+							handled, status, body, err = runOutCheckScriptInExecution(ctx, snap, APIConfig{OutCheck: check}, nil, 200, "application/json", []byte("{}"), nil)
+							if !handled {
+								t.Fatal("出力チェックの失敗が無視されました")
+							}
+						}
+						if !reflect.DeepEqual(c.calls, []string{"Query"}) || err == nil || status != 500 || body != "" {
+							t.Fatal("SQL到達回数またはチェック失敗の応答形式が不正")
+						}
+						if !errors.Is(err, cause) {
+							t.Error("getterのSQL取消し原因を判定できません")
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestR03CheckGetterBusinessError(t *testing.T) {
+	old := dbType
+	t.Cleanup(func() { dbType = old })
+	for _, dbms := range []string{"sqlserver", "mysql", "postgres", "sqlite3", "duckdb"} {
+		t.Run(dbms, func(t *testing.T) {
+			dbType = dbms
+			vm := goja.New()
+			v, err := vm.RunString(`({get success(){throw new Error("context canceled")},status:200})`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := checkResultToJSONString(v)
+			if body != "" || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("業務例外とSQL取消しを区別できません")
+			}
+			var ex *goja.Exception
+			if errors.As(err, &ex) != (dbms != "sqlserver") {
+				t.Fatal("getter例外チェーンの扱いが不正")
+			}
+		})
+	}
+}
+
+// 記録するのは接続番号・操作だけ。
+type r03WireEvent struct {
+	conn int
+	op   string
+}
+
+func r03ServeTransactionPeer(conn net.Conn, id int, events chan<- r03WireEvent, allowRollback <-chan struct{}) error {
+	active := false
+	for {
+		kind, data, err := readSQLServerTestPacket(conn)
+		if err != nil {
+			return err
+		}
+		var env []byte
+		op := "SQL"
+		switch kind {
+		case 1: // SQL batch（Pingを含む）
+		case 14: // Transaction Manager
+			if len(data) < 4 {
+				return errors.New("Txヘッダーなし")
+			}
+			off := int(binary.LittleEndian.Uint32(data[:4]))
+			if off < 4 || off > len(data)-2 {
+				return errors.New("Txヘッダー長が不正")
+			}
+			var change byte
+			switch binary.LittleEndian.Uint16(data[off:]) {
+			case 5:
+				op, change, active = "Begin", 8, true
+			case 7:
+				op, change, active = "Commit", 9, false
+			case 8:
+				op, change, active = "Rollback", 10, false
+			default:
+				return errors.New("対象外のTx操作")
+			}
+			// ENVCHANGEの新値・旧値。トランザクション中は非ゼロの8バイト識別子。
+			env = []byte{0xe3, 11, 0, change}
+			desc := []byte{8, byte(id), 0, 0, 0, 0, 0, 0, 0}
+			if active {
+				env = append(env, desc...)
+				env = append(env, 0)
+			} else {
+				env = append(env, 0)
+				env = append(env, desc...)
+			}
+		default:
+			return errors.New("対象外のTDS要求")
+		}
+		events <- r03WireEvent{id, op}
+		if op == "Rollback" {
+			<-allowRollback
+		}
+		done := make([]byte, 13)
+		done[0] = 0xfd
+		if active {
+			done[1] = 4
+		}
+		if err := writeSQLServerTestPacket(conn, 4, append(env, done...)); err != nil {
+			return err
+		}
+	}
+}
+
+func TestR03PhysicalTransactionReuse(t *testing.T) {
+	cert, ca := sqlServerTestCertificates(t, false)
+	for _, route := range []string{"複数SQL", "共有JS"} {
+		for _, end := range []string{"Commit", "Rollback", "明示取消し", "期限超過"} {
+			t.Run(route+"/"+end, func(t *testing.T) {
+				l, cfg := startSQLServerTestListener(t)
+				cfg.DBCAFile = ca
+				cfg.MaxOpenConnections, cfg.MaxIdleConnections = 1, 1
+				events := make(chan r03WireEvent, 32)
+				uncertain := end == "明示取消し" || end == "期限超過"
+				allowRollback := make(chan struct{})
+				release := sync.OnceFunc(func() { close(allowRollback) })
+				if !uncertain {
+					release()
+				}
+				firstClosed := make(chan struct{})
+				var workers sync.WaitGroup
+				accepted := make(chan struct{})
+				go func() {
+					defer close(accepted)
+					for id := 1; ; id++ {
+						raw, err := l.Accept()
+						if err != nil {
+							return
+						}
+						workers.Add(1)
+						go func(id int, raw net.Conn) {
+							defer workers.Done()
+							if id == 1 {
+								defer close(firstClosed)
+							}
+							_ = serveSQLServerTestSession(raw, cert, "", nil, func(conn net.Conn) error {
+								return r03ServeTransactionPeer(conn, id, events, allowRollback)
+							})
+						}(id, raw)
+					}
+				}()
+				defer func() { l.Close(); <-accepted; workers.Wait() }()
+				defer release()
+				pool, err := openSQLServer(cfg, 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldDB, oldType := db, dbType
+				db, dbType = pool, "sqlserver"
+				defer func() { db, dbType = oldDB, oldType; pool.Close() }()
+				watch, stop := context.WithTimeout(context.Background(), 3*time.Second)
+				defer stop()
+				expect := func(id int, op string) {
+					t.Helper()
+					select {
+					case got := <-events:
+						if got != (r03WireEvent{id, op}) {
+							t.Fatalf("通信順序の不一致 接続%d %s", got.conn, got.op)
+						}
+					case <-watch.Done():
+						t.Fatalf("%sの通信を確認できません", op)
+					}
+				}
+				expect(1, "SQL") // コネクタ自身のPing
+				parent, cancel := context.WithCancel(watch)
+				defer cancel()
+				direct := newDirectSQLExecer(parent)
+				defer direct.close()
+				shared := &sqlExecution{ctx: parent}
+				defer shared.close()
+				finish := parent
+				if end == "期限超過" {
+					// 実通信には仮想時計が使えない。親は生かしたままSQL専用期限だけを短縮する。
+					life := &direct.sqlLifetime
+					if route == "共有JS" {
+						life = &shared.sqlLifetime
+					}
+					life.sqlCtx, life.cancel = context.WithTimeout(parent, 350*time.Millisecond)
+					finish = life.sqlCtx
+				}
+				var commit func() error
+				var rollback func()
+				var execer nyanSQLExecer
+				if route == "共有JS" {
+					execer = shared
+					commit = shared.commit
+					rollback = shared.close
+				} else {
+					tx, err := direct.begin()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tx.Rollback()
+					execer = direct
+					commit = func() error { return direct.commit(tx) }
+					rollback = func() { _ = tx.Rollback() }
+				}
+				if _, err := execer.Exec("SELECT 1"); err != nil {
+					t.Fatal(err)
+				}
+				expect(1, "Begin")
+				expect(1, "SQL")
+				switch end {
+				case "Commit":
+					if err := commit(); err != nil {
+						t.Fatal(err)
+					}
+					expect(1, "Commit")
+				case "Rollback":
+					rollback()
+					expect(1, "Rollback")
+				default:
+					if end == "明示取消し" {
+						cancel()
+					}
+					<-finish.Done()
+					if end == "期限超過" && (parent.Err() != nil || finish.Err() != context.DeadlineExceeded) {
+						t.Fatal("親が生存中にSQL期限が切れることを確認できません")
+					}
+					expect(1, "Rollback")
+				}
+				next, err := pool.Conn(watch)
+				if err != nil {
+					t.Fatal("後続の接続を取得できません")
+				}
+				defer next.Close()
+				// 上限1で、新規接続だけがConn取得完了までにPingを送る。
+				// 不明な接続には後続SQLを送らず、サーバー側の接続番号で判定する。
+				id := 1
+				select {
+				case ping := <-events:
+					if ping != (r03WireEvent{2, "SQL"}) {
+						t.Fatalf("予期しない接続%dの%s", ping.conn, ping.op)
+					}
+					id = 2
+				default:
+				}
+				if uncertain != (id == 2) {
+					t.Fatalf("後続要求の物理接続=%d（後続SQL未送信）", id)
+				}
+				if _, err := next.ExecContext(watch, "SELECT 1"); err != nil {
+					t.Fatal("後続SQLが失敗")
+				}
+				expect(id, "SQL")
+				if uncertain {
+					// 応答保留中の後続SQL成功を確認してから保留を解除する。
+					release()
+					select {
+					case <-firstClosed:
+					case <-watch.Done():
+						t.Fatal("旧接続の切断を確認できません")
+					}
+					rows, err := next.QueryContext(watch, "SELECT 1")
+					if err != nil {
+						t.Fatal("保留解除後の後続SQLが失敗")
+					}
+					if err := rows.Close(); err != nil {
+						t.Fatal("後続SQLの結果解放に失敗")
+					}
+					expect(2, "SQL")
+				}
+			})
+		}
+	}
 }

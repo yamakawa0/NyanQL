@@ -6184,7 +6184,43 @@ func (c *sqlServerConnector) Connect(parent context.Context) (driver.Conn, error
 	if err != nil {
 		return nil, safeSQLServerError(err)
 	}
-	return conn, nil
+	return &sqlServerConn{Conn: conn.(*mssql.Conn)}, nil
+}
+
+// 固定ドライバの準備済み文・Ping・ResetSession等をそのまま使う。
+// database/sqlが接続ごとに直列化するBeginTx、Rollback、IsValidだけで破棄を判断する。
+type sqlServerConn struct {
+	*mssql.Conn
+	discard bool
+}
+
+func (c *sqlServerConn) IsValid() bool { return !c.discard && c.Conn.IsValid() }
+
+func (c *sqlServerConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (c *sqlServerConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlServerTx{Tx: tx, conn: c}, nil
+}
+
+type sqlServerTx struct {
+	driver.Tx
+	conn *sqlServerConn
+}
+
+func (tx *sqlServerTx) Rollback() error {
+	err := tx.Tx.Rollback()
+	// v1.12.0は取消し済みのcontextでROLLBACK応答を待たずに戻る場合がある。
+	// 当該接続の再利用だけを止め、SQLやTxが返したエラーと再試行の扱いは変えない。
+	if err != nil {
+		tx.conn.discard = true
+	}
+	return err
 }
 
 func openSQLServer(config Config, timeout time.Duration) (*sql.DB, error) {
@@ -8343,6 +8379,14 @@ func scriptRunError(stage string, err error) error {
 	return fmt.Errorf("%s: %v", stage, err)
 }
 
+// Export中のgetterもVM内でSQLを実行できる。既存4DBの例外チェーンは維持する。
+func scriptExportError(stage string, err error) error {
+	if dbType == "sqlserver" {
+		return scriptRunError(stage, err)
+	}
+	return fmt.Errorf("%s: %w", stage, err)
+}
+
 func sqlJSException(vm *goja.Runtime, prefix string, err error) goja.Value {
 	if dbType == "sqlserver" {
 		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
@@ -8596,7 +8640,7 @@ func checkResultToJSONString(value goja.Value) (string, error) {
 	}
 	exported, err := exportScriptValue(value)
 	if err != nil {
-		return "", fmt.Errorf("export check result: %w", err)
+		return "", scriptExportError("export check result", err)
 	}
 	if jsonStr, ok := exported.(string); ok {
 		return jsonStr, nil
@@ -8727,9 +8771,13 @@ func (execution *sqlExecution) begin() error {
 	if err != nil {
 		return execution.fail(execution.check(err))
 	}
-	execution.releaseConn = func() { _ = conn.Close() }
 	execution.tx, err = sqlDriverResult(conn.BeginTx(ctx, nil))
-	if err == nil && dbType == "sqlserver" {
+	if err != nil && dbType == "sqlserver" {
+		// Txがないので監視は不要。JSが例外を捕捉しても専有したConnを残さない。
+		_ = conn.Close()
+		return execution.fail(execution.check(err))
+	}
+	if dbType == "sqlserver" {
 		// JSが同期処理中でも、database/sqlの自動ROLLBACK後に専有したConnを返す。
 		// Closeは進行中のTxを待つ。コールバックはこの要求で取得したConnだけを参照する。
 		done := make(chan struct{})
@@ -8741,6 +8789,8 @@ func (execution *sqlExecution) begin() error {
 				<-done
 			}
 		}
+	} else {
+		execution.releaseConn = func() { _ = conn.Close() }
 	}
 	return execution.fail(execution.check(err))
 }
@@ -8937,7 +8987,7 @@ func runScriptInExecutionWithTimeout(ctx context.Context, snapshot *APIConfigSna
 
 	exported, err := exportScriptValue(value)
 	if err != nil {
-		return "", fmt.Errorf("export script result: %w", err)
+		return "", scriptExportError("export script result", err)
 	}
 	if text, ok := exported.(string); ok {
 		result = text
