@@ -43,7 +43,7 @@ jobs:
 
           mkdir release_package
           cp "${binary_name}" release_package/
-          cp README.md LICENSE.md config.json api.json stamps.db release_package/
+          cp README.md LICENSE.md SQLSERVER-LICENSES.txt config.json api.json stamps.db release_package/
           cp -r javascript logs sql ssl release_package/
 
           zip -r "NyanQL_${{ matrix.os }}.zip" release_package

@@ -8,10 +8,14 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +26,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -45,6 +50,8 @@ import (
 	"github.com/gorilla/websocket"
 	_ "github.com/lib/pq"
 	_ "github.com/mattn/go-sqlite3"
+	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
 	"github.com/natefinch/lumberjack"
 	"github.com/rs/cors"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
@@ -417,32 +424,35 @@ func (limits SQLResultLimitsConfig) byteLimit() int {
 }
 
 type Config struct {
-	HTTPTimeouts           HTTPTimeoutsConfig    `json:"httpTimeouts"`
-	ReceiveLimits          ReceiveLimitsConfig   `json:"receiveLimits"`
-	WebSocket              WebSocketConfig       `json:"websocket"`
-	MCPOAuthRuntime        MCPOAuthRuntimeConfig `json:"oauthRuntime"`
-	ScheduleRuntime        ScheduleRuntimeConfig `json:"scheduleRuntime"`
-	SQLResultLimits        SQLResultLimitsConfig `json:"sqlResultLimits"`
-	Name                   string                `json:"name"`
-	Profile                string                `json:"profile"`
-	Version                string                `json:"version"`
-	Port                   int                   `json:"Port"`
-	CertPath               string                `json:"CertPath"`
-	KeyPath                string                `json:"KeyPath"`
-	DatabaseType           string                `json:"DBType"`
-	DBUsername             string                `json:"DBUser"`
-	DBPassword             string                `json:"DBPassword"`
-	DBName                 string                `json:"DBName"`
-	DBHost                 string                `json:"DBHost"`
-	DBPort                 string                `json:"DBPort"`
-	MaxOpenConnections     int                   `json:"MaxOpenConnections"`
-	MaxIdleConnections     int                   `json:"MaxIdleConnections"`
-	ConnMaxLifetimeSeconds int                   `json:"ConnMaxLifetimeSeconds"`
-	BasicAuth              BasicAuthConfig       `json:"BasicAuth"`
-	Log                    LogConfig             `json:"log"`
-	JavascriptInclude      []string              `json:"javascript_include,omitempty"`
-	JavascriptIncludeCache bool                  `json:"javascript_include_cache,omitempty"`
-	APIHotReload           APIHotReloadConfig    `json:"APIHotReload"`
+	HTTPTimeouts             HTTPTimeoutsConfig    `json:"httpTimeouts"`
+	ReceiveLimits            ReceiveLimitsConfig   `json:"receiveLimits"`
+	WebSocket                WebSocketConfig       `json:"websocket"`
+	MCPOAuthRuntime          MCPOAuthRuntimeConfig `json:"oauthRuntime"`
+	ScheduleRuntime          ScheduleRuntimeConfig `json:"scheduleRuntime"`
+	SQLResultLimits          SQLResultLimitsConfig `json:"sqlResultLimits"`
+	Name                     string                `json:"name"`
+	Profile                  string                `json:"profile"`
+	Version                  string                `json:"version"`
+	Port                     int                   `json:"Port"`
+	CertPath                 string                `json:"CertPath"`
+	KeyPath                  string                `json:"KeyPath"`
+	DatabaseType             string                `json:"DBType"`
+	DBUsername               string                `json:"DBUser"`
+	DBPassword               string                `json:"DBPassword"`
+	DBPasswordEnv            string                `json:"DBPasswordEnv,omitempty"`
+	DBCAFile                 string                `json:"DBCAFile,omitempty"`
+	DBTrustServerCertificate bool                  `json:"DBTrustServerCertificate,omitempty"`
+	DBName                   string                `json:"DBName"`
+	DBHost                   string                `json:"DBHost"`
+	DBPort                   string                `json:"DBPort"`
+	MaxOpenConnections       int                   `json:"MaxOpenConnections"`
+	MaxIdleConnections       int                   `json:"MaxIdleConnections"`
+	ConnMaxLifetimeSeconds   int                   `json:"ConnMaxLifetimeSeconds"`
+	BasicAuth                BasicAuthConfig       `json:"BasicAuth"`
+	Log                      LogConfig             `json:"log"`
+	JavascriptInclude        []string              `json:"javascript_include,omitempty"`
+	JavascriptIncludeCache   bool                  `json:"javascript_include_cache,omitempty"`
+	APIHotReload             APIHotReloadConfig    `json:"APIHotReload"`
 	// Prepared before serving requests; the source is immutable until restart.
 	cachedJavascriptIncludes *string
 }
@@ -914,7 +924,9 @@ func main() {
 		fatalServiceError("Invalid APIHotReload.Interval: expected a positive duration", err)
 	}
 	configBaseDir := filepath.Dir(paths.Config.Path)
-	adjustPaths(configBaseDir, &config)
+	if err := adjustPaths(configBaseDir, &config); err != nil {
+		fatalServiceError("database_config_invalid", err)
+	}
 	if err := setupLogger(configBaseDir); err != nil {
 		fatalServiceError("Invalid log.Level: expected debug, info, warn, or error", err)
 	}
@@ -5865,6 +5877,10 @@ func logServiceError(level slog.Level, event string, err error, fields ...interf
 			cause = errors.Unwrap(cause)
 		}
 		fields = append(fields, "error_type", fmt.Sprintf("%T", cause))
+		var connErr sqlServerConnectionError
+		if errors.As(err, &connErr) {
+			fields = append(fields, "database_error", connErr.Error())
+		}
 		var state interface{ SQLState() string }
 		if errors.As(err, &state) {
 			fields = append(fields, "sqlstate", state.SQLState())
@@ -5944,9 +5960,218 @@ func setupLogger(configBaseDir string) error {
 	return nil
 }
 
+const sqlServerConnectionTimeout = 30 * time.Second
+
+// ドライバのエラー原文には接続先や利用者名が入る。外部に渡せる固定文だけを使う。
+type sqlServerConnectionError string
+
+func (e sqlServerConnectionError) Error() string { return string(e) }
+
+func safeSQLServerError(err error) error {
+	var safe sqlServerConnectionError
+	var server mssql.Error
+	var network net.Error
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &safe):
+		return safe
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout():
+		return sqlServerConnectionError("SQL Serverへの接続確認が時間切れになりました")
+	case errors.Is(err, context.Canceled):
+		return sqlServerConnectionError("SQL Serverへの接続確認が取り消されました")
+	case errors.As(err, &cert), strings.HasPrefix(err.Error(), "TLS Handshake"), err.Error() == "server does not support encryption", err.Error() == "encrypt negotiation failed":
+		return sqlServerConnectionError("SQL ServerとのTLS接続に失敗しました")
+	case errors.As(err, &server) && server.Number == 18456:
+		return sqlServerConnectionError("SQL Server認証に失敗しました")
+	case errors.As(err, &network):
+		return sqlServerConnectionError("SQL Serverへのネットワーク接続に失敗しました")
+	default:
+		return sqlServerConnectionError("SQL Serverへの接続またはPingに失敗しました")
+	}
+}
+
+func sqlServerParams(config Config) (msdsn.Config, error) {
+	var zero msdsn.Config
+	host := config.DBHost
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if addr, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && addr.Is6() {
+			host = addr.String()
+		}
+	}
+	if strings.TrimSpace(host) == "" || strings.ContainsAny(host, `/\[]`) {
+		return zero, sqlServerConnectionError("DBHostにはTCPホストを指定してください")
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return zero, sqlServerConnectionError("DBHostとDBPortを別々に指定してください")
+		}
+	}
+	if strings.TrimSpace(config.DBName) == "" || strings.TrimSpace(config.DBUsername) == "" || strings.ContainsRune(config.DBUsername, '\\') {
+		return zero, sqlServerConnectionError("DBNameとSQL Server認証用のDBUserを指定してください")
+	}
+	port := config.DBPort
+	if port == "" {
+		port = "1433"
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return zero, sqlServerConnectionError("DBPortには1〜65535のTCPポートを指定してください")
+	}
+	password := config.DBPassword
+	if config.DBPasswordEnv != "" {
+		password = os.Getenv(config.DBPasswordEnv)
+		if password == "" {
+			return zero, sqlServerConnectionError("DBPasswordEnvの環境変数が未設定または空です")
+		}
+	}
+	if password == "" {
+		return zero, sqlServerConnectionError("SQL Serverのパスワードが未設定です")
+	}
+
+	q := url.Values{"protocol": {"tcp"}, "encrypt": {"true"}, "TrustServerCertificate": {strconv.FormatBool(config.DBTrustServerCertificate)}}
+	u := url.URL{Scheme: "sqlserver", Host: net.JoinHostPort(host, port), RawQuery: q.Encode()}
+	p, err := msdsn.Parse(u.String())
+	if err != nil {
+		return zero, sqlServerConnectionError("SQL Serverの接続設定が不正です")
+	}
+	// 資格情報をURLに含めない。証明書照合には設定したホスト名を使い続ける。
+	p.User, p.Password, p.Database = config.DBUsername, password, config.DBName
+	p.HostInCertificateProvided = true
+	p.DialTimeout = -1 // 上限は物理接続ごとに外側で設定する。
+	if config.DBCAFile != "" {
+		p.TLSConfig.RootCAs, err = sqlServerRootCAs(config.DBCAFile)
+		if err != nil {
+			return zero, err
+		}
+	}
+	return p, nil
+}
+
+func sqlServerRootCAs(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, sqlServerConnectionError("DBCAFileを読み取れません")
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, sqlServerConnectionError("OSの信頼ルートを読み取れません")
+	}
+	const invalid = sqlServerConnectionError("DBCAFileにはCA証明書のPEMを指定してください")
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return nil, invalid
+	}
+	for len(data) > 0 {
+		block, rest := pem.Decode(data)
+		if !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) || block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, invalid
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.BasicConstraintsValid || !cert.IsCA || cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, invalid
+		}
+		roots.AddCert(cert)
+		data = bytes.TrimSpace(rest)
+	}
+	return roots, nil
+}
+
+// 1回のConnect専用。ドライバ内部の短命なdialCtxはDNS/TCPにだけ使う。
+// TCP固定ポートの同期ダイヤルで、再ルーティングを含む各ソケットを同じ期限で監視する。
+type sqlServerDialer struct {
+	ctx     context.Context
+	host    string
+	sockets []sqlServerSocket
+}
+type sqlServerSocket struct {
+	net.Conn
+	stop func() bool
+}
+
+func (d *sqlServerDialer) HostName() string { return d.host }
+func (d *sqlServerDialer) DialContext(dialCtx context.Context, network, addr string) (net.Conn, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(dialCtx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(d.ctx, func() { conn.Close() })
+	d.sockets = append(d.sockets, sqlServerSocket{conn, stop})
+	return conn, nil
+}
+
+type sqlServerConnector struct {
+	params  msdsn.Config
+	timeout time.Duration
+}
+
+func (c *sqlServerConnector) Driver() driver.Driver {
+	return mssql.NewConnectorConfig(c.params).Driver()
+}
+func (c *sqlServerConnector) Connect(parent context.Context) (driver.Conn, error) {
+	ctx, cancel := context.WithTimeout(parent, c.timeout)
+	defer cancel()
+	d := &sqlServerDialer{ctx: ctx, host: c.params.Host}
+	connector := mssql.NewConnectorConfig(c.params)
+	connector.Dialer = d
+	conn, err := connector.Connect(ctx)
+	loggedIn := err == nil
+	if loggedIn {
+		err = conn.(driver.Pinger).Ping(ctx)
+	}
+
+	// 監視を外してからcontextの状態を確かめる。取消しと競合した接続は返さない。
+	for _, s := range d.sockets {
+		s.stop()
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		for _, s := range d.sockets {
+			s.Close()
+		}
+		if loggedIn {
+			conn.Close()
+		}
+	}
+	d.sockets = nil
+	d.ctx = nil
+	if err != nil {
+		return nil, safeSQLServerError(err)
+	}
+	return conn, nil
+}
+
+func openSQLServer(config Config, timeout time.Duration) (*sql.DB, error) {
+	params, err := sqlServerParams(config)
+	if err != nil {
+		return nil, err
+	}
+	pool := sql.OpenDB(&sqlServerConnector{params, timeout})
+	configureDBPool(pool, config)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// ConnectはPing成功後にだけ物理接続を渡す。Closeで確認済みの接続をプールに戻す。
+	conn, err := pool.Conn(ctx)
+	if err == nil {
+		err = conn.Close()
+	}
+	if err != nil {
+		pool.Close()
+		return nil, safeSQLServerError(err)
+	}
+	return pool, nil
+}
+
 func connectDB(config Config) (*sql.DB, error) {
 	var driverName, dsn string
 	switch config.DatabaseType {
+	case "sqlserver":
+		pool, err := openSQLServer(config, sqlServerConnectionTimeout)
+		if err == nil {
+			dbType = "sqlserver"
+		}
+		return pool, err
 	case "mysql":
 		// MySQLの場合
 		driverName = "mysql"
@@ -5985,6 +6210,18 @@ func connectDB(config Config) (*sql.DB, error) {
 		return nil, fmt.Errorf("failed to open DB: %w", err)
 	}
 
+	configureDBPool(db, config)
+
+	// 実際に接続が有効かどうか確かめるためPingを打つ(任意)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to ping DB: %w", err)
+	}
+
+	return db, nil
+}
+
+func configureDBPool(db *sql.DB, config Config) {
 	// 最大オープン接続数を設定 (0以下なら制限なし)
 	if config.MaxOpenConnections > 0 {
 		db.SetMaxOpenConns(config.MaxOpenConnections)
@@ -5999,14 +6236,6 @@ func connectDB(config Config) (*sql.DB, error) {
 	if config.ConnMaxLifetimeSeconds > 0 {
 		db.SetConnMaxLifetime(time.Duration(config.ConnMaxLifetimeSeconds) * time.Second)
 	}
-
-	// 実際に接続が有効かどうか確かめるためPingを打つ(任意)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("failed to ping DB: %w", err)
-	}
-
-	return db, nil
 }
 
 func handleRequest(w http.ResponseWriter, r *http.Request) {
@@ -9028,7 +9257,13 @@ func validateTLSPaths(certPath, keyPath string) error {
 	return nil
 }
 
-func adjustPaths(configBaseDir string, config *Config) {
+func adjustPaths(configBaseDir string, config *Config) error {
+	if config.DatabaseType == "sqlserver" && config.DBCAFile != "" {
+		config.DBCAFile = resolveConfigPathFromBase(configBaseDir, config.DBCAFile)
+		if strings.TrimSpace(config.DBCAFile) == "" {
+			return sqlServerConnectionError("DBCAFileの展開後のパスが空です")
+		}
+	}
 	config.CertPath = resolveConfigPathFromBase(configBaseDir, config.CertPath)
 	config.KeyPath = resolveConfigPathFromBase(configBaseDir, config.KeyPath)
 	config.Log.Filename = resolveConfigPathFromBase(configBaseDir, config.Log.Filename)
@@ -9039,6 +9274,7 @@ func adjustPaths(configBaseDir string, config *Config) {
 	for i, includePath := range config.JavascriptInclude {
 		config.JavascriptInclude[i] = resolveConfigPathFromBase(configBaseDir, includePath)
 	}
+	return nil
 }
 
 // nyanGetFile

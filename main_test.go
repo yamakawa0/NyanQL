@@ -4,17 +4,26 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"io"
 	"log"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +42,8 @@ import (
 	"github.com/dop251/goja"
 	"github.com/gorilla/websocket"
 	"github.com/mattn/go-sqlite3"
+	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -15388,4 +15399,529 @@ try { %s; } catch(e) { nyanAllParams.caught=String(e); }
 	if err := reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&count); err != nil || count != 2 {
 		t.Fatalf("コミット行=%d err=%v", count, err)
 	}
+}
+
+func sqlServerTestConfig() Config {
+	return Config{DatabaseType: "sqlserver", DBHost: "127.0.0.1", DBUsername: "fixture-user", DBPassword: "fixture-value", DBName: "fixture-db"}
+}
+
+func TestSQLServerConnectionSettings(t *testing.T) {
+	cfg := sqlServerTestConfig()
+	cfg.DBHost = "2001:db8::1"
+	cfg.DBPassword = "  日本語@/;:&%?#'  "
+	cfg.DBUsername = "試験@user"
+	cfg.DBName = "DB;encrypt=false"
+	p, err := sqlServerParams(cfg)
+	if err != nil || p.Port != 1433 || p.Host != cfg.DBHost || p.User != cfg.DBUsername || p.Password != cfg.DBPassword || p.Database != cfg.DBName || p.Encryption != msdsn.EncryptionRequired || p.TrustServerCertificate || p.TLSConfig.InsecureSkipVerify || p.TLSConfig.ServerName != cfg.DBHost || p.TLSConfig.RootCAs != nil || !reflect.DeepEqual(p.Protocols, []string{"tcp"}) || p.LogFlags != 0 {
+		t.Fatal("既定値・IPv6・特殊文字・TLS設定が一致しません")
+	}
+	cfg.DBPasswordEnv = "NYAN_TEST_SQLSERVER_PASSWORD"
+	t.Setenv(cfg.DBPasswordEnv, "")
+	if _, err := sqlServerParams(cfg); err == nil {
+		t.Fatal("空の環境変数でフォールバックしました")
+	}
+	os.Unsetenv(cfg.DBPasswordEnv)
+	if _, err := sqlServerParams(cfg); err == nil {
+		t.Fatal("未設定の環境変数でフォールバックしました")
+	}
+	t.Setenv(cfg.DBPasswordEnv, "  env-value  ")
+	cfg.DBPort = "11433"
+	cfg.DBTrustServerCertificate = true
+	p, err = sqlServerParams(cfg)
+	if err != nil || p.Password != "  env-value  " || p.Port != 11433 || !p.TLSConfig.InsecureSkipVerify || p.Encryption != msdsn.EncryptionRequired {
+		t.Fatal("環境変数優先・明示設定が一致しません")
+	}
+	for _, bad := range []string{"0", "65536", "named", "-1"} {
+		cfg.DBPort = bad
+		if _, err := sqlServerParams(cfg); err == nil {
+			t.Fatal("不正ポートを受理しました")
+		}
+	}
+	cfg = sqlServerTestConfig()
+	cfg.DBUsername = `DOMAIN\user`
+	if _, err := sqlServerParams(cfg); err == nil {
+		t.Fatal("統合認証用のユーザー形式を受理しました")
+	}
+	cfg = sqlServerTestConfig()
+	t.Setenv("NYAN_TEST_CA_PATH", "")
+	cfg.DBCAFile = "${NYAN_TEST_CA_PATH}"
+	if err := adjustPaths(t.TempDir(), &cfg); err == nil {
+		t.Fatal("CA指定が空に展開されました")
+	}
+
+	oldType := dbType
+	t.Cleanup(func() { dbType = oldType })
+	for _, kind := range []string{"sqlite", "duckdb"} {
+		cfg = Config{DatabaseType: kind, DBName: filepath.Join(t.TempDir(), "test.db"), DBPasswordEnv: "NYAN_ABSENT", DBCAFile: "missing"}
+		pool, err := connectDB(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.Close()
+		if kind == "sqlite" && dbType != "sqlite3" || kind == "duckdb" && dbType != "duckdb" {
+			t.Fatal("既存のドライバ名が変化しました")
+		}
+	}
+}
+
+// 実行ごとに試験CAとサーバー証明書を生成し、秘密鍵はメモリ内だけで扱う。
+func sqlServerTestCertificates(t *testing.T, expired bool) (tls.Certificate, string) {
+	t.Helper()
+	now := time.Now()
+	newKey := func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	caKey, key := newKey(), newKey()
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "NyanQL test CA"}, NotBefore: now.Add(-48 * time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "fixture"}, NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+	if expired {
+		leaf.NotAfter = now.Add(-time.Hour)
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	writeTestFile(t, path, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})))
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, path
+}
+
+func TestSQLServerAdditionalCA(t *testing.T) {
+	cfg := sqlServerTestConfig()
+	cert, path := sqlServerTestCertificates(t, false)
+	cfg.DBCAFile = filepath.Base(path)
+	if err := adjustPaths(filepath.Dir(path), &cfg); err != nil || cfg.DBCAFile != path {
+		t.Fatal("CAの相対パス解決に失敗")
+	}
+	p, err := sqlServerParams(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bytesCA, err := os.ReadFile(path)
+	if err != nil || !roots.AppendCertsFromPEM(bytesCA) || !roots.Equal(p.TLSConfig.RootCAs) {
+		t.Fatal("システムルートへのCA追加に失敗")
+	}
+	cfg.DBCAFile = filepath.Join(t.TempDir(), "bad.pem")
+	for _, data := range []string{"", "not a PEM", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))} {
+		writeTestFile(t, cfg.DBCAFile, data)
+		if _, err := sqlServerParams(cfg); err == nil {
+			t.Fatal("無効なCAを受理しました")
+		}
+	}
+	cfg.DBCAFile += ".missing"
+	if _, err := sqlServerParams(cfg); err == nil {
+		t.Fatal("存在しないCAを受理しました")
+	}
+}
+
+// 模擬サーバーはTLSハンドシェイクのみTDSパケットで包む。ログイン内容・SQL値は記録しない。
+func readSQLServerTestPacket(r io.Reader) (byte, []byte, error) {
+	var header [8]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return 0, nil, err
+	}
+	n := int(binary.BigEndian.Uint16(header[2:])) - len(header)
+	if n < 0 {
+		return 0, nil, errors.New("試験パケット長が不正です")
+	}
+	b := make([]byte, n)
+	_, err := io.ReadFull(r, b)
+	return header[0], b, err
+}
+func writeSQLServerTestPacket(w io.Writer, kind byte, data []byte) error {
+	h := []byte{kind, 1, 0, 0, 0, 0, 1, 0}
+	binary.BigEndian.PutUint16(h[2:], uint16(len(data)+len(h)))
+	_, err := w.Write(append(h, data...))
+	return err
+}
+
+type sqlServerTestTLS struct {
+	net.Conn
+	handshake bool
+	pending   []byte
+}
+
+func (c *sqlServerTestTLS) Read(b []byte) (int, error) {
+	if !c.handshake {
+		return c.Conn.Read(b)
+	}
+	if len(c.pending) == 0 {
+		_, p, err := readSQLServerTestPacket(c.Conn)
+		if err != nil {
+			return 0, err
+		}
+		c.pending = p
+	}
+	n := copy(b, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+func (c *sqlServerTestTLS) Write(b []byte) (int, error) {
+	if !c.handshake {
+		return c.Conn.Write(b)
+	}
+	if err := writeSQLServerTestPacket(c.Conn, 4, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// 指定段階まで実際の固定ドライバと通信する。無応答時も相手が切断したことを観測する。
+func serveSQLServerTestConn(raw net.Conn, cert tls.Certificate, stall string, entered chan<- string) error {
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(4 * time.Second)) // 試験自体の打ち切り
+	wait := func(stage string) error {
+		entered <- stage
+		_, err := io.Copy(io.Discard, raw)
+		return err
+	}
+	kind, _, err := readSQLServerTestPacket(raw)
+	if err != nil || kind != 0x12 {
+		return fmt.Errorf("preloginの読取に失敗 (%v)", err)
+	}
+	if stall == "prelogin" {
+		return wait(stall)
+	}
+	if err := writeSQLServerTestPacket(raw, 4, []byte{1, 0, 6, 0, 1, 0xff, 1}); err != nil {
+		return err
+	}
+	if stall == "TLS" {
+		if kind, _, err := readSQLServerTestPacket(raw); err != nil || kind != 0x12 {
+			return errors.New("ClientHelloの読取に失敗")
+		}
+		return wait(stall)
+	}
+	framed := &sqlServerTestTLS{Conn: raw, handshake: true}
+	secure := tls.Server(framed, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
+	if err := secure.Handshake(); err != nil {
+		return err
+	}
+	framed.handshake = false
+	if kind, _, err := readSQLServerTestPacket(secure); err != nil || kind != 0x10 {
+		return errors.New("LOGIN7の読取に失敗")
+	}
+	if stall == "login" {
+		return wait(stall)
+	}
+	done := make([]byte, 13)
+	done[0] = 0xfd
+	ack := []byte{0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 0, 0, 0, 1}
+	if err := writeSQLServerTestPacket(secure, 4, append(ack, done...)); err != nil {
+		return err
+	}
+	for {
+		kind, _, err := readSQLServerTestPacket(secure)
+		if err != nil {
+			return err
+		}
+		if kind != 1 {
+			return fmt.Errorf("試験用Pingのパケット種別が不正 %d", kind)
+		}
+		if stall == "Ping" {
+			return wait(stall)
+		}
+		if err := writeSQLServerTestPacket(secure, 4, done); err != nil {
+			return err
+		}
+	}
+}
+
+func startSQLServerTestListener(t *testing.T) (net.Listener, Config) {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	cfg := sqlServerTestConfig()
+	cfg.DBPort = strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	return l, cfg
+}
+func acceptSQLServerTestConn(l net.Listener, cert tls.Certificate, stall string, entered chan<- string) <-chan error {
+	ch := make(chan error, 1)
+	go func() {
+		raw, err := l.Accept()
+		if err == nil {
+			err = serveSQLServerTestConn(raw, cert, stall, entered)
+		}
+		ch <- err
+	}()
+	return ch
+}
+
+func TestSQLServerHandshakeAndPingTimeout(t *testing.T) {
+	cert, path := sqlServerTestCertificates(t, false)
+	for _, stage := range []string{"prelogin", "TLS", "login", "Ping"} {
+		t.Run(stage, func(t *testing.T) {
+			l, cfg := startSQLServerTestListener(t)
+			cfg.DBCAFile = path
+			entered := make(chan string, 1)
+			done := acceptSQLServerTestConn(l, cert, stage, entered)
+			start := time.Now()
+			pool, err := openSQLServer(cfg, 350*time.Millisecond)
+			if pool != nil || err == nil || !strings.Contains(err.Error(), "時間切れ") || time.Since(start) > 2*time.Second {
+				t.Fatalf("期限検査 err=%v 時間=%v", err, time.Since(start))
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatal("指定した段階に到達しませんでした")
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("相手側でEOFを確認できません %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ソケットが残っています")
+			}
+		})
+	}
+}
+func TestSQLServerRejectsUnverifiedTLS(t *testing.T) {
+	for _, tc := range []string{"未知のCA", "名前不一致", "期限切れ"} {
+		t.Run(tc, func(t *testing.T) {
+			cert, path := sqlServerTestCertificates(t, tc == "期限切れ")
+			l, cfg := startSQLServerTestListener(t)
+			if tc != "未知のCA" {
+				cfg.DBCAFile = path
+			}
+			if tc == "名前不一致" {
+				cfg.DBHost = "localhost"
+			}
+			done := acceptSQLServerTestConn(l, cert, "", nil)
+			pool, err := openSQLServer(cfg, 2*time.Second)
+			if pool != nil || err == nil || err.Error() != "SQL ServerとのTLS接続に失敗しました" {
+				t.Fatalf("TLS拒否 err=%v", err)
+			}
+			if serverErr := <-done; serverErr == nil {
+				t.Fatal("証明書拒否を確認できませんでした")
+			}
+		})
+	}
+}
+func TestSQLServerPoolConnectionLifetime(t *testing.T) {
+	cert, path := sqlServerTestCertificates(t, false)
+	l, cfg := startSQLServerTestListener(t)
+	cfg.DBCAFile = path
+	cfg.MaxOpenConnections = 3
+	cfg.MaxIdleConnections = 2
+	first := acceptSQLServerTestConn(l, cert, "", nil)
+	pool, err := openSQLServer(cfg, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	a, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.PingContext(ctx); err != nil {
+		t.Fatal("起動確認で解放した接続を再利用できません")
+	}
+	entered := make(chan string, 1)
+	stalled := acceptSQLServerTestConn(l, cert, "Ping", entered)
+	short, end := context.WithTimeout(ctx, 350*time.Millisecond)
+	defer end()
+	failed := make(chan error, 1)
+	go func() {
+		c, err := pool.Conn(short)
+		if c != nil {
+			c.Close()
+		}
+		failed <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("新規接続がPingに到達しません")
+	}
+	second := acceptSQLServerTestConn(l, cert, "", nil)
+	b, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := <-failed; err == nil || !strings.Contains(err.Error(), "時間切れ") {
+		t.Fatalf("呼出元の期限 err=%v", err)
+	}
+	if err := <-stalled; err != nil {
+		t.Fatal(err)
+	}
+	if err := a.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := pool.Stats(); s.OpenConnections != 2 || s.InUse != 2 || s.MaxOpenConnections != 3 {
+		t.Fatalf("プール統計=%+v", s)
+	}
+	a.Close()
+	b.Close()
+	pool.Close()
+	for _, done := range []<-chan error{first, second} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("プール終了後に接続が残っています")
+		}
+	}
+}
+
+func TestSQLServerConnectionErrorPrivacy(t *testing.T) {
+	const marker = "fixture-sensitive-detail"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{mssql.Error{Number: 18456, Message: marker}, "認証"},
+		{fmt.Errorf("TLS Handshake failed: %s", marker), "TLS"},
+		{&net.OpError{Op: "dial", Err: errors.New(marker)}, "ネットワーク"},
+		{fmt.Errorf("%s: %w", marker, context.DeadlineExceeded), "時間切れ"},
+		{errors.New(marker), "接続またはPing"},
+	} {
+		safe := safeSQLServerError(tc.err)
+		if strings.Contains(safe.Error(), marker) || !strings.Contains(safe.Error(), tc.want) {
+			t.Fatal("接続エラーの分類が不正です")
+		}
+		for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+			buf := captureServiceLogs(t, level)
+			logServiceError(slog.LevelError, "database_connect_failed", safe)
+			if strings.Contains(buf.String(), marker) || !strings.Contains(buf.String(), tc.want) {
+				t.Fatal("接続ログの秘匿または分類に失敗")
+			}
+		}
+	}
+}
+
+func TestSQLServerFailureStopsStartup(t *testing.T) {
+	for _, mode := range []string{"HTTP", "MCP"} {
+		for _, level := range []string{"info", "debug"} {
+			t.Run(mode+"/"+level, func(t *testing.T) {
+				dir := t.TempDir()
+				configFile, apiFile := filepath.Join(dir, "config.json"), filepath.Join(dir, "api.json")
+				writeTestFile(t, apiFile, `{}`)
+				cfg := sqlServerTestConfig()
+				cfg.DBPasswordEnv = "NYAN_TEST_SQLSERVER_STARTUP_EMPTY"
+				cfg.Log.Level = level
+				t.Setenv(cfg.DBPasswordEnv, "")
+				content, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, configFile, string(content))
+				args := []string{"-test.run=^TestTLSStartupCommandHelper$", "--", "--config", configFile, "--api", apiFile}
+				if mode == "MCP" {
+					args = append(args, "--mcp-server", "fixture")
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], args...)
+				cmd.Env = append(os.Environ(), "NYAN_TLS_STARTUP_HELPER=1")
+				output, err := cmd.CombinedOutput()
+				if err == nil || ctx.Err() != nil || !bytes.Contains(output, []byte("database_connect_failed")) || !bytes.Contains(output, []byte("DBPasswordEnv")) {
+					t.Fatal("受付前の接続設定エラーを確認できません")
+				}
+				for _, s := range []string{cfg.DBPassword, cfg.DBUsername, cfg.DBName, cfg.DBPasswordEnv, "sqlserver://", "http_server_starting", "mcp_stdio_starting", "api_config_loaded"} {
+					if bytes.Contains(output, []byte(s)) {
+						t.Fatal("秘密情報または受付開始を出力しました")
+					}
+				}
+			})
+		}
+	}
+}
+
+// tools/sqlserver-connection/run.sh からだけ明示的に実行する、専用DBの読取り試験。
+func TestSQLServerLiveConnection(t *testing.T) {
+	path := os.Getenv("NYANQL_SQLSERVER_LIVE_CONFIG")
+	if path == "" {
+		t.Skip("専用SQL Serverでの読取り試験は端末から明示的に実行")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("一時設定を読めません")
+	}
+	var cfg Config
+	if json.Unmarshal(raw, &cfg) != nil || cfg.DatabaseType != "sqlserver" || cfg.DBHost != "127.0.0.1" || cfg.DBPort != "11433" || cfg.DBName != "nyanql_sqlserver_test" || cfg.DBUsername != "nyanql_probe_login" || cfg.DBPassword != "" || cfg.DBPasswordEnv != "NYANQL_SQLSERVER_LIVE_PASSWORD" || cfg.DBTrustServerCertificate || cfg.DBCAFile == "" || cfg.MaxOpenConnections != 2 || cfg.MaxIdleConnections != 2 {
+		t.Fatal("専用DBの試験条件と異なります")
+	}
+	if err := adjustPaths(filepath.Dir(path), &cfg); err != nil {
+		t.Fatal("試験CAのパス解決に失敗")
+	}
+	old := dbType
+	t.Cleanup(func() { dbType = old })
+	pool, err := connectDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if stats := pool.Stats(); stats.OpenConnections != 1 || stats.Idle != 1 || dbType != "sqlserver" {
+		t.Fatal("起動Ping後にアイドル接続がありません")
+	}
+	t.Log("本体connectDBの起動Ping成功")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	connect := func() *sql.Conn {
+		c, err := pool.Conn(ctx)
+		if err != nil {
+			t.Fatal("プール接続の取得に失敗")
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	session := func(c *sql.Conn) int {
+		var n int
+		if err := c.QueryRowContext(ctx, `SELECT @@SPID WHERE DB_NAME()=@p1 AND ORIGINAL_LOGIN()=@p2`, cfg.DBName, cfg.DBUsername).Scan(&n); err != nil || n <= 0 {
+			t.Fatal("専用DB・専用ログイン・セッションの照合に失敗")
+		}
+		return n
+	}
+	first := connect()
+	id := session(first)
+	var one int
+	if err := first.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatal("SELECT 1の照合に失敗")
+	}
+	const sample = "日本語 O'Reilly"
+	q, args, err := prepareQueryWithParams("SELECT CAST(/*value*/'sample' AS nvarchar(64))", map[string]any{"value": sample})
+	if err != nil || len(args) != 1 {
+		t.Fatal("バインド変換に失敗")
+	}
+	var value string
+	if err := first.QueryRowContext(ctx, q, args...).Scan(&value); err != nil || value != sample {
+		t.Fatal("文字列の別引数による完全一致に失敗")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal("接続をプールに戻せません")
+	}
+	reused := connect()
+	if session(reused) != id {
+		t.Fatal("同一物理接続が再利用されませんでした")
+	}
+	other := connect()
+	second := session(other)
+	if second == id || pool.Stats().InUse != 2 {
+		t.Fatal("別の物理接続を確認できません")
+	}
+	if err := reused.PingContext(ctx); err != nil {
+		t.Fatal("2接続確立後の再利用接続でPing失敗")
+	}
+	t.Logf("SELECT 1・文字列完全一致・同一セッション再利用・別セッション確立に成功（セッション %d / %d）", id, second)
 }

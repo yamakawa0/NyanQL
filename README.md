@@ -100,7 +100,7 @@ SELECT句の `AS` で指定した列名が、そのままJSONの項目名にな�
 - SQLite
 - DuckDB
 
-`config.json` の `DBType` に、`mysql`、`postgres`、`sqlite`、`duckdb` のいずれかを指定します。
+`config.json` の `DBType` で `mysql`、`postgres`、`sqlite`、`duckdb` を選べます。開発中の `sqlserver` ではSQL Server認証による接続と2Way SQLのパラメータ変換を実装しています。[設定と検証範囲](docs/sqlserver/stage03-connection.md)を確認してください。
 
 ---
 
@@ -267,11 +267,14 @@ HTTP 200で次のJSONが返ります（キーの順序は問いません）。�
 | `version` | `/nyan/` で返す設定上のバージョンです。 |
 | `Port` | NyanQLが待ち受けるポート番号です。 |
 | `CertPath`, `KeyPath` | 両方を指定するとHTTPSで起動します。空ならHTTPで起動します。 |
-| `DBType` | `mysql`、`postgres`、`sqlite`、`duckdb` のいずれかを指定します。 |
+| `DBType` | `mysql`、`postgres`、`sqlite`、`duckdb`、または開発中の `sqlserver` を指定します。 |
 | `DBName` | データベース名、またはSQLite/DuckDBのファイルパスです。 |
-| `DBUser`, `DBPassword` | MySQL/PostgreSQLへ接続するユーザー名・パスワード（文字列）です。HTTPの `BasicAuth` とは独立しています。SQLite/DuckDBの接続には使いません。 |
-| `DBHost` | MySQL/PostgreSQLの接続先ホスト（文字列）です。SQLite/DuckDBの接続には使いません。 |
-| `DBPort` | MySQL/PostgreSQLの接続先ポートを文字列で指定します（例：`"3306"`、`"5432"`）。SQLite/DuckDBの接続には使いません。 |
+| `DBUser`, `DBPassword` | MySQL/PostgreSQL/SQL Serverへ接続するユーザー名・パスワード（文字列）です。HTTPの `BasicAuth` とは独立しています。SQLite/DuckDBの接続には使いません。 |
+| `DBHost` | MySQL/PostgreSQL/SQL Serverの接続先ホスト（文字列）です。SQLite/DuckDBの接続には使いません。 |
+| `DBPort` | MySQL/PostgreSQL/SQL Serverの接続先ポートを文字列で指定します。SQL Serverのみ省略時は `"1433"` です。SQLite/DuckDBの接続には使いません。 |
+| `DBPasswordEnv` | SQL Server専用。指定した環境変数が未設定・空なら起動エラーです。省略時は `DBPassword` を使います。 |
+| `DBCAFile` | SQL Server専用。OS標準の信頼ルートに加えるCA証明書（PEM）のパスです。相対パスは設定ファイル基準です。 |
+| `DBTrustServerCertificate` | SQL Server専用。既定は `false` で証明書を検証します。`true` は隔離した試験環境だけで明示します。 |
 | `MaxOpenConnections` | DB接続プールの最大オープン接続数（整数）。正数ならその値、未指定・0・負数なら無制限です。 |
 | `MaxIdleConnections` | プールに保持する最大アイドル接続数（整数）。正数ならその値を設定します。未指定・0・負数ならGoの `database/sql` の既定値を使います。 |
 | `ConnMaxLifetimeSeconds` | DB接続を再利用できる最大時間（整数、秒）。正数ならその時間、未指定・0・負数なら経過時間による破棄を設定しません。 |
@@ -2152,4 +2155,4 @@ NyanQLは開発中のソフトウェアです。ただし、SQL実行、2way-SQL
 
 ## ライセンス
 
-NyanQLはMITライセンスで公開されています。
+NyanQLはMITライセンスで公開されています。SQL Serverドライバと関連ライブラリの通知は [SQLSERVER-LICENSES.txt](SQLSERVER-LICENSES.txt) に同梱しています。
