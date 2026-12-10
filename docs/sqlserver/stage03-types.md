@@ -1,10 +1,10 @@
-# 段階03　SQL Serverの型観測とJSON入出力仕様案
+# 段階03　SQL Serverの型観測・JSON出力契約と製品試験
 
-**R06の型観測・仕様案作成完了、製品JSON仕様の合意待ち、製品の型変換実装は未着手。** 2026年12月10日開始時のブランチは `feature/sqlserver`、HEADと追跡先 `origin/feature/sqlserver` はともに `18043e97cdfcdbc8d78985033df5251b7baf9b76`。作業ツリーはクリーンだった。
+**R06の出力変換を実装・ChatGPTレビュー待ち。** 今回の開始時点で `feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は `b729c45d863a336a2b39d8b380ed9bc45eeee69f` で一致し、作業ツリーはクリーンだった。このコミットの型観測・仕様案・入力精度調査はChatGPTレビュー済み・受理。以下の出力表が製品契約として採用された。全入口での精密入力の強制は未決であり、R06全体、T09〜T13全体、T01〜T14全体の合格判定はしない。
 
-開発指示書 v1.0（配布PDF）のR06型対応表（p.5）を出発点とし、[12月3日の作成者回答](clarifications-2026-12-03.md)を優先した。今回受理されたのは [R05の実装とP2修正](stage03-output.md)。以下の「推奨」はR06のレビュー案であり、現在の製品がこのJSONを返すという意味ではない。
+前回の調査開始コミットは `18043e97cdfcdbc8d78985033df5251b7baf9b76`。開発指示書 v1.0（配布PDF）のR06型対応表（p.5）と[12月3日の作成者回答](clarifications-2026-12-03.md)に基づく。先行する[R05の実装とP2修正](stage03-output.md)の受理状態に変更はない。
 
-## 専用SQL Serverで確認した事実
+## 前回調査で専用SQL Serverから得たScan値
 
 **6群54列すべてが期待値と一致。** [列別の実測表](stage03-types-observations.md)に、宣言型、列名、DB型名、推奨Scan型、長さ、精度・scale、NULL可能性と各情報の有無、実際のGo型、値・NULL・照合結果を示す。ソースと各CASTの入力は [本体試験の `TestR06LiveTypes`・`r06TypeGroups`](../../main_test.go) にある。
 
@@ -16,7 +16,7 @@
 | SQLと期限 | 接続開始・Pingに30秒、取得と調査には合計50秒、各型群に8秒、試験プロセスに90秒の上限。1本の物理接続でDB名・ログイン・版を照合し、整数11列、十進数8列、近似数と真偽5列、文字列13列、日時12列、バイナリとGUID 5列の順に各1回SELECT。追加行・追加結果・読取り終了も検査 |
 | 入力と記録 | 列ごとに `CAST(@pN AS 型) AS [列名]`。精密数値を含む通常値はGoの文字列引数、SQL NULLと所定のバイナリ定数のみSQLリテラル。UNION・書込み・一時表・権限変更は使用しなかった。整数・十進数の診断は文字列、バイト列はコピー後の長さと16進、浮動小数点は64ビットのビット列も記録 |
 
-開始コミットに観測試験を追加した時点の `main_test.go` のSHA-256は `df171a1805db42ca1f3672a63ed8eba5b82c5b3a46aba4d8bdabd93927729c2a`。最終ファイルではその末尾に接続不要の試験・ヘルパーを追記した。実行バイナリのSHA-256は `164e927588022cb8c84a90cff9b32e0f6863d5696f1e41abd7be498169036169`、ビルド情報は `231431cf2b70bdeef29b54575e8f36022d5c92269b5afdb08898471f565cde7b`。実行に使用したマニフェストとの一致を確認した。再現時は[接続試験のビルド手順](stage03-connection.md)で新しい作業ツリー外ディレクトリに試験バイナリとマニフェストを作り、最後のコマンドを `/bin/bash tools/sqlserver-connection/run.sh "$out" types` とする。`run.*` の中に時刻・版・終了状態・列別の照合記録ができる。CA、秘密、生ログ、バイナリはGitの対象外。
+開始コミットに観測試験を追加した時点の `main_test.go` のSHA-256は `df171a1805db42ca1f3672a63ed8eba5b82c5b3a46aba4d8bdabd93927729c2a`。調査コミットではその末尾に接続不要の試験・ヘルパーを追記した。実行バイナリのSHA-256は `164e927588022cb8c84a90cff9b32e0f6863d5696f1e41abd7be498169036169`、ビルド情報は `231431cf2b70bdeef29b54575e8f36022d5c92269b5afdb08898471f565cde7b`。実行に使用したマニフェストとの一致を確認した。再現時は[接続試験のビルド手順](stage03-connection.md)で新しい作業ツリー外ディレクトリに試験バイナリとマニフェストを作り、最後のコマンドを `/bin/bash tools/sqlserver-connection/run.sh "$out" types` とする。`run.*` の中に時刻・版・終了状態・列別の照合記録ができる。CA、秘密、生ログ、バイナリはGitの対象外。
 
 [段階02の実測](stage02-results.md)から引き継ぐのは、BIGINTの最小・最大（符号付き64ビット整数）、DECIMAL(38,18)の正の38桁と末尾0、DATETIMEOFFSET(7)の `+09:00` と小数秒7桁、非対称な既知GUID、先頭0を含むVARBINARY `00ff80`。今回はこれらの試験を再実行していない。
 
@@ -32,11 +32,11 @@
 
 [値の読取り・列メタデータ](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/types.go)では、DECIMALを符号・整数部のバイト列・scaleから組み立て、MONEY系を4桁にスケーリングする。DATETIMEOFFSETはオフセット分を使って現地時刻と固定ゾーンを構成する。[引数検査](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/mssql_go19.go)と[引数エンコード](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/mssql.go)では、通常のGo文字列はNVARCHAR、int64は8バイト整数、float64は8バイト浮動小数点になる。既に失った十進の桁を補う処理はない。[UniqueIdentifier.Scan](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/uniqueidentifier.go)は16バイトをコピーし、先頭から4・2・2バイトの各区間を反転する。`String()` は大文字なので、下記の小文字表記には正規化が必要。この説明は現行の接続設定と固定ドライバについてのもの。
 
-## 推奨するJSON出力契約
+## 合意したJSON出力契約
 
-すべての対応型で **SQL NULLはJSONリテラル `null`** とする。以下のGo型は非NULL値。メタデータ欄の `s` は宣言scale。「未提供」は `ok=false` の意味。数値の大きさやデータの中身で同一DB型のJSON型を切り替えない。
+すべての対応型で **SQL NULLはJSONリテラル `null`** とする。以下のGo型は非NULL値。メタデータ欄の `s` はドライバが結果列に公開するscale。「未提供」は `ok=false` の意味。数値の大きさやデータの中身で同一DB型のJSON型を切り替えない。
 
-| SQL Server型 | 実測Go型・主要メタデータ | 推奨JSON型・例 | NULL以外の境界・根拠 |
+| SQL Server型 | 実測Go型・主要メタデータ | 製品のJSON型・例 | NULL以外の境界・根拠 |
 | --- | --- | --- | --- |
 | TINYINT / SMALLINT / INT | 各DB型名、int64 | 整数 `255`、`-32768`、`-2147483648` | いずれも安全な整数範囲。0は数値 `0` |
 | BIGINT | BIGINT、int64 | 十進整数文字列 `"9223372036854775807"` | 小さな値も `"0"` や `"1"`。JSの安全整数境界をまたいでも型が安定する |
@@ -55,15 +55,15 @@
 | BINARY(n) / VARBINARY(n/MAX) | BINARY/VARBINARY、[]byte。n指定の長さあり。MAXは今回未実測 | 標準Base64文字列（必要な `=` 付き、改行なし）。`00ff80` → `"AP+A"`、`00ff0000` → `"AP8AAA=="` | バイナリの空値は `""`、NULLは `null`。固定長の補完0も含める |
 | UNIQUEIDENTIFIER | UNIQUEIDENTIFIER、[]byte（非NULLは16バイト） | 小文字の8-4-4-4-12形式 `"00112233-4455-6677-8899-aabbccddeeff"` | 上記のバイト順で復元。ゼロは `"00000000-0000-0000-0000-000000000000"`。生バイトの単純な16進化は不可 |
 
-**合意を求める選択。** BIGINTと固定小数を文字列にすることでクライアントと中継JSで精度を維持する。十進数はDB列のscaleを契約とし、入力した余分な表記自体の保存は約束しない。日時はSQL Serverが保存・返却した値の各成分を使い、Goの `RFC3339Nano` 一律変換による末尾0の脱落を避ける。UTCオフセットの出力は `Z` と混在させず `+00:00` に統一する。いずれも具体例は上表のとおり。型ごとの精度・丸めについては[SQL Serverの精度とscale](https://learn.microsoft.com/en-us/sql/t-sql/data-types/precision-scale-and-length-transact-sql)、[DATETIME](https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetime-transact-sql)、[DATETIMEOFFSET](https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetimeoffset-transact-sql)も参照。
+**採用理由。** BIGINTと固定小数を文字列にすることでクライアントと中継JSで精度を維持する。十進数はDB列のscaleを契約とし、入力した余分な表記自体の保存は約束しない。日時はSQL Serverが保存・返却した値の各成分を使い、Goの `RFC3339Nano` 一律変換による末尾0の脱落を避ける。UTCオフセットの出力は `Z` と混在させず `+00:00` に統一する。いずれも具体例は上表のとおり。型ごとの精度・丸めについては[SQL Serverの精度とscale](https://learn.microsoft.com/en-us/sql/t-sql/data-types/precision-scale-and-length-transact-sql)、[DATETIME](https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetime-transact-sql)、[DATETIMEOFFSET](https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetimeoffset-transact-sql)も参照。
 
-**未知型・情報不足の推奨。** 行を出す前に列型と必須メタデータを確認する。DECIMALは有効なp・s（1≦p≦38、0≦s≦p）、TIME系の可変小数秒は0〜7の有効なsを要する。たとえばTIMEでscale未提供なら `"03:04:05"` と推測せず結果全体をエラーにする。一方、MONEYではscale未提供が実測どおりであり、型定義の4桁を使う。長さ・Nullableの未提供だけでは失敗にせず、値のnilを個別に扱う。対応型でも不正な桁列、想定外のGo型、不正なGUID長、非有限数、サイズ超過は既存の結果読取りエラー経路へ渡す。部分成功や値の文字列化で続行しない。エラーには原因種別・列番号までで足りる。例は「列2の小数秒精度を取得できません」。SQL本文・値を応答やログへ出さない。
+**未知型・情報不足の扱い。** 行を出す前に列型と必須メタデータを確認する。DECIMALは有効なp・s（1≦p≦38、0≦s≦p）、TIME系の可変小数秒は0〜7の有効なsを要する。たとえばTIMEでscale未提供なら `"03:04:05"` と推測せず結果全体をエラーにする。一方、MONEYではscale未提供が実測どおりであり、型定義の4桁を使う。長さ・Nullableの未提供だけでは失敗にせず、値のnilを個別に扱う。対応型でも不正な桁列、想定外のGo型、不正なGUID長、非有限数、サイズ超過は既存の結果読取りエラー経路へ渡す。部分成功や値の文字列化で続行しない。型定義・値の変換エラーには原因種別と1始まりの列番号を付ける。例えば、列2でTIMEのscaleが未提供なら、列番号と小数秒精度のエラーを返す。SQL本文・値を応答やログへ出さない。
 
-対象は上表の型。SQL Server 2025のネイティブJSON、sql_variant、空間型、hierarchyid、XML、旧LOB、rowversion、ユーザー定義型などには今回の契約を自動適用しない。未対応列は明示エラーを推奨する。利用者が型の意味を決められる場合はSQLで対応型へ明示CASTする。ドライバが基底型しか公開しない型はDB型名だけでは識別できないため、識別を保証せず別途調査する。
+対象は上表の型。SQL Server 2025のネイティブJSON、sql_variant、空間型、hierarchyid、XML、旧LOB、rowversion、ユーザー定義型などには今回の契約を自動適用しない。ドライバが未対応のDB型名を返した時点で明示エラーとする。利用者が型の意味を決められる場合はSQLで対応型へ明示CASTする。ドライバが基底型しか公開しない型はDB型名だけでは識別できないため、元の型の識別・意味は保証せず、公開された基底型で変換する。SQL解析やカタログ照会は行わない。
 
 ## 入力精度と検証の境界
 
-**推奨する公開入力。** BIGINT・DECIMAL・NUMERIC・MONEY・SMALLMONEYには符号付きの十進**文字列**を要求する。空文字・空白・桁区切り・指数・先頭のプラスを認めず、整数部を必須とする。例は下記のとおり。小数部は宣言scaleまで、短い場合はDBのCASTで補う（`"1.2"` → DECIMAL(6,3)の出力 `"1.200"`）。過剰な桁や型の範囲外は拒否を推奨する。BIGINTは−9223372036854775808〜9223372036854775807。固定小数は整数部の有効桁数・小数桁数を別々に検査し、MONEY系は固有の上下限も検査する。桁数確認や比較をJavaScript Numberに変換して行わない。SQL NULLを許すかは個々の入力契約で決める。
+**精密数値を公開するAPIの基本契約。** BIGINT・DECIMAL・NUMERIC・MONEY・SMALLMONEYには符号付きの十進**文字列**を要求する。空文字・空白・桁区切り・指数・先頭のプラスを認めず、整数部を必須とする。例は下記のとおり。小数部は宣言scaleまで、短い場合はDBのCASTで補う（`"1.2"` → DECIMAL(6,3)の出力 `"1.200"`）。過剰な桁や型の範囲外は拒否を推奨する。BIGINTは−9223372036854775808〜9223372036854775807。固定小数は整数部の有効桁数・小数桁数を別々に検査し、MONEY系は固有の上下限も検査する。桁数確認や比較をJavaScript Numberに変換して行わない。SQL NULLを許すかは個々の入力契約で決める。
 
 入力例とそれに対応するSQLは次のとおり。実際に送るSQLには `@p1` 等が入り、桁列・符号は別引数に残る。サンプルの引用符付き既定値は入力スキーマの生成にも効く。
 
@@ -86,6 +86,8 @@ SELECT CAST(/*i53*/'0' AS BIGINT) AS i53,
 ```
 
 ### 経路別の確認
+
+数値入力の丸めは現行コードの診断結果であり、将来も維持すべき製品仕様ではない。[配布README](../../README.md#sqlserver-json)に、文字列を検証するAPIの設定・リクエスト・結果と、直接JSから実行する場合の検証例を掲載した。
 
 [計測試験 `TestR06InputPrecision`](../../main_test.go) は、上の3項目を各ハンドラ、スキーマ生成、2Way SQL、`database/sql` に通した。計測用ドライバは固定版の `mssql.Conn.CheckNamedValue` で引数を検査した後、QueryContextのSQL、引数の順番・Go型・値を照合する。DBで結果を計算しないため、この7経路の試験を実SQL Server経由の往復とは数えない。
 
@@ -131,17 +133,37 @@ SELECT CAST(/*i53*/'0' AS BIGINT) AS i53,
 
 4製品を揃えた実接続試験ではない。SQL Serverのバイナリ・十進の `[]byte` にこの既存推定を適用すると型の意味を失う。
 
-静的出力は `generateSQLOutputSchemaFromSource` で確実な別名だけを必須キーにし、値のスキーマは `{}`。列不明時は追加プロパティを許す。`TestR06ProposedValuesFitSchema` で明示別名とワイルドカード双方の応答スキーマに、BIGINTや十進の文字列、日時、Base64、GUID、JSONに見える文字列、数値、false、空文字、nullの例を通した。値の提案と矛盾はなく、静的生成にSQL式の型推定を追加する必要はない。これは値の型をスキーマが強制することや、製品変換の実装済みを意味しない。型を公開したいAPIは個別の出力スキーマを明示する。
+静的出力は `generateSQLOutputSchemaFromSource` で確実な別名だけを必須キーにし、値のスキーマは `{}`。列不明時は追加プロパティを許す。`TestR06ProposedValuesFitSchema` で明示別名とワイルドカード双方の応答スキーマに、BIGINTや十進の文字列、日時、Base64、GUID、JSONに見える文字列、数値、false、空文字、nullの例を通した。値の提案と矛盾はなく、静的生成にSQL式の型推定を追加する必要はない。このスキーマは値の型を強制しない。製品による実際の変換は後述の試験で独立に確認する。型を公開したいAPIは個別の出力スキーマを明示する。
 
-## 仕様合意後の最小変更と検証
-
-1. 本体の `RowsToJSON` のSQL Server分岐で1結果につき一度だけ `ColumnTypes()` を取得する。列メタデータを検証し、行ごとにSQL Server専用の値変換を呼ぶ。4DBのバイト列推定、共通の行組立・JSON生成、件数・サイズ制限、空結果の外形、APIとJSの返し分けは維持する。出力長はBase64化、エスケープ、時刻の固定桁を含む最終JSONで確認する。MAX宣言長からの大きな先行確保を避ける。
-2. 型別表で境界値、scale=0と情報欠落、固定桁、日時の丸め・元オフセット、非対称GUID、空とNULL、Base64の可逆性を試験する。未知型・不正メタデータ・異なるScan型・不正長・結果上限直前と超過を含め、読取りエラーが各経路に伝わり、共有トランザクションで先行書込みがコミットされないことを確認する。
-3. R05の経路試験にSQL Serverの型付き行を加える。HTTP・JSON-RPC・内部API・JS・MCP双方で精密文字列を維持し、MCPのtextとstructuredContentで値が一致すること、明示スキーマの検証、0行・通常更新が従来どおりであることを確認する。公開入力は前述の文字列＋CASTを基本とし、強制箇所の拡大・バイナリ入力補助は合意の範囲に限る。
-4. 上記の4DB基準と既存の全試験で共通部分を保護する。7経路すべての実SQL Server試験、既存4DBすべての実接続回帰、別エディション・別版・各種照合順序での検証は未実施。R03全体、T09〜T13全体、T01〜T14全体の合格判定は行っていない。
-
-## 今回の自動検証
+## 調査コミット b729c45 の検証記録
 
 ソース外の一時コピーで、Go 1.27.4・Xcode 13.3・CGO有効・Go Modules読み取り専用の `go test -count=1 -v ./...` を実行。最上位339件成功、失敗0件、14件スキップ、49.306秒。スキップは従来の旧MCP・別管理資材・VPS設定関係11件と、明示実行のSQL Server試験3件。今回の型観測だけは別に専用DBで成功した。接続試験、R04境界調査、R05実DB試験は再実行していない。
 
 新しい接続不要の試験3件は通常実行と `-race` の両方で成功。`go vet ./...` と `go build -trimpath -o … main.go` も成功し、macOS arm64の実行形式を確認した。対象macOS 12.3とGoオブジェクト13.0の差に関する既存のリンク警告は残る。gofmt、シェル構文、差分の空白、文書のローカルリンクを確認し、観測表54列を実行記録に照合した。製品コード・本体の依存・共通デコーダに変更はない。
+
+## 製品の型変換とAPI例
+
+[本体のRowsToJSON](../../main.go)がSQL Serverの結果セットの先頭で一度だけ `ColumnTypes()` を取得し、[列ごとの変換処理](../../internal/sqlserverjson/column.go)を行の走査前に選ぶ。SQL本文、宣言元の列・表、Length、Nullable、ScanTypeから型を推測しない。固定小数はドライバのASCII表現の符号・桁・小数点・precision・scaleを検査する。precision=scaleで整数部が0のケースも扱う。MONEY系はDB型名から4桁とする。日時の表示形式は列ごとに決め、受け取った現地成分を使う。SQL NULLの判定はScan値のnilだけで行う。
+
+SQL Serverで変換した値を行マップへ直接格納し、4DBのバイト列推定には渡さない。共通のJSONエンコードでエスケープ後の最終サイズを検査する。Base64は残りサイズから符号化可能な入力長も先に検査する。エラーは既存の結果読取り失敗の経路に伝え、部分行を返さない。共有トランザクションでは捕捉された例外も失敗として扱う。0行応答と通常更新の経路別の外形は[R05](stage03-output.md)のままである。
+
+[同梱SQL](../../sql/sqlserver/precise_values.sql)と[同梱ParamCheck](../../javascript/sqlserver/precise_check.js)は、BIGINTとDECIMAL(38,18)の読み取り専用API例。JSのNumber・parseFloatを介さず、整数の符号・桁数・同じ長さでの辞書順と、固定小数の整数部・小数部の桁数で検査する。`nyanRunSQL` の直接呼出しや内部SQL実行関数を含む全入口への強制は行っていない。共通デコーダ、SQLのCASTからの型推論、精密パラメータの登録機構は変更していない。バイナリ入力の自動復号も対象外。
+
+## 出力実装の試験
+
+[本体の試験](../../main_test.go)の `TestR06JSONValues` は段階02・54列の観測を根拠に、ドライバが返すGo型と列情報を与え、製品の `RowsToJSON` を介したJSONの型・値を照合する。BIGINT両端、38桁十進、precision=scale、TIMEの7桁目、正負・ゼロオフセット、ゼロ時刻・ゼロGUID、非対称GUID、バイナリ復号、空とNULLを含む。`TestR06JSONErrorsAndLimits` は0行とNULLのみの行での未知型・メタデータ不足、2行目の変換失敗時の部分結果破棄、最終JSONサイズと行数上限を確認した。
+
+`TestR06JSONAcrossRoutes` ではHTTP、JSON-RPC、内部SQL API、nyanRunSQL、nyanCallMe、MCP HTTP・stdioの7経路で精密文字列を照合し、MCPのtextとstructuredContentも比較。R05の経路試験を拡張し、変換失敗時のエラー伝播と先行書込みのロールバックを別接続から確認した。nyanRunSQL・nyanCallMeの例外をJSが捕捉した場合も含む。`TestR06PreciseAPIExample` は配布するSQL・JSを読み込み、正負の境界・桁超過・JSON数値・不正書式のHTTP応答とDBに渡る引数を検査した。これらは計測用ドライバを使用する。既存4DBは上記の回帰基準と自動試験により確認し、4製品を揃えた実接続回帰とは扱わない。
+
+**自動試験とビルド。** 2026年12月10日、前回と同じmacOS arm64、Go 1.27.4、Xcode 13.3、CGO有効、Go Modules読み取り専用で実行した。開始コミットの一時コピーへ変更済みソースと配布例を反映した `go test -count=1 -v ./...` は最上位343件成功、失敗0件、15件スキップ（49.668秒）。従来の11件と明示実行のSQL Server試験4件がスキップ対象。このうち新しい製品JSON試験だけを次のとおり別途実行した。R05・R06・引数上限の関連試験は `-race` でも最上位14件成功、失敗0件、明示実DB試験3件スキップ（2.602秒）。`go vet ./...`、gofmt、シェル構文、差分検査、配布と同じ `main.go` 指定のビルドが成功した。成果物はMach-O arm64。Goオブジェクトの対象macOS 13.0とリンク対象12.3の差による従来の警告は残る。
+
+### 代表値の実SQL Server → 製品JSON
+
+| 確認 | 実結果 |
+| --- | --- |
+| 実行条件 | 2026-12-10 13:33:48 JST（04:33:48 UTC）、0.21秒、終了コード0。バージョン `17.0.5065.9`、Standard Developer Edition (64-bit)、go-mssqldb v1.12.0 |
+| 接続とSQL | 既存SSHトンネル、専用DB・ログイン、既存CA・証明書検証を使用。30秒上限の起動後、20秒のcontextで同じ物理接続上のDB名・ログイン・製品版を確認し、代表値のSELECTを1回実行。永続・一時オブジェクトの作成、書込み、権限変更なし |
+| 製品出力 | 1行13列のJSON型と値がすべて期待どおり。BIGINT最大値、末尾0のDECIMAL(38,18)、SMALLMONEYの `"0.0100"`、非対称GUIDの小文字表記、BINARYの補完込み `"AP8AAA=="`、空バイナリとNULL、DATEの `"0001-01-01"`、TIMEの `"00:00:00.0000001"`、負・ゼロのオフセット、日時のNULL、JSON風Unicode文字列 |
+| 実行物との対応 | `TestR06LiveJSON` のSQL・別引数・期待JSONは[本体試験](../../main_test.go)に収録。試験バイナリSHA-256 `2bde6f088afaab9cec309f94ce29e8a82935f8e8789966904499822a09d7dcc1`、ビルド情報 `280329b504df0af20cac5c84bcde9ffa6ee1ebbbd7f57f17da59fb631100d8b6`。実行時の `main.go` は `3b1afbad88185a9130f7b9bbb01bdbe41ae99a001f8299ddb6547551657e67b6`、`internal/sqlserverjson/column.go` は `fde54211a97540681d6770ae9c4628ec08fc60e732ee98990636a35054fa2f7a`。最終製品ソースおよび当該試験関数の内容との一致を確認した |
+
+再現する場合は[接続試験の準備手順](stage03-connection.md)と同じ環境で作業ツリー外にバイナリとマニフェストを作る。ビルド情報の対象ソースには `internal/sqlserverjson/column.go` と `internal/tsql/result.go` も加える。最後はリポジトリのルートから `/bin/bash tools/sqlserver-connection/run.sh "$out" json` を実行する。パスワードは端末の非表示入力のみ。従来の接続、R04境界、R05実DB、54列の生値観測は再実行していない。代表値の製品変換は上記の1環境での確認であり、7経路すべての実SQL Server試験、既存4DBすべての実接続回帰、他の製品版・配布OSでの検証は未実施。

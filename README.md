@@ -300,7 +300,54 @@ NyanQLは `MaxIdleConnections` が0以下のとき `SetMaxIdleConns` を呼ば�
 
 `DBType` を `sqlserver` にし、`DBHost`、`DBName`、SQL Server認証の `DBUser` を指定します。`DBPort` は文字列で、省略時は `1433` です。`DBPasswordEnv` を使う場合、指定した変数が未設定・空なら起動を中止します。署名・有効期限・接続先名を検証するため、通常は `DBTrustServerCertificate` を `false` にします。独自CAは `DBCAFile` でOS標準の信頼ルートに追加できます。起動時と新規接続時はTCP接続からPingまで合計30秒が上限です。
 
-単一のSELECTと通常のINSERT・UPDATE・DELETE（CTE付きも可）、直接OUTPUTとOUTPUT INTOを扱います。ストアドプロシージャ・複数結果セットは対象外です。SQL Server製品型ごとのJSON変換は未確定です。
+単一のSELECTと通常のINSERT・UPDATE・DELETE（CTE付きも可）、直接OUTPUTとOUTPUT INTOを扱います。ストアドプロシージャ・複数結果セットは対象外です。型別のJSON表現と精密数値の入力例は[SQL Serverの結果列とJSON](#sqlserver-json)を参照してください。
+
+<a id="sqlserver-json"></a>
+#### SQL Serverの結果列とJSON
+
+SELECTと直接OUTPUTの各列を次の形式で返します。対応型のSQL NULLは常にJSONの `null` です。
+
+| SQL Serverの結果列型 | JSONの型と例 |
+| --- | --- |
+| TINYINT / SMALLINT / INT | 整数。例は `0`、`-32768` |
+| BIGINT | 十進整数の文字列。小さな値も `"1"`、最大値は `"9223372036854775807"` |
+| DECIMAL(p,s) / NUMERIC(p,s) | 十進文字列。結果列のscaleが4なら `"-12.3400"`、0なら `"12"` |
+| MONEY / SMALLMONEY | 小数4桁の文字列。例は `"0.0100"` |
+| FLOAT / REAL、BIT | 前者は有限のJSON数値、後者は `true` または `false` |
+| CHAR / NCHAR / VARCHAR / NVARCHAR（対応するMAXを含む） | JSON文字列。末尾空白・空文字を保持し、`"[1]"` や `"null"` も文字列のまま |
+| DATE、TIME(s) | 日付だけの `"0001-01-01"`、時刻だけの `"03:04:05.120"` |
+| SMALLDATETIME、DATETIME | オフセットなし日時。前者は秒まで、後者は小数3桁。例は `"2026-01-02T03:05:00"`、`"2026-01-02T03:04:05.007"` |
+| DATETIME2(s)、DATETIMEOFFSET(s) | 前者はオフセットなし。後者は元の現地時刻・オフセットのまま。例は `"2026-01-02T23:04:05.120-03:30"`。ゼロも `+00:00` |
+| BINARY / VARBINARY | 標準Base64の文字列。3バイト `00ff80` は `"AP+A"`、空は `""`。固定長の補完0も含む |
+| UNIQUEIDENTIFIER | SQL Serverのバイト順から復元した小文字GUID。例は `"00112233-4455-6677-8899-aabbccddeeff"` |
+
+TIME・DATETIME2・DATETIMEOFFSETの小数秒は結果列のscale桁に固定し、0なら小数点を付けません。時刻を暗黙にUTCへ換算しません。ドライバが基底型として返す別名型は、その基底型として扱います。元の別名やユーザー定義型固有の意味は保証しません。未知のDB型名、精度・scaleの必須情報不足、値の変換失敗はエラーです。0行でも列定義を検証します。ネイティブJSON、sql_variant、空間型等の専用変換はありません。
+
+**BIGINTとDECIMALの入力例。** 大きな整数や固定小数はクライアントから十進文字列で送り、2Way SQLの引数にバインドして明示CASTします。数値として一度丸められた桁は戻せません。SQL Serverで試すには、次の項目を利用中の `api.json` のトップレベルへ追加します。同梱の[入力チェック](javascript/sqlserver/precise_check.js)と[SQL](sql/sqlserver/precise_values.sql)を使う読み取り専用の例です。
+
+```json
+{
+  "precise": {
+    "paramCheck": "./javascript/sqlserver/precise_check.js",
+    "sql": ["./sql/sqlserver/precise_values.sql"]
+  }
+}
+```
+
+`POST /precise` のJSON本文に `{"id":"9007199254740993","amount":"1.2"}` を渡すと、応答の `result` は `[{"id":"9007199254740993","amount":"1.200000000000000000"}]` になります。SQLの本体は次のとおりです。
+
+```sql
+SELECT CAST(/*id*/'0' AS BIGINT) AS id,
+       CAST(/*amount*/'0' AS DECIMAL(38,18)) AS amount;
+```
+
+このAPIの `paramCheck`（旧名 `check`）は文字列の書式、BIGINTの上下限、十進の整数部20桁・小数部18桁までを桁列のまま検査します。`id` をJSON数値で渡した場合や、小数部が19桁の場合はHTTP 400です。**全SQLの引数を製品が自動検証するわけではありません。** SQLファイルを直接実行する `nyanRunSQL()` は対象APIのチェックを通らないため、呼出し側で検証します。例えば、同梱JSの `validPreciseValues` 関数をスクリプトにコピーし、次のように使います。
+
+```javascript
+const {id, amount} = nyanAllParams;
+if (!validPreciseValues(id, amount)) throw new Error("精密数値の入力が不正です");
+nyanRunSQL("./sql/sqlserver/precise_values.sql", {id, amount});
+```
 
 ### SQL結果の上限と共通JSの読込設定
 

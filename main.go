@@ -41,6 +41,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"NyanQL/internal/sqlserverjson"
 	"NyanQL/internal/tsql"
 
 	"github.com/dop251/goja"
@@ -6833,8 +6834,19 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		return nil, err
 	}
 
-	if dbType == "sqlserver" && len(columns) == 0 {
-		return nil, errors.New("SQL Serverの結果行に列情報がありません")
+	var converters []sqlserverjson.Converter
+	if dbType == "sqlserver" {
+		if len(columns) == 0 {
+			return nil, errors.New("SQL Serverの結果行に列情報がありません")
+		}
+		metadata, err := rows.ColumnTypes()
+		if err != nil {
+			return nil, err
+		}
+		converters, err = sqlserverjson.Plan(metadata)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var results []map[string]interface{}
 	values := make([]interface{}, len(columns))
@@ -6855,6 +6867,19 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		entry := make(map[string]interface{})
 		for i, col := range columns {
 			val := values[i]
+			if converters != nil {
+				if val != nil {
+					val, err = converters[i](val, maxBytes-estimatedJSONBytes)
+					if errors.Is(err, sqlserverjson.ErrSize) {
+						return nil, fmt.Errorf("SQL result exceeds the maximum JSON size of %d bytes", maxBytes)
+					}
+					if err != nil {
+						return nil, fmt.Errorf("SQL Serverの結果列%d: %w", i+1, err)
+					}
+				}
+				entry[col] = val
+				continue
+			}
 
 			switch v := val.(type) {
 			case []byte:

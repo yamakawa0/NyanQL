@@ -15260,8 +15260,9 @@ type r04SQLCall struct {
 	args   int
 }
 type r04SQLiteConnector struct {
-	path  string
-	calls []r04SQLCall
+	intColumns bool // SQL ServerのINT列を返す射影試験でのみ指定
+	path       string
+	calls      []r04SQLCall
 }
 
 func (c *r04SQLiteConnector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
@@ -15280,7 +15281,11 @@ type r04SQLiteConn struct {
 
 func (c *r04SQLiteConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	c.recorder.calls = append(c.recorder.calls, r04SQLCall{"Query", len(args)})
-	return c.SQLiteConn.QueryContext(ctx, q, args)
+	rows, err := c.SQLiteConn.QueryContext(ctx, q, args)
+	if err == nil && c.recorder.intColumns {
+		return r06SQLiteIntRows{rows}, nil
+	}
+	return rows, err
 }
 func (c *r04SQLiteConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.recorder.calls = append(c.recorder.calls, r04SQLCall{"Exec", len(args)})
@@ -16067,6 +16072,12 @@ func (r *r05Rows) Columns() []string {
 	}
 	return []string{"id", "名前"}
 }
+func (r *r05Rows) ColumnTypeDatabaseTypeName(i int) string {
+	if i == 0 {
+		return "INT"
+	}
+	return "NVARCHAR"
+}
 func (r *r05Rows) Close() error {
 	r.r.closed++
 	if r.r.failure == "close" {
@@ -16083,6 +16094,9 @@ func (r *r05Rows) Next(dest []driver.Value) error {
 	}
 	r.sent++
 	dest[0], dest[1] = int64(r.sent), fmt.Sprintf("値%d", r.sent)
+	if r.r.failure == "conversion" && r.sent == r.r.count {
+		dest[0] = "非公開の試験値"
+	}
 	return nil
 }
 func (r *r05Rows) HasNextResultSet() bool { return r.r.failure == "extra" || r.r.failure == "advance" }
@@ -16190,6 +16204,7 @@ func r05Route(t *testing.T, route string, files []string) (any, error) {
 			rec := performTestMCPRequest(t, snapshot, server, msg, "")
 			v = decodeTestJSONObject(t, rec.Body.Bytes())
 		} else {
+			server.Transport = "stdio"
 			state := mcpStdioReady
 			v, _ = handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(msg))
 		}
@@ -16223,7 +16238,7 @@ func TestR05Routes(t *testing.T) {
 			{"直接INSERT", "INSERT t OUTPUT inserted.id, inserted.n AS [名前] VALUES(1)", "Query", "", 1}, {"直接UPDATE", "UPDATE t SET n=2 OUTPUT inserted.id, inserted.n AS [名前]", "Query", "", 2},
 			{"直接DELETE0行", "DELETE t OUTPUT deleted.id, deleted.n AS [名前] WHERE id=0", "Query", "", 0},
 			{"INTO", "DELETE t OUTPUT deleted.id INTO #s WHERE id=1", "Exec", "", 1}, {"両OUTPUT", "UPDATE t SET n=1 OUTPUT deleted.id INTO #s OUTPUT inserted.id, inserted.n AS [名前]", "Query", "", 2},
-			{"制約違反", "INSERT t VALUES (1)", "Exec", "constraint", 0}, {"読取後失敗", "DELETE t OUTPUT deleted.id", "Query", "late", 1}, {"列メタデータなし", "DELETE t OUTPUT deleted.id", "Query", "metadata", 0}, {"Close失敗", "DELETE t OUTPUT deleted.id", "Query", "close", 1}, {"次セット", "DELETE t OUTPUT deleted.id", "Query", "extra", 1}, {"次セット失敗", "DELETE t OUTPUT deleted.id", "Query", "advance", 1}, {"複数文", "INSERT t VALUES(2) SELECT 3", "", "batch", 0},
+			{"制約違反", "INSERT t VALUES (1)", "Exec", "constraint", 0}, {"読取後失敗", "DELETE t OUTPUT deleted.id", "Query", "late", 1}, {"型変換失敗", "DELETE t OUTPUT deleted.id", "Query", "conversion", 2}, {"列メタデータなし", "DELETE t OUTPUT deleted.id", "Query", "metadata", 0}, {"Close失敗", "DELETE t OUTPUT deleted.id", "Query", "close", 1}, {"次セット", "DELETE t OUTPUT deleted.id", "Query", "extra", 1}, {"次セット失敗", "DELETE t OUTPUT deleted.id", "Query", "advance", 1}, {"複数文", "INSERT t VALUES(2) SELECT 3", "", "batch", 0},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				writeTestFile(t, file, tc.q)
@@ -16298,7 +16313,7 @@ func TestR05CaughtReadFailureRollsBack(t *testing.T) {
 	writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
 	writeTestFile(t, bad, "DELETE t OUTPUT deleted.id")
 	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{bad}}}, filepath.Join(dir, "api.json"), [32]byte{})
-	for _, failure := range []string{"late", "close", "extra", "advance"} {
+	for _, failure := range []string{"late", "close", "extra", "advance", "conversion"} {
 		for _, call := range []string{fmt.Sprintf("nyanRunSQL(%q)", bad), "nyanCallMe({api:'op'})"} {
 			c.calls, c.failure, c.count = nil, failure, 1
 			params := map[string]any{}
@@ -16563,7 +16578,7 @@ func TestR05ReviewClauseAndStatementPositions(t *testing.T) {
 
 func TestR05ReviewHTTPColumnsMatchSchema(t *testing.T) {
 	// SQL Serverの本体判定を使い、SQLiteで同じ射影を実行して返却列名を独立に得る。
-	recorder := &r04SQLiteConnector{path: ":memory:"}
+	recorder := &r04SQLiteConnector{path: ":memory:", intColumns: true}
 	pool := sql.OpenDB(recorder)
 	oldDB, oldType := db, dbType
 	db, dbType = pool, "sqlserver"
@@ -16816,12 +16831,25 @@ func TestR06LiveTypes(t *testing.T) {
 }
 
 // SQLiteはトランザクションの枠だけを提供する。引数検査には固定版SQL Serverドライバを使う。
+type r06SQLiteIntRows struct{ driver.Rows }
+
+func (r06SQLiteIntRows) ColumnTypeDatabaseTypeName(int) string { return "INT" }
+
+type r06Meta struct {
+	name string
+	p, s int64
+	ok   bool
+}
+
 type r06Connector struct {
-	query   string
-	calls   int
-	args    []driver.NamedValue
-	columns []string
-	row     []driver.Value
+	meta      []r06Meta
+	extra     [][]driver.Value
+	metaCalls int
+	query     string
+	calls     int
+	args      []driver.NamedValue
+	columns   []string
+	row       []driver.Value
 }
 
 func (c *r06Connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
@@ -16845,25 +16873,45 @@ func (c *r06Conn) QueryContext(_ context.Context, q string, args []driver.NamedV
 	c.probe.calls++
 	c.probe.query = q
 	c.probe.args = append([]driver.NamedValue(nil), args...)
-	return &r06Rows{c.probe.columns, c.probe.row}, nil
+	var rows [][]driver.Value
+	if c.probe.row != nil {
+		rows = append(rows, c.probe.row)
+	}
+	rows = append(rows, c.probe.extra...)
+	return &r06Rows{c.probe, rows}, nil
 }
 
 type r06Rows struct {
-	columns []string
-	row     []driver.Value
+	probe *r06Connector
+	rows  [][]driver.Value
 }
 
-func (r *r06Rows) Columns() []string { return r.columns }
+func (r *r06Rows) Columns() []string { return r.probe.columns }
 func (r *r06Rows) Close() error      { return nil }
+func (r *r06Rows) ColumnTypeDatabaseTypeName(i int) string {
+	r.probe.metaCalls++
+	if i >= len(r.probe.meta) {
+		return ""
+	}
+	return r.probe.meta[i].name
+}
+func (r *r06Rows) ColumnTypePrecisionScale(i int) (int64, int64, bool) {
+	if i >= len(r.probe.meta) {
+		return 0, 0, false
+	}
+	m := r.probe.meta[i]
+	return m.p, m.s, m.ok
+}
 func (r *r06Rows) Next(dst []driver.Value) error {
-	if r.row == nil {
+	if len(r.rows) == 0 {
 		return io.EOF
 	}
-	copy(dst, r.row)
-	r.row = nil
+	copy(dst, r.rows[0])
+	r.rows = r.rows[1:]
 	return nil
 }
 
+// 数値入力の丸めは現状の診断記録。将来維持すべき出力契約とはしない。
 func TestR06InputPrecision(t *testing.T) {
 	resetJavascriptInclude(t)
 	dir := t.TempDir()
@@ -16873,7 +16921,7 @@ func TestR06InputPrecision(t *testing.T) {
 	quoted := `{"i53":"9007199254740993","i64":"9223372036854775807","amount":"` + r06WideDecimal + `"}`
 	wantStrings := []any{"9007199254740993", "9223372036854775807", r06WideDecimal}
 	wantNums := []any{float64(9007199254740992), float64(9223372036854775808), float64(12345678901234567168)}
-	r := &r06Connector{columns: []string{"i53", "i64", "amount"}}
+	r := &r06Connector{columns: []string{"i53", "i64", "amount"}, meta: []r06Meta{{name: "BIGINT"}, {name: "BIGINT"}, {"DECIMAL", 38, 18, true}}}
 	prev, kind := db, dbType
 	pool := sql.OpenDB(r)
 	db, dbType = pool, "sqlserver"
@@ -17051,6 +17099,225 @@ func TestR06ProposedValuesFitSchema(t *testing.T) {
 			if err := validateJSONSchemaValue(s, body); err != nil {
 				t.Fatalf("仕様案 %v がスキーマに不整合 %v", v, err)
 			}
+		}
+	}
+}
+
+// 代表列1行だけを実サーバーから取得し、APIが使うRowsToJSONに通す。
+func TestR06LiveJSON(t *testing.T) {
+	path := os.Getenv("NYANQL_SQLSERVER_JSON_CONFIG")
+	if path == "" {
+		t.Skip("専用SQL Serverの製品JSON確認は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	prev := dbType
+	t.Cleanup(func() { dbType = prev })
+	pool, err := connectDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal("専用接続を取得できません")
+	}
+	defer conn.Close()
+	var version, edition string
+	if err := conn.QueryRowContext(ctx, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) WHERE DB_NAME()=@p1 AND ORIGINAL_LOGIN()=@p2", cfg.DBName, cfg.DBUsername).Scan(&version, &edition); err != nil {
+		t.Fatal("専用DB・ログインを確認できません")
+	}
+	const q = `SELECT CAST(@p1 AS BIGINT) AS big, CAST(@p2 AS DECIMAL(38,18)) AS amount,
+CAST('0.0100' AS SMALLMONEY) AS cash, CAST(@p3 AS UNIQUEIDENTIFIER) AS guid,
+CAST(0x00ff AS BINARY(4)) AS fixedbin, CAST(0x AS VARBINARY(4)) AS emptybin,
+CAST(NULL AS VARBINARY(4)) AS nullbin, CAST('00010101' AS DATE) AS firstday,
+CAST('00:00:00.0000001' AS TIME(7)) AS clocktime, CAST('2026-01-02T23:04:05.120-03:30' AS DATETIMEOFFSET(3)) AS localtime,
+CAST('2026-01-02T03:04:05+00:00' AS DATETIMEOFFSET(0)) AS utcstamp, CAST(NULL AS DATETIME2(3)) AS nulltime,
+CAST(N'{"字":"𠮷"}' AS NVARCHAR(32)) AS jsontext`
+	rows, err := conn.QueryContext(ctx, q, "9223372036854775807", r06WideDecimal, "00112233-4455-6677-8899-AABBCCDDEEFF")
+	if err != nil {
+		t.Fatal("代表値SELECT失敗")
+	}
+	defer rows.Close()
+	got, err := RowsToJSON(rows)
+	if err != nil {
+		t.Fatalf("製品JSON変換失敗 %v", err)
+	}
+	const want = `[{"big":"9223372036854775807","amount":"12345678901234567890.123456789012345670","cash":"0.0100","guid":"00112233-4455-6677-8899-aabbccddeeff","fixedbin":"AP8AAA==","emptybin":"","nullbin":null,"firstday":"0001-01-01","clocktime":"00:00:00.0000001","localtime":"2026-01-02T23:04:05.120-03:30","utcstamp":"2026-01-02T03:04:05+00:00","nulltime":null,"jsontext":"{\"字\":\"𠮷\"}"}]`
+	var a, b []map[string]any
+	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Fatal("代表値のJSON型または値が不一致")
+	}
+	t.Logf("%s %s、1行%d列の製品JSONが一致", version, edition, len(b[0]))
+}
+
+func r06ReadJSON(t *testing.T, c *r06Connector) ([]byte, error) {
+	t.Helper()
+	pool := sql.OpenDB(c)
+	defer pool.Close()
+	rows, err := pool.Query("SELECT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	return RowsToJSON(rows)
+}
+
+func TestR06JSONValues(t *testing.T) {
+	prev := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = prev })
+	zone := func(off int) time.Time { return time.Date(2026, 1, 2, 23, 4, 5, 123450700, time.FixedZone("", off)) }
+	for _, tc := range []struct {
+		typ  string
+		p, s int64
+		v    driver.Value
+		want any
+	}{
+		{"TINYINT", 0, 0, int64(255), float64(255)}, {"SMALLINT", 0, 0, int64(-32768), float64(-32768)}, {"INT", 0, 0, int64(-2147483648), float64(-2147483648)},
+		{"BIGINT", 0, 0, int64(math.MinInt64), "-9223372036854775808"}, {"BIGINT", 0, 0, int64(math.MaxInt64), "9223372036854775807"}, {"BIGINT", 0, 0, int64(9007199254740993), "9007199254740993"}, {"BIGINT", 0, 0, int64(1), "1"},
+		{"DECIMAL", 38, 18, []byte(r06WideDecimal), r06WideDecimal}, {"NUMERIC", 38, 18, []byte("-" + r06WideDecimal), "-" + r06WideDecimal}, {"DECIMAL", 4, 4, []byte("-0.1230"), "-0.1230"}, {"DECIMAL", 4, 4, []byte("0.0000"), "0.0000"}, {"DECIMAL", 3, 0, []byte("120"), "120"},
+		{"MONEY", 0, 0, []byte("-123456.7800"), "-123456.7800"}, {"SMALLMONEY", 0, 0, []byte("0.0100"), "0.0100"},
+		{"FLOAT", 0, 0, float64(0.1), 0.1}, {"REAL", 0, 0, float64(float32(0.1)), 0.10000000149011612}, {"BIT", 0, 0, true, true}, {"BIT", 0, 0, false, false},
+		{"CHAR", 0, 0, "ab   ", "ab   "}, {"NCHAR", 0, 0, "山   ", "山   "}, {"VARCHAR", 0, 0, "null", "null"}, {"NVARCHAR", 0, 0, `{"字":"𠮷"}`, `{"字":"𠮷"}`}, {"NVARCHAR", 0, 0, "", ""},
+		{"DATE", 0, 0, time.Time{}, "0001-01-01"}, {"TIME", 0, 0, time.Time{}, "00:00:00"}, {"TIME", 0, 3, time.Date(1, 1, 1, 0, 0, 0, 120000000, time.UTC), "00:00:00.120"}, {"TIME", 0, 7, zone(0), "23:04:05.1234507"},
+		{"DATETIME", 0, 0, time.Date(2026, 1, 2, 3, 4, 5, 7000000, time.UTC), "2026-01-02T03:04:05.007"}, {"SMALLDATETIME", 0, 0, time.Date(2026, 1, 2, 3, 5, 0, 0, time.UTC), "2026-01-02T03:05:00"},
+		{"DATETIME2", 0, 7, zone(9 * 3600), "2026-01-02T23:04:05.1234507"}, {"DATETIME2", 0, 3, time.Time{}, "0001-01-01T00:00:00.000"}, {"DATETIME2", 0, 0, time.Time{}, "0001-01-01T00:00:00"},
+		{"DATETIMEOFFSET", 0, 7, zone(20700), "2026-01-02T23:04:05.1234507+05:45"}, {"DATETIMEOFFSET", 0, 7, zone(-12600), "2026-01-02T23:04:05.1234507-03:30"}, {"DATETIMEOFFSET", 0, 7, zone(0), "2026-01-02T23:04:05.1234507+00:00"},
+		{"DATE", 0, 0, nil, nil}, {"TIME", 0, 3, nil, nil}, {"SMALLDATETIME", 0, 0, nil, nil}, {"DATETIME", 0, 0, nil, nil}, {"DATETIME2", 0, 0, nil, nil}, {"DATETIMEOFFSET", 0, 7, nil, nil},
+		{"BINARY", 0, 0, []byte{0, 255, 0, 0}, "AP8AAA=="}, {"VARBINARY", 0, 0, []byte{0, 255, 128}, "AP+A"}, {"VARBINARY", 0, 0, []byte(`{"a":1}`), "eyJhIjoxfQ=="}, {"VARBINARY", 0, 0, []byte{}, ""}, {"VARBINARY", 0, 0, nil, nil},
+		{"UNIQUEIDENTIFIER", 0, 0, []byte{0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, "00112233-4455-6677-8899-aabbccddeeff"}, {"UNIQUEIDENTIFIER", 0, 0, make([]byte, 16), "00000000-0000-0000-0000-000000000000"}, {"UNIQUEIDENTIFIER", 0, 0, nil, nil},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			hasScale := tc.typ == "DECIMAL" || tc.typ == "NUMERIC" || tc.typ == "TIME" || tc.typ == "DATETIME2" || tc.typ == "DATETIMEOFFSET"
+			c := &r06Connector{columns: []string{"v"}, meta: []r06Meta{{tc.typ, tc.p, tc.s, hasScale}}, row: []driver.Value{tc.v}}
+			got, err := r06ReadJSON(t, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var a []map[string]any
+			if err := json.Unmarshal(got, &a); err != nil || !reflect.DeepEqual(a, []map[string]any{{"v": tc.want}}) {
+				t.Fatalf("製品JSON=%s 期待=%v", got, tc.want)
+			}
+			if (tc.typ == "BINARY" || tc.typ == "VARBINARY") && tc.v != nil {
+				b, err := base64.StdEncoding.DecodeString(a[0]["v"].(string))
+				if err != nil || !bytes.Equal(b, tc.v.([]byte)) {
+					t.Fatal("Base64復号が元のバイト列と不一致")
+				}
+			}
+		})
+	}
+}
+
+func TestR06JSONErrorsAndLimits(t *testing.T) {
+	prev, limits := dbType, config.SQLResultLimits
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = prev; config.SQLResultLimits = limits })
+	for _, m := range []r06Meta{{name: "非公開の型"}, {name: "DECIMAL"}, {"NUMERIC", 0, 0, true}, {"DECIMAL", 39, 0, true}, {"DECIMAL", 3, 4, true}, {"DECIMAL", 3, -1, true}, {name: "TIME"}, {name: "DATETIME2"}, {name: "DATETIMEOFFSET"}, {"TIME", 0, 8, true}, {"DATETIMEOFFSET", 0, -1, true}} {
+		for _, row := range [][]driver.Value{nil, {nil}} {
+			c := &r06Connector{columns: []string{"非公開の列"}, meta: []r06Meta{m}, row: row}
+			got, err := r06ReadJSON(t, c)
+			if got != nil || err == nil || !strings.Contains(err.Error(), "結果列1") || strings.Contains(err.Error(), "非公開") {
+				t.Fatalf("列定義の拒否 %q %v", got, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		m r06Meta
+		v driver.Value
+	}{
+		{r06Meta{name: "BIGINT"}, "非公開の値"}, {r06Meta{name: "INT"}, int64(math.MaxInt64)}, {r06Meta{name: "NVARCHAR"}, []byte("非公開の値")},
+		{r06Meta{name: "UNIQUEIDENTIFIER"}, make([]byte, 15)}, {r06Meta{name: "VARBINARY"}, ""}, {r06Meta{name: "DATE"}, "2026-01-02"},
+		{r06Meta{name: "FLOAT"}, math.NaN()}, {r06Meta{name: "REAL"}, math.Inf(-1)}, {r06Meta{name: "FLOAT"}, math.Inf(1)},
+		{r06Meta{name: "MONEY"}, []byte("1.2")}, {r06Meta{"DECIMAL", 2, 2, true}, []byte("1.00")}, {r06Meta{"DECIMAL", 3, 1, true}, []byte("000.0")},
+		{r06Meta{"DECIMAL", 3, 1, true}, []byte("1e2")}, {r06Meta{"DECIMAL", 3, 1, true}, []byte("1.a")}, {r06Meta{"DECIMAL", 3, 1, true}, []byte("1.00")}, {r06Meta{"DECIMAL", 3, 0, true}, []byte("-")}, {r06Meta{"DECIMAL", 3, 0, true}, float64(1)},
+	} {
+		c := &r06Connector{columns: []string{"v"}, meta: []r06Meta{tc.m}, row: []driver.Value{nil}, extra: [][]driver.Value{{tc.v}}}
+		got, err := r06ReadJSON(t, c)
+		if got != nil || err == nil || !strings.Contains(err.Error(), "結果列1") || strings.Contains(err.Error(), "非公開") || c.metaCalls != 1 {
+			t.Fatalf("2行目の変換失敗 %q %v メタデータ取得回数%d", got, err, c.metaCalls)
+		}
+	}
+	for _, tc := range []struct {
+		typ     string
+		v       driver.Value
+		encoded string
+	}{{"VARBINARY", []byte{0, 255, 0, 0}, `[{"v":"AP8AAA=="}]`}, {"NVARCHAR", "<\"\n", `[{"v":"\u003c\"\n"}]`}} {
+		c := &r06Connector{columns: []string{"v"}, meta: []r06Meta{{name: tc.typ}}, row: []driver.Value{tc.v}}
+		for _, delta := range []int{0, -1} {
+			config.SQLResultLimits = SQLResultLimitsConfig{MaxBytes: len(tc.encoded) + delta}
+			got, err := r06ReadJSON(t, c)
+			if delta == 0 && (err != nil || string(got) != tc.encoded) || delta < 0 && (err == nil || got != nil || !strings.Contains(err.Error(), "JSON size")) {
+				t.Fatalf("変換後の上限 delta=%d %s %v", delta, got, err)
+			}
+		}
+	}
+	config.SQLResultLimits = SQLResultLimitsConfig{MaxRows: 1}
+	c := &r06Connector{columns: []string{"v"}, meta: []r06Meta{{name: "BIT"}}, row: []driver.Value{true}, extra: [][]driver.Value{{false}}}
+	if got, err := r06ReadJSON(t, c); got != nil || err == nil || !strings.Contains(err.Error(), "row count") {
+		t.Fatalf("行数上限 %s %v", got, err)
+	}
+}
+
+func TestR06JSONAcrossRoutes(t *testing.T) {
+	resetJavascriptInclude(t)
+	prev, kind := db, dbType
+	c := &r06Connector{columns: []string{"id", "amount"}, meta: []r06Meta{{name: "BIGINT"}, {"DECIMAL", 38, 18, true}}, row: []driver.Value{int64(math.MaxInt64), []byte(r06WideDecimal)}}
+	pool := sql.OpenDB(c)
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = prev, kind; pool.Close() })
+	file := filepath.Join(t.TempDir(), "op.sql")
+	writeTestFile(t, file, "SELECT id, amount FROM t")
+	for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanRunSQL", "nyanCallMe", "MCP-HTTP", "MCP-stdio"} {
+		t.Run(route, func(t *testing.T) {
+			got, err := r05Route(t, route, []string{file})
+			want := []any{map[string]any{"id": "9223372036854775807", "amount": r06WideDecimal}}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("精密文字列の中継 %v %v", got, err)
+			}
+		})
+	}
+}
+
+func TestR06PreciseAPIExample(t *testing.T) {
+	resetJavascriptInclude(t)
+	prev, kind := db, dbType
+	c := &r06Connector{columns: []string{"id", "amount"}, meta: []r06Meta{{name: "BIGINT"}, {"DECIMAL", 38, 18, true}}, row: []driver.Value{int64(math.MaxInt64), []byte(r06WideDecimal)}}
+	pool := sql.OpenDB(c)
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = prev, kind; pool.Close() })
+	check, err := filepath.Abs("javascript/sqlserver/precise_check.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := filepath.Abs("sql/sqlserver/precise_values.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"precise": {SQL: []string{file}, ParamCheck: check}}, "", [32]byte{})
+	for _, tc := range []struct {
+		id, amount any
+		ok         bool
+	}{
+		{"9223372036854775807", r06WideDecimal, true}, {"-9223372036854775808", "-99999999999999999999.999999999999999999", true}, {"0", "0", true}, {"0", "1.2", true},
+		{"9223372036854775808", "0", false}, {"-9223372036854775809", "0", false}, {1, "0", false}, {"1", 0.1, false}, {"1e3", "0", false}, {"0", "123456789012345678901", false}, {"0", "0.1234567890123456789", false}, {"0", "+1", false}, {"01", "0", false}, {"0", " 0", false}, {"1\n", "0", false}, {"0", "0\n", false}, {nil, "0", false},
+	} {
+		before := c.calls
+		body, err := json.Marshal(map[string]any{"id": tc.id, "amount": tc.amount})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", "/precise", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handleRequestWithSnapshot(snapshot, rec, req)
+		if tc.ok {
+			if rec.Code != 200 || c.calls != before+1 || len(c.args) != 2 || c.args[0].Value != tc.id || c.args[1].Value != tc.amount || !strings.Contains(c.query, "CAST(@p2 AS DECIMAL(38,18))") {
+				t.Fatalf("正常入力の引数検証 %v %v %s", tc, c.args, rec.Body.String())
+			}
+		} else if rec.Code != 400 || c.calls != before {
+			t.Fatalf("不正入力 %v HTTP=%d DB呼出し=%d", tc, rec.Code, c.calls-before)
 		}
 	}
 }

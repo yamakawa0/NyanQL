@@ -15,7 +15,8 @@ case "${2:-connection}" in
   connection) test_name=TestSQLServerLiveConnection; config_env=NYANQL_SQLSERVER_LIVE_CONFIG ;;
   output) test_name=TestR05LiveOutput; config_env=NYANQL_SQLSERVER_OUTPUT_CONFIG ;;
   types) test_name=TestR06LiveTypes; config_env=NYANQL_SQLSERVER_TYPES_CONFIG ;;
-  *) printf '%s\n' '試験名はconnection、outputまたはtypesを指定してください。' >&2; exit 2 ;;
+  json) test_name=TestR06LiveJSON; config_env=NYANQL_SQLSERVER_JSON_CONFIG ;;
+  *) printf '%s\n' '試験名はconnection、output、typesまたはjsonを指定してください。' >&2; exit 2 ;;
 esac
 if [[ "$(./nyanql.test -test.list "^$test_name$")" != "$test_name" ]]; then
   printf '%s\n' '指定した試験がバイナリに存在しません。' >&2
