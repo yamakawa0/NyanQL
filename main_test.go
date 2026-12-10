@@ -16842,14 +16842,16 @@ type r06Meta struct {
 }
 
 type r06Connector struct {
-	meta      []r06Meta
-	extra     [][]driver.Value
-	metaCalls int
-	query     string
-	calls     int
-	args      []driver.NamedValue
-	columns   []string
-	row       []driver.Value
+	panicLengthOnce bool // 2列目のメタデータ取得だけで一度失敗させる。
+	closed          int
+	meta            []r06Meta
+	extra           [][]driver.Value
+	metaCalls       int
+	query           string
+	calls           int
+	args            []driver.NamedValue
+	columns         []string
+	row             []driver.Value
 }
 
 func (c *r06Connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
@@ -16887,7 +16889,14 @@ type r06Rows struct {
 }
 
 func (r *r06Rows) Columns() []string { return r.probe.columns }
-func (r *r06Rows) Close() error      { return nil }
+func (r *r06Rows) Close() error      { r.probe.closed++; return nil }
+func (r *r06Rows) ColumnTypeLength(i int) (int64, bool) {
+	if i == 1 && r.probe.panicLengthOnce {
+		r.probe.panicLengthOnce = false
+		panic("計測用の非公開型名_CLR_42")
+	}
+	return 0, false
+}
 func (r *r06Rows) ColumnTypeDatabaseTypeName(i int) string {
 	r.probe.metaCalls++
 	if i >= len(r.probe.meta) {
@@ -17065,7 +17074,7 @@ func TestR06ExistingDBJSON(t *testing.T) {
 	for _, kind := range []string{"mysql", "postgres", "sqlite3", "duckdb"} {
 		t.Run(kind, func(t *testing.T) {
 			dbType = kind
-			pool := sql.OpenDB(&r06Connector{columns: cols, row: values})
+			pool := sql.OpenDB(&r06Connector{columns: cols, row: values, panicLengthOnce: true})
 			defer pool.Close()
 			rows, err := pool.Query("SELECT")
 			if err != nil {
@@ -17319,5 +17328,100 @@ func TestR06PreciseAPIExample(t *testing.T) {
 		} else if rec.Code != 400 || c.calls != before {
 			t.Fatalf("不正入力 %v HTTP=%d DB呼出し=%d", tc, rec.Code, c.calls-before)
 		}
+	}
+}
+
+func TestR06ColumnMetadataPanic(t *testing.T) {
+	oldType := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = oldType })
+	c := &r06Connector{
+		columns: []string{"id", "非公開の列名"}, meta: []r06Meta{{name: "INT"}, {name: "UDT"}},
+		panicLengthOnce: true,
+	}
+	// 0行でも2列目で失敗する。1列目の取得途中の情報を結果として返してはいけない。
+	pool := sql.OpenDB(c)
+	defer pool.Close()
+	rows, err := pool.Query("SELECT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got, err := RowsToJSON(rows)
+	if err == nil || err.Error() != "SQL Serverの結果列情報を取得できません" || got != nil || c.panicLengthOnce || c.metaCalls != 2 {
+		t.Fatal("0行のメタデータ異常が安全なエラーに変換されていません")
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// ColumnTypes本来のエラー（閉じたRows）は固定文へ置き換えない。
+	_, wantErr := rows.ColumnTypes()
+	if meta, err := sqlServerColumnTypes(rows); meta != nil || wantErr == nil || !errors.Is(err, wantErr) {
+		t.Fatal("ColumnTypesの通常エラーが保持されていません")
+	}
+}
+
+func TestR06ColumnMetadataPanicRoutes(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	files := []string{filepath.Join(dir, "op.sql")}
+	writeTestFile(t, files[0], "SELECT 1 AS id, 2 AS n")
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: files}}, filepath.Join(dir, "api.json"), [32]byte{})
+	want := []any{map[string]any{"id": float64(1), "n": float64(2)}}
+	for _, route := range []string{"内部SQL API", "MCP stdio"} {
+		t.Run(route, func(t *testing.T) {
+			logs := captureServiceLogs(t, slog.LevelDebug)
+			c := &r06Connector{columns: []string{"id", "n"}, meta: []r06Meta{{name: "INT"}, {name: "INT"}}, row: []driver.Value{int64(1), int64(2)}, panicLengthOnce: true}
+			pool := sql.OpenDB(c)
+			prev, kind := db, dbType
+			db, dbType = pool, "sqlserver"
+			t.Cleanup(func() { db, dbType = prev, kind; pool.Close() })
+			if route == "内部SQL API" {
+				pool.SetMaxOpenConns(1)
+				body, err := executeSQLAPIInExecution("op", files, nil, nil)
+				if body != nil || err == nil || !strings.Contains(err.Error(), "SQL Serverの結果列情報を取得できません") || strings.Contains(err.Error(), "計測用の非公開型名") || c.closed != 1 || pool.Stats().InUse != 0 {
+					t.Fatal("内部SQL APIが安全なエラーを返すか、失敗したRowsを解放するかの確認に失敗")
+				}
+				// 同じプールの唯一の接続で次のSQL要求を実行する。取得・実行とも期限付き。
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				execution := &sqlExecution{ctx: ctx}
+				defer execution.close()
+				body, err = executeSQLAPIInExecution("op", files, nil, execution)
+				if err != nil || execution.commit() != nil || !reflect.DeepEqual(decodeTestJSONObject(t, body)["result"], want) {
+					t.Fatal("メタデータ異常後の内部SQL要求が失敗")
+				}
+			} else {
+				server := APIConfig{Type: apiTypeMCP, Transport: "stdio", ProtocolVersions: []string{mcpProtocolVersion20251125}, Tools: []MCPToolConfig{{API: "op"}}}
+				in := strings.Join([]string{
+					`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+					`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+					`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"op"}}`,
+					`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"op"}}`,
+				}, "\n")
+				var out bytes.Buffer
+				if err := serveMCPStdio(strings.NewReader(in), &out, snapshot, "test_mcp", server); err != nil {
+					t.Fatal(err)
+				}
+				lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+				if len(lines) != 3 || strings.Contains(out.String(), "計測用の非公開型名") {
+					t.Fatal("stdioの継続または応答の秘匿に失敗")
+				}
+				bad := decodeTestJSONObject(t, []byte(lines[1]))
+				good := decodeTestJSONObject(t, []byte(lines[2]))
+				wantErr := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}
+				if bad["id"] != float64(2) || bad["error"] != nil || !reflect.DeepEqual(bad["result"], wantErr) {
+					t.Fatal("stdioで既存のツールエラーを確認できません")
+				}
+				success, _ := good["result"].(map[string]any)
+				body, _ := success["structuredContent"].(map[string]any)
+				if good["id"] != float64(3) || good["error"] != nil || success["isError"] == true || body["success"] != true || !reflect.DeepEqual(body["result"], want) {
+					t.Fatal("stdioで後続の正常な行結果を確認できません")
+				}
+			}
+			if c.panicLengthOnce || c.closed != 2 || c.calls != 2 || pool.Stats().InUse != 0 || strings.Contains(logs.String(), "計測用の非公開型名") {
+				t.Fatal("後続要求の完了、Rows解放またはログの秘匿に失敗")
+			}
+		})
 	}
 }

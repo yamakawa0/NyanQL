@@ -6826,6 +6826,17 @@ func scanBalancedSQLValue(s string, start int, open byte, close byte) int {
 	return len(s)
 }
 
+// 固定ドライバは未対応のCLR UDTの列長取得でpanicする。型名を含むpanic値は外へ渡さない。
+func sqlServerColumnTypes(rows *sql.Rows) (columns []*sql.ColumnType, err error) {
+	defer func() {
+		if recover() != nil {
+			columns = nil
+			err = errors.New("SQL Serverの結果列情報を取得できません")
+		}
+	}()
+	return rows.ColumnTypes()
+}
+
 func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 	limits := config.SQLResultLimits
 	maxRows, maxBytes := limits.rowLimit(), limits.byteLimit()
@@ -6839,7 +6850,7 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		if len(columns) == 0 {
 			return nil, errors.New("SQL Serverの結果行に列情報がありません")
 		}
-		metadata, err := rows.ColumnTypes()
+		metadata, err := sqlServerColumnTypes(rows)
 		if err != nil {
 			return nil, err
 		}

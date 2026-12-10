@@ -1,6 +1,6 @@
 # 段階03　SQL Serverの型観測・JSON出力契約と製品試験
 
-**R06の出力変換を実装・ChatGPTレビュー待ち。** 今回の開始時点で `feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は `b729c45d863a336a2b39d8b380ed9bc45eeee69f` で一致し、作業ツリーはクリーンだった。このコミットの型観測・仕様案・入力精度調査はChatGPTレビュー済み・受理。以下の出力表が製品契約として採用された。全入口での精密入力の強制は未決であり、R06全体、T09〜T13全体、T01〜T14全体の合格判定はしない。
+**R06の出力変換に関するP2指摘を修正・ChatGPT再レビュー待ち。** `699fdb8` のレビューで必須の修正指摘は[P2-01](#r06-p2-01)の1件。出力変換実装の開始時点で `feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は `b729c45d863a336a2b39d8b380ed9bc45eeee69f` で一致し、作業ツリーはクリーンだった。このコミットの型観測・仕様案・入力精度調査はChatGPTレビュー済み・受理。以下の出力表が製品契約として採用された。全入口での精密入力の強制は未決であり、R06全体、T09〜T13全体、T01〜T14全体の合格判定はしない。
 
 前回の調査開始コミットは `18043e97cdfcdbc8d78985033df5251b7baf9b76`。開発指示書 v1.0（配布PDF）のR06型対応表（p.5）と[12月3日の作成者回答](clarifications-2026-12-03.md)に基づく。先行する[R05の実装とP2修正](stage03-output.md)の受理状態に変更はない。
 
@@ -167,3 +167,26 @@ SQL Serverで変換した値を行マップへ直接格納し、4DBのバイト�
 | 実行物との対応 | `TestR06LiveJSON` のSQL・別引数・期待JSONは[本体試験](../../main_test.go)に収録。試験バイナリSHA-256 `2bde6f088afaab9cec309f94ce29e8a82935f8e8789966904499822a09d7dcc1`、ビルド情報 `280329b504df0af20cac5c84bcde9ffa6ee1ebbbd7f57f17da59fb631100d8b6`。実行時の `main.go` は `3b1afbad88185a9130f7b9bbb01bdbe41ae99a001f8299ddb6547551657e67b6`、`internal/sqlserverjson/column.go` は `fde54211a97540681d6770ae9c4628ec08fc60e732ee98990636a35054fa2f7a`。最終製品ソースおよび当該試験関数の内容との一致を確認した |
 
 再現する場合は[接続試験の準備手順](stage03-connection.md)と同じ環境で作業ツリー外にバイナリとマニフェストを作る。ビルド情報の対象ソースには `internal/sqlserverjson/column.go` と `internal/tsql/result.go` も加える。最後はリポジトリのルートから `/bin/bash tools/sqlserver-connection/run.sh "$out" json` を実行する。パスワードは端末の非表示入力のみ。従来の接続、R04境界、R05実DB、54列の生値観測は再実行していない。代表値の製品変換は上記の1環境での確認であり、7経路すべての実SQL Server試験、既存4DBすべての実接続回帰、他の製品版・配布OSでの検証は未実施。
+
+<a id="r06-p2-01"></a>
+## P2-01　独自CLR UDTの列メタデータ取得
+
+修正開始時の `feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は `699fdb83ca6849c19dec8e91868ee79762cbf745` で一致し、作業ツリーはクリーンだった。
+
+**原因。** [Go 1.27.4のdatabase/sql](https://github.com/golang/go/blob/go1.27.4/src/database/sql/sql.go#L3297-L3324)は `Rows.ColumnTypes()` で、結果列ごとにドライバの任意のメタデータ取得メソッドを呼ぶ。製品が列長を参照しなくても、[go-mssqldb v1.12.0のColumnTypeLength](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/mssql.go#L1012-L1014)から[型別の長さ取得](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/types.go#L1586-L1598)へ進む。ここで独自CLR UDTの型名を含むpanicが発生し得る。行の走査前、かつ `sqlserverjson.Plan` より前なので、0行でも従来の未知型エラーには到達しない。内部SQL APIでは直後の `rows.Close()` が飛び、MCP stdioでは要求ループまでpanicが伝わり得た。
+
+**修正。** [本体](../../main.go)のSQL Server分岐から `sqlServerColumnTypes` を呼び、`rows.ColumnTypes()` の呼び出しだけでpanicを捕捉する。部分メタデータとpanic値を捨てて固定エラーを返し、計画作成や行変換に進まない。通常の `ColumnTypes()` のエラーはそのまま返す。型名・列名・SQL・値を新しいエラーやログへ書き出さない。Rowsの解放、トランザクションの失敗伝播、既存4DBの処理には変更を加えていない。
+
+**対象の区別。** 別名型をドライバが対応する基底型として公開し、列情報を取得できた場合は、その基底型の契約を使う。列情報の取得に成功して未対応の型名が返れば従来の列番号付きエラーになる。今回の独自CLR UDTの事例は列情報の取得自体が失敗するケースであり、CLR UDTの値変換や型の識別を追加したものではない。
+
+| [計測用ドライバによる試験](../../main_test.go) | 結果 |
+| --- | --- |
+| 修正前の0行・2列 | 製品コードを `699fdb8` のままにして試験を先に追加。1列目の情報を取得した後、2列目の `ColumnTypeLength` で非公開型名を模した文字列を含むpanicを発生させた。`RowsToJSON` の外に伝播し `go test` は終了コード1。実DBにUDTを作成していない |
+| 修正後の同じ0行 | 返却JSONはnil、エラーは「SQL Serverの結果列情報を取得できません」のみ。閉じたRowsに対する通常の `ColumnTypes()` エラーも保持 |
+| 内部SQL API | 結果本体はnil。失敗時にドライバのRowsが1回閉じられ、プールの使用中接続は0。接続上限1の同じプールで2秒の期限を付けた後続SQL要求が成功した |
+| MCP stdio | 同じ `serveMCPStdio` ループで初期化後に同じツールを2回実行。1回目は `result.isError=true`・`Tool execution failed`、2回目は正常な1行を返した。各Rowsは1回ずつ解放され、応答・デバッグレベルのサービスログに試験用の非公開型名は含まれなかった |
+| 互換性・共有トランザクション | 通常の対応型・未知型の既存試験と、4DBのバイト列出力試験を実行。4DBではメタデータが失敗し得る計測ドライバでも従来のJSONを返した。R05・R06既存試験で読取りエラーの伝播と、JSで例外を捕捉した場合の先行書込みのロールバックを再確認 |
+
+2026年12月10日、macOS 26.6 arm64・Go 1.27.4・Xcode 13.3・CGO有効・Go Modules読み取り専用で検証。開始コミットの一時コピーに修正後の製品コードと試験を反映した。全体の `go test -count=1 -v ./...` は最上位345件成功、失敗0件、従来と同じ15件スキップ（49.460秒）。スキップは既存の環境・別管理資材に関する11件と、明示実行するSQL Server試験4件。関連するR05・R06試験の `-race` は8件成功、失敗・スキップ0件（2.235秒）。`go vet ./...`、gofmt、`git diff --check`、配布と同じ `main.go` を指定した本体ビルドは成功した。生成物はMach-O arm64。Goオブジェクトの対象macOS 13.0とリンク対象12.3の差による従来の警告は残る。
+
+今回は実SQL Serverを使用していない。CLR UDTの導入・DDL・権限変更は行わず、接続試験、段階02のプローブ、R04境界調査、R05のOUTPUT、R06の54列観測と13列JSON試験も再実行していない。精密数値入力を全入口で保証する方法は残件であり、R06全体・T09〜T13全体の合格判定は行わない。
