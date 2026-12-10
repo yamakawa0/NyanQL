@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/gorilla/websocket"
+	"github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -3058,7 +3060,10 @@ func TestSQLReviewPlaceholderLiteralBoundaries(t *testing.T) {
 		{"line_comment", "SELECT /*value*/1-- comment\n+1 AS value", "SELECT ?-- comment\n+1 AS value", `[{"value":10}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			query, args := prepareQueryWithParams(test.source, map[string]interface{}{"value": 9})
+			query, args, err := prepareQueryWithParams(test.source, map[string]interface{}{"value": 9})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if query != test.wantQuery || !reflect.DeepEqual(args, []interface{}{9}) {
 				t.Fatalf("query=%q args=%#v", query, args)
 			}
@@ -3069,7 +3074,10 @@ func TestSQLReviewPlaceholderLiteralBoundaries(t *testing.T) {
 		})
 	}
 	for _, source := range []string{`SELECT /*note*/1invalid`, `SELECT /*note*/1e+`, `SELECT /*note*/SELECT`} {
-		query, args := prepareQueryWithParams(source, nil)
+		query, args, err := prepareQueryWithParams(source, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if query != source || len(args) != 0 {
 			t.Fatalf("nonliteral was replaced: query=%q args=%#v", query, args)
 		}
@@ -3095,7 +3103,10 @@ func TestSQLReviewDialectParameterBinding(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dbType = test.driver
-			query, args := prepareQueryWithParams(test.source, map[string]interface{}{"value": 9})
+			query, args, err := prepareQueryWithParams(test.source, map[string]interface{}{"value": 9})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if query != test.wantQuery || !reflect.DeepEqual(args, []interface{}{9}) {
 				t.Fatalf("query=%q args=%#v, want %q with [9]", query, args, test.wantQuery)
 			}
@@ -3149,10 +3160,13 @@ func TestSQLReviewCTEResults(t *testing.T) {
 }
 
 func TestPrepareQueryWithParamsScansJSONDocumentCommentDefaults(t *testing.T) {
-	query, args := prepareQueryWithParams(
+	query, args, err := prepareQueryWithParams(
 		`INSERT INTO hoge2 VALUES /*doc*/{"id":9, "name":"たまこ"};`,
 		map[string]interface{}{"doc": map[string]interface{}{"id": float64(36), "name": "サブロー"}},
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if query != `INSERT INTO hoge2 VALUES ?;` {
 		t.Fatalf("query = %q", query)
@@ -14161,7 +14175,10 @@ func TestRegressionSQLConditionalUppercaseParameter(t *testing.T) {
 	}
 	source := `SELECT org_id FROM items /*BEGIN*/ WHERE /*IF ORG_ID != null*/ org_id = /*ORG_ID*/0 /*END*/ /*END*/`
 	params := map[string]interface{}{"ORG_ID": int64(1)}
-	query, args := prepareQueryWithParams(processConditionals(processWhereBlock(source, params), params), params)
+	query, args, err := prepareQueryWithParams(processConditionals(processWhereBlock(source, params), params), params)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("generated SQL=%q; args=%#v", query, args)
 	got, err := queryTestRowsJSON(t, query, args...)
 	if err != nil {
@@ -14206,7 +14223,10 @@ WHERE
   /*IF category != null*/ AND category = /*category*/'book' /*END*/
 /*END*/;`
 	params := map[string]interface{}{"category": "book"}
-	query, args := prepareQueryWithParams(processConditionals(processWhereBlock(source, params), params), params)
+	query, args, err := prepareQueryWithParams(processConditionals(processWhereBlock(source, params), params), params)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("generated SQL: %s; args=%#v", query, args)
 	sqlPath := filepath.Join(t.TempDir(), "conditional.sql")
 	writeTestFile(t, sqlPath, source)
@@ -14225,7 +14245,10 @@ func TestRegressionSQLQuoteEscapedDefault(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE items (name TEXT); INSERT INTO items VALUES ('replacement');`); err != nil {
 		t.Fatal(err)
 	}
-	query, args := prepareQueryWithParams(`SELECT name FROM items WHERE name = /*name*/'O''Reilly'`, map[string]interface{}{"name": "replacement"})
+	query, args, err := prepareQueryWithParams(`SELECT name FROM items WHERE name = /*name*/'O''Reilly'`, map[string]interface{}{"name": "replacement"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("generated SQL=%q; args=%#v", query, args)
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -14577,7 +14600,10 @@ func TestRegressionSQLDirectivesAndComments(t *testing.T) {
 		`SELECT 'a  b', "quoted  name", ` + "`backtick  name`",
 	} {
 		processed := processConditionals(processWhereBlock(source, nil), nil)
-		query, args := prepareQueryWithParams(processed, nil)
+		query, args, err := prepareQueryWithParams(processed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if query != source || len(args) != 0 {
 			t.Fatalf("literal modified: %q -> %q (%v)", source, query, args)
 		}
@@ -15094,5 +15120,272 @@ if (nyanRequest.headers.authorization !== "Bearer example" || !Array.isArray(nya
 		if err != nil || value.String() != "{}" {
 			t.Fatalf("empty headers: value=%v err=%v", value, err)
 		}
+	}
+}
+
+func TestSQLServerParameterConversion(t *testing.T) {
+	old := dbType
+	t.Cleanup(func() { dbType = old })
+	dbType = "sqlserver"
+	const source = `SELECT id, name FROM dbo.customers
+WHERE id IN (/*ids*/1)
+  AND name = /*name*/'sample';`
+	for _, tc := range []struct {
+		ids       []int
+		clause    string
+		nameParam string
+		args      []any
+	}{
+		{[]int{}, "NULL", "@p1", []any{"山田"}},
+		{[]int{10}, "@p1", "@p2", []any{10, "山田"}},
+		{[]int{10, 20}, "@p1,@p2", "@p3", []any{10, 20, "山田"}},
+	} {
+		params := map[string]any{"ids": tc.ids, "name": "山田"}
+		want := "SELECT id, name FROM dbo.customers\nWHERE id IN (" + tc.clause + ")\n  AND name = " + tc.nameParam + ";"
+		got, args, err := prepareQueryWithParams(source, params)
+		if err != nil || got != want || !reflect.DeepEqual(args, tc.args) {
+			t.Fatalf("ids=%v: SQL=%q 引数=%#v err=%v", tc.ids, got, args, err)
+		}
+	}
+
+	const quoted = `SELECT price$usd$, 'a''/*str*/1', "id""/*quoted*/2", [a]]/*identifier*/3],
+-- /*line*/4 /*IF ignored != null*/
+/* 外側 /* 内側 */ /*comment*/5 */ `
+	const conditional = `/*value*/1, /*value*/1, /*missing*/0, /*nullable*/NULL
+/*BEGIN*/ WHERE /*IF enabled != null*/ AND id IN (/*ids*/1) /*END*/ /*END*/`
+	for _, enabled := range []bool{true, false} {
+		params := map[string]any{"value": "O'Reilly", "nullable": nil, "ids": []int{2, 4}}
+		wantSQL, wantArgs := "@p1, @p2, @p3, @p4", []any{"O'Reilly", "O'Reilly", nil, nil}
+		if enabled {
+			params["enabled"] = 1
+			wantSQL += " WHERE id IN (@p5,@p6)"
+			wantArgs = append(wantArgs, 2, 4)
+		}
+		processed := processConditionals(processWhereBlock(quoted+conditional, params), params)
+		got, args, err := prepareQueryWithParams(processed, params)
+		if err != nil || !strings.HasPrefix(got, quoted) || strings.Join(strings.Fields(strings.TrimPrefix(got, quoted)), " ") != wantSQL || !reflect.DeepEqual(args, wantArgs) {
+			t.Fatalf("enabled=%t: SQL=%q 引数=%#v err=%v", enabled, got, args, err)
+		}
+	}
+	schema := generateSQLInputSchemaFromSources([]string{quoted + strings.TrimPrefix(source, "SELECT ")})
+	wantSchema := map[string]any{"type": "object", "additionalProperties": true, "required": []string{"ids", "name"}, "properties": map[string]any{
+		"ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "examples": []any{[]any{int64(1)}}},
+		"name": map[string]any{"type": "string", "examples": []any{"sample"}},
+	}}
+	if !reflect.DeepEqual(schema, wantSchema) {
+		t.Fatalf("入力スキーマ=%#v", schema)
+	}
+}
+
+func TestSQLServerParameterBoundary(t *testing.T) {
+	old := dbType
+	t.Cleanup(func() { dbType = old })
+	dbType = "sqlserver"
+	const source = `SELECT 1 WHERE 1 IN (/*ids*/1) AND 2 IN (/*empty*/1) /*IF enabled != null*/ AND 3 = /*name*/'secret-default' /*END*/`
+	for _, tc := range []struct {
+		ids     int
+		enabled bool
+		total   int
+	}{
+		{2097, false, 2097}, {2098, false, 2098}, {2099, false, 2099}, {2097, true, 2098}, {2098, true, 2099}, {2100, true, 2101},
+	} {
+		params := map[string]any{"ids": make([]int, tc.ids), "empty": []any{}, "name": "private-value"}
+		if tc.enabled {
+			params["enabled"] = 1
+		}
+		got, args, err := prepareQueryWithParams(processConditionals(processWhereBlock(source, params), params), params)
+		if tc.total > 2098 {
+			wantErr := fmt.Sprintf("SQL Serverのパラメータ数が上限2098件を超えています（必要%d件）", tc.total)
+			if err == nil || err.Error() != wantErr || got != "" || args != nil {
+				t.Fatalf("%+v: 拒否時のSQL長=%d 引数数=%d err=%v", tc, len(got), len(args), err)
+			}
+			continue
+		}
+		if err != nil || len(args) != tc.total || strings.Count(got, "@p") != tc.total || !strings.Contains(got, "2 IN (NULL)") || !strings.Contains(got, fmt.Sprintf("@p%d", tc.total)) {
+			t.Fatalf("%+v: 記号数=%d 引数数=%d err=%v", tc, strings.Count(got, "@p"), len(args), err)
+		}
+	}
+}
+
+func TestR04ExistingDialects(t *testing.T) {
+	old := dbType
+	t.Cleanup(func() { dbType = old })
+	const source = `SELECT /*bytes*/'b', /*raw*/'r', /*obj*/NULL, /*record*/NULL, /*x*/0, /*unset*/0 WHERE id IN (/*ids*/1) AND id IN (/*ids*/1)`
+	ids := make([]int32, 1050)
+	for i := range ids {
+		ids[i] = int32(i + 1)
+	}
+	params := map[string]any{"bytes": []byte("a"), "raw": json.RawMessage(`[1]`), "obj": map[string]int{"x": 1}, "record": struct{ N int }{2}, "x": int64(42), "ids": ids}
+	wantArgs := []any{"a", "[1]", `{"x":1}`, `{"N":2}`, int64(42), nil}
+	for j := 0; j < 2; j++ {
+		for _, v := range ids {
+			wantArgs = append(wantArgs, v)
+		}
+	}
+	for _, dialect := range []string{"mysql", "postgres", "sqlite3", "duckdb"} {
+		t.Run(dialect, func(t *testing.T) {
+			dbType = dialect
+			marks := make([]string, len(wantArgs))
+			for i := range marks {
+				marks[i] = "?"
+				if dialect == "postgres" {
+					marks[i] = "$" + strconv.Itoa(i+1)
+				}
+			}
+			wantSQL := "SELECT " + strings.Join(marks[:6], ", ") + " WHERE id IN (" + strings.Join(marks[6:6+len(ids)], ",") + ") AND id IN (" + strings.Join(marks[6+len(ids):], ",") + ")"
+			got, args, err := prepareQueryWithParams(source, params)
+			if err != nil || got != wantSQL || !reflect.DeepEqual(args, wantArgs) {
+				t.Fatalf("既存方言のSQL一致=%t 引数一致=%t 個数=%d err=%v", got == wantSQL, reflect.DeepEqual(args, wantArgs), len(args), err)
+			}
+		})
+	}
+}
+
+// SQLiteに委譲する直前で呼び出しを記録する。ROLLBACKでDBから消える操作も区別できる。
+type r04SQLCall struct {
+	method string
+	args   int
+}
+type r04SQLiteConnector struct {
+	path  string
+	calls []r04SQLCall
+}
+
+func (c *r04SQLiteConnector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (c *r04SQLiteConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(c.path)
+	if err != nil {
+		return nil, err
+	}
+	return &r04SQLiteConn{conn.(*sqlite3.SQLiteConn), c}, nil
+}
+
+type r04SQLiteConn struct {
+	*sqlite3.SQLiteConn
+	recorder *r04SQLiteConnector
+}
+
+func (c *r04SQLiteConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	c.recorder.calls = append(c.recorder.calls, r04SQLCall{"Query", len(args)})
+	return c.SQLiteConn.QueryContext(ctx, q, args)
+}
+func (c *r04SQLiteConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	c.recorder.calls = append(c.recorder.calls, r04SQLCall{"Exec", len(args)})
+	return c.SQLiteConn.ExecContext(ctx, q, args)
+}
+
+func TestSQLServerParameterLimitAcrossRoutes(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	recorder := &r04SQLiteConnector{path: filepath.Join(dir, "test.db")}
+	database := sql.OpenDB(recorder)
+	database.SetMaxOpenConns(1)
+	oldDB, oldType := db, dbType
+	db, dbType = database, "sqlserver"
+	t.Cleanup(func() {
+		db, dbType = oldDB, oldType
+		database.Close()
+	})
+	reader, err := sql.Open("sqlite3", recorder.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := database.Exec("CREATE TABLE saved (value INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+
+	insert, over := filepath.Join(dir, "insert.sql"), filepath.Join(dir, "over.sql")
+	writeTestFile(t, insert, `INSERT INTO saved SELECT 1 WHERE 0 IN (/*ids*/1)`)
+	ids := make([]int, 2098)
+	newParams := func() map[string]any { return map[string]any{"ids": ids, "tag": "private-value"} }
+	payload, err := json.Marshal(newParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantErr = "SQL Serverのパラメータ数が上限2098件を超えています（必要2099件）"
+	for _, query := range []string{"SELECT value FROM saved", "INSERT INTO saved SELECT 2"} {
+		writeTestFile(t, over, query+` WHERE 0 IN (/*ids*/1) AND /*tag*/'private-default' IS NOT NULL`)
+		snapshot := newAPIConfigSnapshot(map[string]APIConfig{
+			"both": {SQL: []string{insert, over}}, "last": {SQL: []string{over}},
+		}, filepath.Join(dir, "api.json"), [32]byte{})
+		for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanRunSQL", "nyanCallMe", "MCP-HTTP", "MCP-stdio"} {
+			t.Run(strings.Fields(query)[0]+"/"+route, func(t *testing.T) {
+				recorder.calls = nil
+				switch route {
+				case "HTTP", "JSON-RPC":
+					path, body := "/both", string(payload)
+					if route == "JSON-RPC" {
+						path, body = "/nyan-rpc", `{"jsonrpc":"2.0","id":7,"method":"both","params":`+body+"}"
+					}
+					req := httptest.NewRequest("POST", path, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					if route == "HTTP" {
+						handleRequestWithSnapshot(snapshot, rec, req)
+					} else {
+						handleJSONRPCWithSnapshot(snapshot, rec, req)
+					}
+					result := decodeTestJSONObject(t, rec.Body.Bytes())
+					detail, ok := result["error"].(map[string]any)
+					if rec.Code != 400 || !ok {
+						t.Fatalf("エラー応答=%s", rec.Body.String())
+					}
+					if route == "HTTP" && detail["message"] != wantErr || route == "JSON-RPC" && (detail["code"] != float64(-32602) || detail["data"] != wantErr || result["id"] != float64(7)) {
+						t.Fatalf("応答=%s", rec.Body.String())
+					}
+				case "内部API":
+					_, err := executeSQLAPIInExecution("both", []string{insert, over}, newParams(), nil)
+					if err == nil || err.Error() != wantErr {
+						t.Fatalf("内部API err=%v", err)
+					}
+				case "nyanRunSQL", "nyanCallMe":
+					call := fmt.Sprintf("nyanRunSQL(%q, nyanAllParams)", over)
+					if route == "nyanCallMe" {
+						call = `nyanCallMe({api:"last", ids:nyanAllParams.ids, tag:nyanAllParams.tag})`
+					}
+					script := writeTestScript(t, fmt.Sprintf(`nyanRunSQL(%q, nyanAllParams);
+try { %s; } catch(e) { nyanAllParams.caught=String(e); }
+({success:true,status:200});`, insert, call))
+					params := newParams()
+					_, err := runScriptWithSnapshot(snapshot, []string{script}, params)
+					if params["caught"] != wantErr || err == nil || !strings.Contains(err.Error(), wantErr) {
+						t.Fatalf("捕捉した例外=%v 実行エラー=%v", params["caught"], err)
+					}
+				case "MCP-HTTP", "MCP-stdio":
+					server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: "both"}}}
+					message := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"both","arguments":` + string(payload) + "}}"
+					var reply map[string]any
+					if route == "MCP-HTTP" {
+						rec := performTestMCPRequest(t, snapshot, server, message, "")
+						reply = decodeTestJSONObject(t, rec.Body.Bytes())
+					} else {
+						state := mcpStdioReady
+						reply, _ = handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(message))
+					}
+					result, ok := reply["result"].(map[string]any)
+					if !ok || result["isError"] != true || !strings.Contains(fmt.Sprint(result["content"]), "Tool execution failed") {
+						t.Fatalf("MCP応答=%v", reply)
+					}
+				}
+				if !reflect.DeepEqual(recorder.calls, []r04SQLCall{{"Exec", 2098}}) {
+					t.Fatalf("ドライバに届いた呼び出し=%v", recorder.calls)
+				}
+				var count int
+				if err := reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&count); err != nil || count != 0 {
+					t.Fatalf("別接続での残存行=%d err=%v", count, err)
+				}
+			})
+		}
+	}
+	// 1回ずつ上限ちょうどの2文。トランザクション全体では合計4,196件になる。
+	recorder.calls = nil
+	_, err = executeSQLAPI("both", []string{insert, insert}, newParams())
+	if err != nil || !reflect.DeepEqual(recorder.calls, []r04SQLCall{{"Exec", 2098}, {"Exec", 2098}}) {
+		t.Fatalf("連続実行=%v err=%v", recorder.calls, err)
+	}
+	var count int
+	if err := reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("コミット行=%d err=%v", count, err)
 	}
 }

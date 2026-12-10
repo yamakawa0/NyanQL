@@ -6148,7 +6148,11 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		// 次に、従来のIFブロック（/*IF ...*/ ... /*END*/）も処理
 		processed = processConditionals(processed, params)
 
-		queryStr, args := prepareQueryWithParams(processed, params)
+		queryStr, args, err := prepareQueryWithParams(processed, params)
+		if err != nil {
+			sendJSONError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 
 		if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
 			var rows *sql.Rows
@@ -6249,6 +6253,10 @@ func sqlQuotedEnd(source string, index int) int {
 			return scanSQLBracketIdentifier(source, index)
 		}
 	case '$':
+		// SQL Serverの識別子中の $ は引用の区切りではない。
+		if dbType == "sqlserver" {
+			return 0
+		}
 		end := index + 1
 		for end < len(source) && (source[end] == '_' || source[end] >= 'a' && source[end] <= 'z' || source[end] >= 'A' && source[end] <= 'Z' || end > index+1 && source[end] >= '0' && source[end] <= '9') {
 			end++
@@ -6331,9 +6339,26 @@ func isSelectQuery(query string) bool {
 	return false
 }
 
-func prepareQueryWithParams(query string, params map[string]interface{}) (string, []interface{}) {
+// 開き記号の位置から終端の * を探す。SQL Serverのコメントは入れ子にできる。
+func sqlParameterCommentClose(source string, start int) int {
+	if dbType == "sqlserver" {
+		end := sqlCommentEnd(source, start)
+		if end >= start+4 && strings.HasSuffix(source[start:end], "*/") {
+			return end - 2
+		}
+	} else if offset := strings.Index(source[start+2:], "*/"); offset >= 0 {
+		return start + 2 + offset
+	}
+	return -1
+}
+
+// go-mssqldb v1.12.0の通常SQLではRPCの2引数をSQL本文と型宣言が使う。
+// QueryContext / ExecContextの実測は docs/sqlserver/stage03-r04.md を参照。
+const sqlServerParameterLimit = 2098
+
+func prepareQueryWithParams(query string, params map[string]interface{}) (string, []interface{}, error) {
 	var args []interface{}
-	placeholderCounter := 1
+	required := 0
 	var builder strings.Builder
 
 	for i := 0; i < len(query); {
@@ -6356,12 +6381,11 @@ func prepareQueryWithParams(query string, params map[string]interface{}) (string
 			builder.WriteString(query[i:])
 			break
 		}
-		commentEnd := strings.Index(query[start+2:], "*/")
+		commentEnd := sqlParameterCommentClose(query, start)
 		if commentEnd == -1 {
 			builder.WriteString(query[i:])
 			break
 		}
-		commentEnd += start + 2
 		paramName := strings.TrimSpace(query[start+2 : commentEnd])
 		if paramName == "" || strings.ContainsAny(paramName, "*/") || strings.HasPrefix(strings.ToUpper(paramName), "IF ") || strings.EqualFold(paramName, "END") || strings.EqualFold(paramName, "BEGIN") {
 			builder.WriteString(query[i : commentEnd+2])
@@ -6377,78 +6401,54 @@ func prepareQueryWithParams(query string, params map[string]interface{}) (string
 		}
 		builder.WriteString(query[i:start])
 
-		value, ok := params[paramName]
-		if !ok {
-			args = append(args, nil)
-			builder.WriteString(nextPlaceholder(&placeholderCounter))
-			i = defaultEnd
-			continue
+		i = defaultEnd
+		value := params[paramName] // 未指定と明示的なNULLはいずれも1引数。
+		switch v := value.(type) {
+		case []byte:
+			value = string(v)
+		case json.RawMessage:
+			value = string(v)
 		}
-
 		rv := reflect.ValueOf(value)
-		if !rv.IsValid() {
-			args = append(args, nil)
-			builder.WriteString(nextPlaceholder(&placeholderCounter))
-			i = defaultEnd
-			continue
+		n := 1
+		if rv.Kind() == reflect.Slice {
+			n = rv.Len()
 		}
-
-		// --- JSONB/文字列系の特別扱い ---
-		// []byte は 1つの値として扱う
-		if b, ok := value.([]byte); ok {
-			args = append(args, string(b))
-			builder.WriteString(nextPlaceholder(&placeholderCounter))
-			i = defaultEnd
-			continue
-		}
-
-		// json.RawMessage も 1つの値として扱う
-		if jm, ok := value.(json.RawMessage); ok {
-			args = append(args, string(jm))
-			builder.WriteString(nextPlaceholder(&placeholderCounter))
-			i = defaultEnd
-			continue
-		}
-
-		// map や struct は JSON に変換して 1値として扱う
-		kind := rv.Kind()
-		if kind == reflect.Map || kind == reflect.Struct {
-			jb, err := json.Marshal(value)
-			if err != nil {
-				args = append(args, value)
-			} else {
-				args = append(args, string(jb))
-			}
-			builder.WriteString(nextPlaceholder(&placeholderCounter))
-			i = defaultEnd
-			continue
-		}
-
-		// --- 通常のスライスは IN (...) 展開 ---
-		if kind == reflect.Slice {
-			n := rv.Len()
-			if n == 0 {
-				builder.WriteString("NULL")
-				i = defaultEnd
+		if dbType == "sqlserver" {
+			required += n
+			if required > sqlServerParameterLimit {
+				// 件数だけは最後まで数え、上限を超える配列は展開しない。
 				continue
 			}
-			placeholders := make([]string, 0, n)
-			for i := 0; i < n; i++ {
-				args = append(args, rv.Index(i).Interface())
-				placeholders = append(placeholders, nextPlaceholder(&placeholderCounter))
+		}
+
+		if rv.Kind() == reflect.Slice {
+			if n == 0 {
+				builder.WriteString("NULL")
 			}
-			builder.WriteString(strings.Join(placeholders, ","))
-			i = defaultEnd
+			for j := 0; j < n; j++ {
+				if j > 0 {
+					builder.WriteByte(',')
+				}
+				args = append(args, rv.Index(j).Interface())
+				builder.WriteString(nextPlaceholder(len(args)))
+			}
 			continue
 		}
 
-		// --- 通常の単一値 ---
+		if rv.Kind() == reflect.Map || rv.Kind() == reflect.Struct {
+			if jb, err := json.Marshal(value); err == nil {
+				value = string(jb)
+			}
+		}
 		args = append(args, value)
-		builder.WriteString(nextPlaceholder(&placeholderCounter))
-		i = defaultEnd
+		builder.WriteString(nextPlaceholder(len(args)))
 	}
 
-	return builder.String(), args
+	if required > sqlServerParameterLimit {
+		return "", nil, fmt.Errorf("SQL Serverのパラメータ数が上限%d件を超えています（必要%d件）", sqlServerParameterLimit, required)
+	}
+	return builder.String(), args, nil
 }
 
 func isSQLPlaceholderLiteral(value string) bool {
@@ -6466,14 +6466,15 @@ func isSQLPlaceholderLiteral(value string) bool {
 	return err == nil
 }
 
-func nextPlaceholder(counter *int) string {
-	if dbType == "postgres" {
-		place := fmt.Sprintf("$%d", *counter)
-		*counter = *counter + 1
-		return place
+func nextPlaceholder(position int) string {
+	switch dbType {
+	case "postgres":
+		return "$" + strconv.Itoa(position)
+	case "sqlserver":
+		return "@p" + strconv.Itoa(position)
+	default:
+		return "?"
 	}
-	*counter = *counter + 1
-	return "?"
 }
 
 func findPlaceholderDefault(query string, offset int) (int, int) {
@@ -6855,6 +6856,9 @@ func collectSQLInputParameterInferences(source string, parameters map[string]*sq
 	blocks := make([]sqlSchemaBlockKind, 0)
 	for index := 0; index < len(source); {
 		switch {
+		case dbType == "sqlserver" && source[index] == '[':
+			index = scanSQLBracketIdentifier(source, index)
+			continue
 		case source[index] == '\'' || source[index] == '"' || source[index] == '`':
 			index = scanSQLSchemaQuotedValue(source, index)
 			continue
@@ -6865,11 +6869,10 @@ func collectSQLInputParameterInferences(source string, parameters map[string]*sq
 			}
 			continue
 		case index+1 < len(source) && source[index] == '/' && source[index+1] == '*':
-			commentEnd := strings.Index(source[index+2:], "*/")
+			commentEnd := sqlParameterCommentClose(source, index)
 			if commentEnd < 0 {
 				return
 			}
-			commentEnd += index + 2
 			comment := strings.TrimSpace(source[index+2 : commentEnd])
 			upperComment := strings.ToUpper(comment)
 			if condition, ok := sqlSchemaIFCondition(comment); ok {
@@ -7920,7 +7923,10 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 	processedSQL = processConditionals(processedSQL, params)
 
 	// パラメータ置換
-	queryStr, args := prepareQueryWithParams(processedSQL, params)
+	queryStr, args, err := prepareQueryWithParams(processedSQL, params)
+	if err != nil {
+		panic(vm.ToValue(err.Error()))
+	}
 
 	if execer == nil {
 		execer = db
@@ -8630,7 +8636,13 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 		}
 		processed := processWhereBlock(string(query), params)
 		processed = processConditionals(processed, params)
-		queryStr, args := prepareQueryWithParams(processed, params)
+		queryStr, args, err := prepareQueryWithParams(processed, params)
+		if err != nil {
+			if execution != nil {
+				execution.fail(err)
+			}
+			return nil, err
+		}
 
 		if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
 			var rows *sql.Rows
@@ -9505,7 +9517,11 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			}
 			processed := processWhereBlock(string(query), allParams)
 			processed = processConditionals(processed, allParams)
-			queryStr, args := prepareQueryWithParams(processed, allParams)
+			queryStr, args, err := prepareQueryWithParams(processed, allParams)
+			if err != nil {
+				respondJSONRPCError(w, rpcReq.ID, -32602, "Invalid params", err.Error())
+				return
+			}
 			if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
 				var rows *sql.Rows
 				if tx != nil {

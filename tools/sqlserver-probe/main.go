@@ -27,8 +27,16 @@ const (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	err := run(ctx)
+	probe, timeout := run, 30*time.Second
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "-boundary" {
+			fmt.Fprintln(os.Stderr, "通常試験は引数なし、境界試験は -boundary を指定してください")
+			os.Exit(2)
+		}
+		probe, timeout = runBoundary, 2*time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	err := probe(ctx)
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
 		err = errors.New("試験全体で時間切れ")
 	}
@@ -121,17 +129,24 @@ func dbError(step string, err error) error {
 	}
 }
 
-func run(ctx context.Context) error {
+func openProbeDB(ctx context.Context) (*sql.DB, error) {
 	dsn, err := connectionURL()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	connector, err := mssql.NewConnector(dsn)
 	if err != nil {
-		return dbError("接続設定の読込", err)
+		return nil, dbError("接続設定の読込", err)
 	}
 	connector.Dialer = probeDialer{probeCtx: ctx, host: os.Getenv("NYANQL_PROBE_HOST")}
-	db := sql.OpenDB(connector)
+	return sql.OpenDB(connector), nil
+}
+
+func run(ctx context.Context) error {
+	db, err := openProbeDB(ctx)
+	if err != nil {
+		return err
+	}
 	defer db.Close()
 	db.SetMaxOpenConns(2)
 	writer, err := db.Conn(ctx)

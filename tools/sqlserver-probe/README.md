@@ -78,7 +78,7 @@ macOS ARM64・Go 1.27.4で、変更前（`68d673f`）と修正後のバイナリ
 
 ## 実DBで照合する内容
 
-**2026年12月9日の実行結果**　専用SQL Serverで全項目に合格した。製品バージョンは `17.0.5065.9`、互換性レベルは `170`。ROLLBACK後の別セッションで試験行の残存0件を確認し、プローブは終了コード0で終了した。段階02はChatGPTレビュー待ち、段階03は未着手。[実行条件・列ごとの実測値と判定](../../docs/sqlserver/stage02-results.md)
+**2026年12月9日の実行結果**　専用SQL Serverで全項目に合格した。製品バージョンは `17.0.5065.9`、互換性レベルは `170`。ROLLBACK後の別セッションで試験行の残存0件を確認し、プローブは終了コード0で終了した。段階02は12月10日にChatGPTレビュー済み・合格となった。[実行条件・列ごとの実測値と判定](../../docs/sqlserver/stage02-results.md)
 
 1. Pingと `SELECT 1` が成功する。`@@VERSION`、製品バージョン、自DBの互換性レベルを取得し、報告用に製品バージョンと互換性レベルを表示する。
 2. 日本語と引用符を含む試験文字列を `@p1` の別引数として渡し、戻り値の完全一致を確認する。
@@ -87,3 +87,28 @@ macOS ARM64・Go 1.27.4で、変更前（`68d673f`）と修正後のバイナリ
 5. 明示的にROLLBACKする。最初の接続を保持したまま別の接続を確保し、`@@SPID` が異なることと、今回の試験IDの残存件数が0であることを確認する。途中失敗でもトランザクションはロールバックする。
 
 全照合に成功すると終了コード0、設定不備・SQLエラー・値の不一致は終了コード1。試験時には実行コミット、Goとドライバの版、OS/CPU、DBの版・互換性、期待値と実測値、終了コードを記録する。準備段階のコンパイル成功は、実DB試験の合格に数えない。
+
+## 段階03の読み取り専用境界試験
+
+`-boundary` は通常プローブと独立した試験モード。テーブルを使わず、件数ごとに同じSELECTをQueryContextとExecContextで順番に実行する。SQL Serverが8003で拒否したケースも、その件数でのSQL失敗として記録する。終了コード0はすべての計測の完了を表す。他のエラーでは未判定として中断する。期限はケースごとに15秒、全体で2分。[試験SQLと計測方法](boundary.go) ／ [実行環境・結果と適用範囲](../../docs/sqlserver/stage03-r04.md)
+
+再現する場合は、Go 1.27.4、macOS、前記の専用DB・ログインとSSH転送、専用CAを用意する。以下をリポジトリのルートからbashで実行する。`build-info.txt` にプローブのソースと依存ファイルのSHA-256、ビルドしたバイナリの依存版を記録する。
+
+```bash
+(
+  set -eu
+  umask 077
+  cd tools/sqlserver-probe
+  out=$(mktemp -d /private/tmp/nyanql-stage03.XXXXXXXX)
+  GOWORK=off CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$out/sqlserver-probe" .
+  {
+    git rev-parse HEAD
+    shasum -a 256 main.go boundary.go go.mod go.sum run-boundary.sh
+    go version -m "$out/sqlserver-probe"
+  } >"$out/build-info.txt"
+  (cd "$out" && shasum -a 256 sqlserver-probe build-info.txt >bundle.sha256)
+  /bin/bash run-boundary.sh "$out"
+)
+```
+
+[実行スクリプト](run-boundary.sh) はバイナリとビルド記録を照合してから、パスワードを `/dev/tty` で非表示入力する。パスワードはプローブ子プロセスの環境にだけ渡す。実行日時・終了コード・標準出力と標準エラーは `$out/run.*` に保存し、Gitに追加しない。
