@@ -2,6 +2,8 @@
 
 R05と、T05・T06のうち今回確認した項目を記録する。開始時の `feature/sqlserver` と追跡先はともに `31af687ca0c688133fd65d93cf1393e47105a7d3`。作業ツリーはクリーンだった。段階02、R04、R01・R02・R03の接続部分は受理済み。[12月3日の作成者回答](clarifications-2026-12-03.md)に従い、通常更新の件数を返す範囲は従来どおりとした。
 
+**現在の状態　レビュー指摘を修正・ChatGPT再レビュー待ち。** `5691eb9` のR05実装について受理・全体合格の判定は行っていない。修正前後の結果は後述のP2記録に示す。
+
 ## 対応する文と結果
 
 [判定処理](../../internal/tsql/result.go)は、2Way SQLの条件処理・バインド後に[本体の各経路](../../main.go)から呼ぶ。スキーマ生成時も同じ判定を使う。引用とエスケープ、角括弧識別子、行コメント、入れ子のブロックコメント、括弧の深さを考慮し、最上位の主文・変更対象・SET代入・OUTPUTの位置を調べる。DBへのSQL文の書換えは追加していない。既存4DBは従来のSELECT・RETURNING判定を使う。
@@ -83,6 +85,27 @@ R05に絞った自動試験3件は通常実行・競合検出付き（`-race`、
 | T06 両OUTPUT | UPDATEの後ろの直接OUTPUTは更新後の1行、INTOの保存先には更新前の値。直接結果の列は `id` とAS別名の `名前` で、生成スキーマと一致。 |
 
 記録は実行前のビルド情報・実行後のマニフェストと照合した。試験バイナリのSHA-256は `8750ab645584e72833182bfa2a7342b8095d6867f816db544f3f42d7da8c7204`、本体は `6563b666e494d950eda5d6b635a18912c37c4131be9c1e258b64cc4cc2290a52`、ソースハッシュと依存版を含むビルド情報は `1d58bb1786311ae142b68ae988d4943c02ff69526660bd3623b0bbdcfdf6c1a6`。一時設定、CA、バイナリ、生ログはGitに含めない。
+
+## P2レビュー指摘　列名・別名とOFFSET・THROWの区別
+
+修正の開始コミットは `5691eb9f8bdb6a3f469961abd1f81a1bb85ae8f9`。開始時の `feature/sqlserver` とその追跡先は一致し、作業ツリーはクリーンだった。まず本体を変更せず、`TestR05ReviewIdentifiers` の4例を `prepareSQLExecution` と `generateSQLOutputSchemaFromSource` に通した。4件とも期待値との不一致を確認した。
+
+| 再現SQLの要点 | 修正前の分類とスキーマ | 修正後の分類とスキーマ |
+| --- | --- | --- |
+| A　`SELECT offset FROM (VALUES (1)) AS t(offset)` | 実行前に拒否。結果の型・列は未確定。 | Query。必須列は `offset`。 |
+| B　`SELECT 1 AS throw` | 実行前に拒否。結果の型・列は未確定。 | Query。必須列は `throw`。 |
+| C　`SELECT t.n offset, t.id FROM (VALUES (7, 1)) AS t(n, id)` | Query。誤って `n` のみを必須とし、他の列を許可しなかった。 | Query。行はオブジェクトの配列で、列名を限定しない。実際の `offset` と `id` の組を許容する。 |
+| D　`INSERT INTO #r05_review_items ([offset]) OUTPUT inserted.offset VALUES (/*value*/1)` | バインド単体は正常。その後の文判定で拒否し、結果の型・列は未確定。 | Query。必須列は `offset`。値23で `VALUES (@p1)` となり、引数は整数23が1個。 |
+
+原因は、列一覧の終端候補に `OFFSET` を含め、後続文の判定で `THROW` を無条件に拒否していたこと。ページングを含むSELECTでは、最上位のFROMやORDER BYの位置で既に列一覧が終わる。OFFSETを終端候補から外しても後続の `OFFSET … FETCH` は列に入らない。ASなし別名には従来の保守的な列名推定を適用する。THROWを主文にしたSQLとセミコロンによる後続文は従来どおり拒否する。区切りがなくても、最上位の `THROW` に数値または変数とコンマが続く場合は引数付きの後続文として拒否する。`SELECT 1 throw` はASなし別名として受理する。
+
+[MicrosoftのTSql160文法](https://github.com/microsoft/SqlScriptDOM/blob/main/SqlScriptDom/Parser/TSql/TSql160.g)の `offsetClause` と `throwStatement` は、どちらもその構文位置で識別子の綴りを照合する。[SQL Serverの予約語表](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/reserved-keywords-transact-sql)と修正前のリストを照合した。列一覧終端の15語のうち予約語表にないのはOFFSET、後続文チェックの38語のうち該当するのはTHROWだけだった。[ORDER BYの構文](https://learn.microsoft.com/en-us/sql/t-sql/queries/select-order-by-clause-transact-sql)と[THROW文の区切りと引数](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/throw-transact-sql)も確認した。
+
+追加試験では、列名・表名・別名での使用、実際のページング、OUTPUT INTOと直接OUTPUTの併用、区切りの有無による後続文の拒否を確認した。代表経路はHTTP SQL APIを使用。SQL Server用の本体判定を有効にし、SQLiteに委譲する計測用ドライバで、Bの応答行 `{"throw":1}` と、Cと同じ射影の応答行 `{"offset":7,"id":1}` を取得した。各1回のQuery、実際の列名・値、ファイルから生成したスキーマへの応答全体の適合を確認した。後続のTHROWを含む要求はHTTP 400でドライバへの呼出し0回だった。
+
+2026年12月10日、Go 1.27.4、Xcode 13.3（13E113）、macOS arm64、CGO有効で確認した。R05自動試験6件は通常・競合検出付きともに成功。既存7経路×15ケース、0行応答、結果読取り失敗時のロールバック、既存4DBの分類・スキーマ回帰を含む。開始コミットの一時コピーに変更後の分類コードと試験を反映した `go test -count=1 -v ./...` は最上位336件成功、失敗0件、スキップ13件、49.534秒。スキップは従来の11件と明示実行の実DB試験2件で、追加・変更はない。`go build -trimpath -o … main.go` はmacOS arm64の本体を生成した。従来のリンク対象バージョンの警告は残る。`go vet ./...`、gofmt、`git diff --check` も成功した。製品コードの変更はSQL Server専用の分類処理に限り、Goモジュールの依存、他DBのSQL、R06の型変換に変更はない。
+
+今回SQL Server実機でA〜Dは実行していない。引き継ぐ認証情報は使用せず、パスワードの再入力も依頼していない。前節の専用DB実測は `5691eb9` の記録であり、今回再実行したものではない。接続試験・R04境界調査・永続テーブルや権限の変更は行っていない。
 
 ## 残課題
 

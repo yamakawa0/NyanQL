@@ -215,8 +215,9 @@ func (s stream) afterCTE() (int, error) {
 
 func (s stream) clauseEnd(i int) int {
 	for ; i < len(s); i++ {
+		// OFFSETは列名・別名にもなる。ページング時の列一覧は先行するORDER BYまで。
 		switch s.key(i) {
-		case "INTO", "FROM", "WHERE", "VALUES", "DEFAULT", "SELECT", "OPTION", "ORDER", "GROUP", "HAVING", "UNION", "EXCEPT", "INTERSECT", "FOR", "OFFSET":
+		case "INTO", "FROM", "WHERE", "VALUES", "DEFAULT", "SELECT", "OPTION", "ORDER", "GROUP", "HAVING", "UNION", "EXCEPT", "INTERSECT", "FOR":
 			return i
 		}
 	}
@@ -374,7 +375,13 @@ func Analyze(source string) (Result, error) {
 			if s.key(j+1) != "()" && s.key(j+1) != "TIES" {
 				return r, errUnsupported
 			}
-		case "INSERT", "UPDATE", "DELETE", "MERGE", "EXEC", "EXECUTE", "DECLARE", "CREATE", "ALTER", "DROP", "TRUNCATE", "USE", "PRINT", "RAISERROR", "THROW", "BEGIN", "COMMIT", "ROLLBACK", "RETURN", "IF", "WHILE", "WAITFOR", "GRANT", "REVOKE", "DENY", "DBCC", "BACKUP", "RESTORE", "CHECKPOINT", "BULK", "SHUTDOWN", "RECONFIGURE", "KILL", "GOTO":
+		case "THROW":
+			// 文頭とセミコロンは別途検査済み。区切りがなくても、識別子の後には
+			// 続かない「エラー番号（数値または変数）、」があれば後続文として拒否する。
+			if (s.key(j+1) == "number" || strings.HasPrefix(s.key(j+1), "@")) && s.key(j+2) == "," {
+				return r, errBatch
+			}
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "EXEC", "EXECUTE", "DECLARE", "CREATE", "ALTER", "DROP", "TRUNCATE", "USE", "PRINT", "RAISERROR", "BEGIN", "COMMIT", "ROLLBACK", "RETURN", "IF", "WHILE", "WAITFOR", "GRANT", "REVOKE", "DENY", "DBCC", "BACKUP", "RESTORE", "CHECKPOINT", "BULK", "SHUTDOWN", "RECONFIGURE", "KILL", "GOTO":
 			return r, errUnsupported
 		}
 	}

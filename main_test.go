@@ -16484,3 +16484,122 @@ func TestR05LiveOutput(t *testing.T) {
 	equal(query(item, nil), map[string]int{"保存": 1, "完了": a})
 	t.Log("OUTPUT INTOのみはExecで1件、両OUTPUTはQueryで直接1行、いずれも保存先と変更元の内容を照合")
 }
+
+func TestR05ReviewIdentifiers(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	for _, tc := range []struct {
+		name, source string
+		columns      []string
+	}{
+		{"A", "SELECT offset\nFROM (VALUES (1)) AS t(offset);", []string{"offset"}},
+		{"B", "SELECT 1 AS throw;", []string{"throw"}},
+		{"C", "SELECT t.n offset, t.id\nFROM (VALUES (7, 1)) AS t(n, id);", nil},
+		{"D", "INSERT INTO #r05_review_items ([offset])\nOUTPUT inserted.offset\nVALUES (/*value*/1);", []string{"offset"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantSQL := strings.Replace(tc.source, "/*value*/1", "@p1", 1)
+			var wantArgs []any
+			if tc.name == "D" {
+				wantArgs = []any{23}
+			}
+			params := map[string]any{"value": 23}
+			if q, args, err := prepareQueryWithParams(tc.source, params); err != nil || q != wantSQL || !reflect.DeepEqual(args, wantArgs) {
+				t.Fatalf("バインド結果 %q %v %v", q, args, err)
+			}
+			q, args, rows, err := prepareSQLExecution(tc.source, params)
+			if err != nil || !rows || q != wantSQL || !reflect.DeepEqual(args, wantArgs) {
+				t.Errorf("Query判定=%t、エラー=%v、生成SQL=%q、引数=%v", rows, err, q, args)
+			}
+			got := generateSQLOutputSchemaFromSource(tc.source)
+			want := sqlResultSetOutputSchema(tc.columns, tc.columns != nil)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("生成スキーマ=%v、期待=%v", got, want)
+			}
+		})
+	}
+}
+
+func TestR05ReviewClauseAndStatementPositions(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	for _, tc := range []struct {
+		src     string
+		rows    bool
+		columns []string
+	}{
+		{"SELECT 1 AS throw ORDER BY throw OFFSET 0 ROWS FETCH NEXT 1 ROW ONLY;", true, []string{"throw"}},
+		{"SELECT offset, throw FROM offset AS throw ORDER BY offset OFFSET @skip ROWS FETCH FIRST @take ROWS ONLY", true, []string{"offset", "throw"}},
+		{"SELECT 1 throw;", true, nil}, // セミコロン直前でもASなしの別名として有効。
+		{"SELECT throw.offset AS offset, throw.[throw] AS [offset]]2] FROM dbo.offset throw", true, []string{"offset", "offset]2"}},
+		{"UPDATE throw SET offset = throw + 1 WHERE throw > 0", false, nil},
+		{"DELETE FROM throw OUTPUT deleted.offset INTO #sink OUTPUT deleted.throw AS offset WHERE offset=1", true, []string{"offset"}},
+		{"SELECT 'THROW 50000, ''msg'', 1' AS offset /* OFFSET /* THROW */ ROWS */ ORDER BY offset OFFSET 0 ROWS", true, []string{"offset"}},
+	} {
+		q, args, rows, err := prepareSQLExecution(tc.src, nil)
+		want := sqlMutationOutputSchema()
+		if tc.rows {
+			want = sqlResultSetOutputSchema(tc.columns, tc.columns != nil)
+		}
+		if err != nil || q != tc.src || len(args) != 0 || rows != tc.rows || !reflect.DeepEqual(generateSQLOutputSchemaFromSource(tc.src), want) {
+			t.Errorf("文脈の判定またはスキーマが不一致 SQL=%q Query=%v err=%v", tc.src, rows, err)
+		}
+	}
+	for _, src := range []string{
+		"THROW;", "; THROW 50000, N'error', 1;",
+		"SELECT 1 AS throw; THROW;", "SELECT offset FROM t; THROW 50000, N'error', 1;",
+		"SELECT 1 THROW /*番号*/ 50000, N'error', 1", "UPDATE t SET throw=1 THROW @number, @message, @state",
+		"SELECT offset FROM t ORDER BY offset OFFSET 0 ROWS FETCH NEXT 1 ROW ONLY SELECT 2",
+	} {
+		if _, _, _, err := prepareSQLExecution(src, nil); err == nil {
+			t.Errorf("未対応文・複数文を受理 %q", src)
+		}
+	}
+}
+
+func TestR05ReviewHTTPColumnsMatchSchema(t *testing.T) {
+	// SQL Serverの本体判定を使い、SQLiteで同じ射影を実行して返却列名を独立に得る。
+	recorder := &r04SQLiteConnector{path: ":memory:"}
+	pool := sql.OpenDB(recorder)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = oldDB, oldType; pool.Close() })
+	file := filepath.Join(t.TempDir(), "select.sql")
+	api := APIConfig{SQL: []string{file}}
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"review": api}, filepath.Join(filepath.Dir(file), "api.json"), [32]byte{})
+	for _, tc := range []struct {
+		src string
+		row map[string]any
+	}{
+		{"SELECT 1 AS throw;", map[string]any{"throw": float64(1)}},
+		{"SELECT t.n offset, t.id FROM (SELECT 7 AS n, 1 AS id) AS t;", map[string]any{"offset": float64(7), "id": float64(1)}},
+		{"SELECT 1 AS throw; THROW;", nil},
+	} {
+		writeTestFile(t, file, tc.src)
+		recorder.calls = nil
+		req := httptest.NewRequest("POST", "/review", strings.NewReader("{}"))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handleRequestWithSnapshot(snapshot, rec, req)
+		if tc.row == nil {
+			if rec.Code != http.StatusBadRequest || len(recorder.calls) != 0 {
+				t.Fatalf("後続文を実行前に拒否できません HTTP=%d 呼出し=%v", rec.Code, recorder.calls)
+			}
+			continue
+		}
+		body := decodeTestJSONObject(t, rec.Body.Bytes())
+		want := map[string]any{"success": true, "status": float64(200), "result": []any{tc.row}}
+		if rec.Code != http.StatusOK || !reflect.DeepEqual(body, want) || !reflect.DeepEqual(recorder.calls, []r04SQLCall{{"Query", 0}}) {
+			t.Fatalf("HTTP=%d 結果=%v 呼出し=%v", rec.Code, body, recorder.calls)
+		}
+		schema, err := generateSQLOutputSchema(api.SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = validateJSONSchemaValue(schema, body); err != nil {
+			t.Fatalf("返却列と生成スキーマが不一致 %v", err)
+		}
+	}
+}
