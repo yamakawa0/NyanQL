@@ -41,6 +41,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"NyanQL/internal/tsql"
+
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
@@ -6377,13 +6379,13 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		// 次に、従来のIFブロック（/*IF ...*/ ... /*END*/）も処理
 		processed = processConditionals(processed, params)
 
-		queryStr, args, err := prepareQueryWithParams(processed, params)
+		queryStr, args, returnsRows, err := prepareSQLExecution(processed, params)
 		if err != nil {
 			sendJSONError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
+		if returnsRows {
 			var rows *sql.Rows
 			if tx != nil {
 				rows, err = tx.Query(queryStr, args...)
@@ -6680,6 +6682,22 @@ func prepareQueryWithParams(query string, params map[string]interface{}) (string
 	return builder.String(), args, nil
 }
 
+// 条件処理済みのSQLをバインドしてから、実際にドライバへ渡す文を判定する。
+func prepareSQLExecution(source string, params map[string]interface{}) (string, []interface{}, bool, error) {
+	query, args, err := prepareQueryWithParams(source, params)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if dbType == "sqlserver" {
+		result, err := tsql.Analyze(query)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return query, args, result.Rows, nil
+	}
+	return query, args, isSelectQuery(query) || isReturningQuery(query), nil
+}
+
 func isSQLPlaceholderLiteral(value string) bool {
 	if value == "" {
 		return false
@@ -6815,6 +6833,9 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		return nil, err
 	}
 
+	if dbType == "sqlserver" && len(columns) == 0 {
+		return nil, errors.New("SQL Serverの結果行に列情報がありません")
+	}
 	var results []map[string]interface{}
 	values := make([]interface{}, len(columns))
 	valuePtrs := make([]interface{}, len(columns))
@@ -6880,6 +6901,16 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if dbType == "sqlserver" {
+		// Nextで最初の結果を読み切った後にも、次の結果や終了時のエラーが届く。
+		var extra error
+		if rows.NextResultSet() {
+			extra = errors.New("SQL Serverの複数結果セットには対応していません")
+		}
+		if err := errors.Join(extra, rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
 	}
 	encoded, err := json.Marshal(results)
 	if err != nil {
@@ -7338,6 +7369,16 @@ func generateSQLOutputSchemaFromSources(sources []string) map[string]interface{}
 }
 
 func generateSQLOutputSchemaFromSource(source string) map[string]interface{} {
+	if dbType == "sqlserver" {
+		result, err := tsql.Analyze(source)
+		if err != nil || result.Dynamic {
+			return sqlResponseOutputSchema(map[string]interface{}{})
+		}
+		if !result.Rows {
+			return sqlMutationOutputSchema()
+		}
+		return sqlResultSetOutputSchema(result.Columns())
+	}
 	if !isSelectQuery(source) && !isReturningQuery(source) {
 		return sqlMutationOutputSchema()
 	}
@@ -8152,7 +8193,7 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 	processedSQL = processConditionals(processedSQL, params)
 
 	// パラメータ置換
-	queryStr, args, err := prepareQueryWithParams(processedSQL, params)
+	queryStr, args, returnsRows, err := prepareSQLExecution(processedSQL, params)
 	if err != nil {
 		panic(vm.ToValue(err.Error()))
 	}
@@ -8162,8 +8203,8 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 	}
 
 	// SQL の実行
-	// SELECT 文、または RETURNING 句を含む場合は Query を使用して結果セットを取得
-	if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
+	// SELECT・RETURNING・直接OUTPUTは、それぞれのDBの判定に従う。
+	if returnsRows {
 		rows, err := execer.Query(queryStr, args...)
 		if err != nil {
 			panic(vm.ToValue(fmt.Sprintf("error executing SQL query: %v", err)))
@@ -8846,9 +8887,11 @@ func executeSQLAPI(apiName string, sqlFiles []string, params map[string]interfac
 	return executeSQLAPIInExecution(apiName, sqlFiles, params, nil)
 }
 
-func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[string]interface{}, execution *sqlExecution) ([]byte, error) {
+func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[string]interface{}, execution *sqlExecution) (body []byte, err error) {
+	if execution != nil {
+		defer func() { execution.fail(err) }()
+	}
 	var tx *sql.Tx
-	var err error
 	if execution == nil && len(sqlFiles) > 1 {
 		tx, err = db.Begin()
 		if err != nil {
@@ -8865,15 +8908,12 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 		}
 		processed := processWhereBlock(string(query), params)
 		processed = processConditionals(processed, params)
-		queryStr, args, err := prepareQueryWithParams(processed, params)
+		queryStr, args, returnsRows, err := prepareSQLExecution(processed, params)
 		if err != nil {
-			if execution != nil {
-				execution.fail(err)
-			}
 			return nil, err
 		}
 
-		if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
+		if returnsRows {
 			var rows *sql.Rows
 			if execution != nil {
 				rows, err = execution.Query(queryStr, args...)
@@ -9753,12 +9793,12 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			}
 			processed := processWhereBlock(string(query), allParams)
 			processed = processConditionals(processed, allParams)
-			queryStr, args, err := prepareQueryWithParams(processed, allParams)
+			queryStr, args, returnsRows, err := prepareSQLExecution(processed, allParams)
 			if err != nil {
 				respondJSONRPCError(w, rpcReq.ID, -32602, "Invalid params", err.Error())
 				return
 			}
-			if isSelectQuery(queryStr) || isReturningQuery(queryStr) {
+			if returnsRows {
 				var rows *sql.Rows
 				if tx != nil {
 					rows, err = tx.Query(queryStr, args...)

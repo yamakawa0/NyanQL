@@ -15849,11 +15849,8 @@ func TestSQLServerFailureStopsStartup(t *testing.T) {
 }
 
 // tools/sqlserver-connection/run.sh からだけ明示的に実行する、専用DBの読取り試験。
-func TestSQLServerLiveConnection(t *testing.T) {
-	path := os.Getenv("NYANQL_SQLSERVER_LIVE_CONFIG")
-	if path == "" {
-		t.Skip("専用SQL Serverでの読取り試験は端末から明示的に実行")
-	}
+func loadSQLServerTestConfig(t *testing.T, path string) Config {
+	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal("一時設定を読めません")
@@ -15865,6 +15862,15 @@ func TestSQLServerLiveConnection(t *testing.T) {
 	if err := adjustPaths(filepath.Dir(path), &cfg); err != nil {
 		t.Fatal("試験CAのパス解決に失敗")
 	}
+	return cfg
+}
+
+func TestSQLServerLiveConnection(t *testing.T) {
+	path := os.Getenv("NYANQL_SQLSERVER_LIVE_CONFIG")
+	if path == "" {
+		t.Skip("専用SQL Serverでの読取り試験は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
 	old := dbType
 	t.Cleanup(func() { dbType = old })
 	pool, err := connectDB(cfg)
@@ -15924,4 +15930,557 @@ func TestSQLServerLiveConnection(t *testing.T) {
 		t.Fatal("2接続確立後の再利用接続でPing失敗")
 	}
 	t.Logf("SELECT 1・文字列完全一致・同一セッション再利用・別セッション確立に成功（セッション %d / %d）", id, second)
+}
+
+func TestR05ClassificationAndSchema(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	for _, tc := range []struct {
+		sql   string
+		rows  bool
+		names []string
+	}{
+		{";;; -- start\n ;WITH c(n) AS (SELECT 1), d AS (SELECT n FROM c) SELECT n FROM d UNION ALL SELECT n FROM c;;", true, []string{"n"}},
+		{"SELECT 'OUTPUT; SELECT' AS [x]]y], (SELECT 1) AS n", true, []string{"x]y", "n"}},
+		{"UPDATE t SET x=1. OUTPUT inserted.x", true, []string{"x"}},
+		{"UPDATE t SET x=time OUTPUT inserted.x", true, []string{"x"}},
+		{"UPDATE t SET x=2 OUTPUT CURRENT_TIMESTAMP", true, nil},
+		{"INSERT t(n) SELECT n FROM (SELECT n FROM x UNION ALL SELECT n FROM y) AS z", false, nil},
+		{"INSERT dbo.output([output]) VALUES (@output)", false, nil},
+		{"UPDATE dbo.output SET output = 1, [a]]OUTPUT] = @output WHERE output = 2", false, nil},
+		{"DELETE FROM dbo.output WHERE name='it''s OUTPUT' AND id IN (SELECT id FROM dbo.output)", false, nil},
+		{"WITH c AS (SELECT id FROM t) UPDATE c SET id = CASE WHEN id=0 THEN output ELSE -1 END", false, nil},
+		{"UPDATE t SET output = 1 /* a /* OUTPUT */ OUTPUT */ OuTPuT\n INSERTED.output AS [a]]b], deleted.id FROM t WHERE id=1", true, []string{"a]b", "id"}},
+		{"INSERT INTO dbo.output (n) OUTPUT inserted.n, (1+2) AS v SELECT n FROM t UNION SELECT n FROM u", true, []string{"n", "v"}},
+		{"DELETE t OUTPUT DELETED.id AS \"the\"\"id\" FROM t WHERE EXISTS(SELECT 1)", true, []string{"the\"id"}},
+		{"WITH c AS (SELECT id FROM t) DELETE FROM c OUTPUT deleted.id INTO dbo.output(id) WHERE id=3", false, nil},
+		{"UPDATE t SET n=1 OUTPUT deleted.n INTO #copy (old) OUTPUT INSERTED.n AS new FROM t WHERE t.id=1", true, []string{"new"}},
+		{"INSERT t OUTPUT inserted.id INTO @output OUTPUT inserted.name VALUES ('OUTPUT INTO')", true, []string{"name"}},
+		{"INSERT INTO t SELECT output FROM dbo.output UNION ALL SELECT @output", false, nil},
+		{";WITH c AS (SELECT 1 AS n) INSERT INTO t OUTPUT inserted.n SELECT n FROM c", true, []string{"n"}},
+		{"DELETE TOP (2) FROM [output] OUTPUT deleted.* WHERE id=0", true, nil},
+		{"UPDATE t SET x=4 OUTPUT inserted.id, deleted.id", true, nil},
+		{"INSERT t OUTPUT inserted.id + 1 VALUES (1)", true, nil},
+		{"UPDATE t SET x=1 OUTPUT inserted.x /* outer /*, junk*/ SELECT AS nope */ AS v", true, []string{"v"}},
+	} {
+		q, args, rows, err := prepareSQLExecution(tc.sql, nil)
+		if err != nil || rows != tc.rows || q != tc.sql || len(args) != 0 {
+			t.Errorf("%s 判定=%v err=%v", tc.sql, rows, err)
+			continue
+		}
+		want := sqlMutationOutputSchema()
+		if rows {
+			want = sqlResultSetOutputSchema(tc.names, tc.names != nil)
+		}
+		if got := generateSQLOutputSchemaFromSource(tc.sql); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s スキーマ=%v 期待=%v", tc.sql, got, want)
+		}
+	}
+	for _, src := range []string{"SELECT 1; SELECT 2", ";UPDATE t SET x=1; DELETE t;", "SELECT 1 SELECT 2", "INSERT t VALUES(1) SELECT 2", "INSERT t SELECT 1 SELECT 2", "UPDATE t SET x=1 DELETE t", "DELETE t SELECT 1", "INSERT t DEFAULT VALUES EXEC p", "WITH c AS (SELECT 1 n) SELECT n FROM c WITH d AS (SELECT 1 n) SELECT n FROM d", "SELECT n INTO #other FROM t", "SELECT @v = id FROM t", "SELECT 1 DBCC CHECKIDENT(t)", "EXEC p", "MERGE dbo.t USING s ON 1=1 WHEN MATCHED THEN DELETE OUTPUT deleted.id;", "DECLARE @v int", "SELECT (1", "SELECT 'unclosed"} {
+		if _, _, _, err := prepareSQLExecution(src, nil); err == nil {
+			t.Errorf("未対応の文を受理 %s", src)
+		}
+	}
+	src := "UPDATE t SET n=/*n*/1 /*IF flag != null*/ OUTPUT inserted.n /*END*/"
+	if got := generateSQLOutputSchemaFromSource(src); !reflect.DeepEqual(got, sqlResponseOutputSchema(map[string]any{})) {
+		t.Fatal("条件付きOUTPUTが固定スキーマになりました", got)
+	}
+	for _, active := range []bool{false, true} {
+		params := map[string]any{"n": 7}
+		if active {
+			params["flag"] = true
+		}
+		q, args, rows, err := prepareSQLExecution(processConditionals(src, params), params)
+		if err != nil || rows != active || !reflect.DeepEqual(args, []any{7}) || !strings.Contains(q, "@p1") {
+			t.Fatalf("条件 %t SQL=%s 引数=%v err=%v", active, q, args, err)
+		}
+	}
+	for _, kind := range []string{"sqlite3", "duckdb", "mysql", "postgres"} {
+		dbType = kind
+		for _, tc := range []struct {
+			sql  string
+			rows bool
+		}{{"SELECT n FROM t", true}, {"WITH c AS (SELECT n FROM t) SELECT n FROM c", true}, {"UPDATE t SET n=1 RETURNING n", true}, {"UPDATE t SET n=1", false}, {"DELETE FROM t OUTPUT deleted.n", false}} {
+			q, _, rows, err := prepareSQLExecution(tc.sql, nil)
+			want := sqlMutationOutputSchema()
+			if tc.rows {
+				want = sqlResultSetOutputSchema([]string{"n"}, true)
+			}
+			if err != nil || rows != tc.rows || q != tc.sql || !reflect.DeepEqual(generateSQLOutputSchemaFromSource(q), want) {
+				t.Fatalf("%s の互換性 %s", kind, tc.sql)
+			}
+		}
+	}
+}
+
+// QueryとExec、RowsAffectedの実呼出しを記録する。先行書込みだけはSQLiteへ渡し、別接続からROLLBACKを照合する。
+type r05Connector struct {
+	path, failure    string
+	count            int
+	calls            []string
+	affected, closed int
+}
+
+func (c *r05Connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (c *r05Connector) Connect(context.Context) (driver.Conn, error) {
+	db, err := c.Driver().Open(c.path)
+	if err != nil {
+		return nil, err
+	}
+	return &r05Conn{db.(*sqlite3.SQLiteConn), c}, nil
+}
+
+type r05Conn struct {
+	*sqlite3.SQLiteConn
+	recorder *r05Connector
+}
+type r05Result struct{ r *r05Connector }
+
+func (v r05Result) LastInsertId() (int64, error) { panic("LastInsertIdは使用できません") }
+func (v r05Result) RowsAffected() (int64, error) { v.r.affected++; return int64(v.r.count), nil }
+func (c *r05Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	c.recorder.calls = append(c.recorder.calls, "Exec")
+	if strings.HasPrefix(q, "INSERT INTO saved ") {
+		return c.SQLiteConn.ExecContext(ctx, q, args)
+	}
+	if c.recorder.failure == "constraint" {
+		return nil, errors.New("試験用の制約違反")
+	}
+	return r05Result{c.recorder}, nil
+}
+func (c *r05Conn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	c.recorder.calls = append(c.recorder.calls, "Query")
+	return &r05Rows{r: c.recorder}, nil
+}
+
+type r05Rows struct {
+	r    *r05Connector
+	sent int
+}
+
+func (r *r05Rows) Columns() []string {
+	if r.r.failure == "metadata" {
+		return nil
+	}
+	return []string{"id", "名前"}
+}
+func (r *r05Rows) Close() error {
+	r.r.closed++
+	if r.r.failure == "close" {
+		return errors.New("試験用Closeエラー")
+	}
+	return nil
+}
+func (r *r05Rows) Next(dest []driver.Value) error {
+	if r.sent >= r.r.count {
+		if r.r.failure == "late" {
+			return errors.New("試験用の取得後エラー")
+		}
+		return io.EOF
+	}
+	r.sent++
+	dest[0], dest[1] = int64(r.sent), fmt.Sprintf("値%d", r.sent)
+	return nil
+}
+func (r *r05Rows) HasNextResultSet() bool { return r.r.failure == "extra" || r.r.failure == "advance" }
+func (r *r05Rows) NextResultSet() error {
+	if r.r.failure == "advance" {
+		return errors.New("試験用の次結果エラー")
+	}
+	return nil
+}
+
+func setupR05DB(t *testing.T) (*r05Connector, *sql.DB) {
+	t.Helper()
+	resetJavascriptInclude(t)
+	c := &r05Connector{path: filepath.Join(t.TempDir(), "rows.db")}
+	reader, err := sql.Open("sqlite3", c.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reader.Exec("CREATE TABLE saved (n INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	previous, kind := db, dbType
+	pool := sql.OpenDB(c)
+	pool.SetMaxOpenConns(1)
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = previous, kind; pool.Close(); reader.Close() })
+	return c, reader
+}
+
+// 外側の応答を検査したうえで、経路固有のSQL結果部分を返す。
+func r05Route(t *testing.T, route string, files []string) (any, error) {
+	t.Helper()
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: files}}, filepath.Join(filepath.Dir(files[0]), "api.json"), [32]byte{})
+	envelope := func(v any) (any, error) {
+		m, ok := v.(map[string]any)
+		if !ok || m["success"] != true || m["status"] != float64(200) {
+			return nil, fmt.Errorf("SQL応答が失敗 %v", v)
+		}
+		if len(m) != 3 {
+			t.Fatalf("SQL応答の外形 %v", v)
+		}
+		return m["result"], nil
+	}
+	switch route {
+	case "HTTP", "JSON-RPC":
+		path, body := "/op", "{}"
+		if route == "JSON-RPC" {
+			path, body = "/nyan-rpc", `{"jsonrpc":"2.0","method":"op","id":7,"params":{}}`
+		}
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		if route == "HTTP" {
+			handleRequestWithSnapshot(snapshot, rec, req)
+		} else {
+			handleJSONRPCWithSnapshot(snapshot, rec, req)
+		}
+		v := decodeTestJSONObject(t, rec.Body.Bytes())
+		if rec.Code != 200 || v["error"] != nil {
+			return nil, fmt.Errorf("SQL要求のエラー %v", v)
+		}
+		if route == "HTTP" {
+			return envelope(v)
+		}
+		if v["jsonrpc"] != "2.0" || v["id"] != float64(7) {
+			t.Fatalf("RPC応答の外形 %v", v)
+		}
+		inner, ok := v["result"].(map[string]any)
+		if !ok || len(inner) != 2 || inner["success"] != true {
+			t.Fatalf("JSON-RPCのSQL応答 %v", v)
+		}
+		return inner["result"], nil
+	case "内部API":
+		body, err := executeSQLAPIInExecution("op", files, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		return envelope(decodeTestJSONObject(t, body))
+	case "nyanRunSQL", "nyanCallMe":
+		code := "nyanCallMe({api:'op'})"
+		if route == "nyanRunSQL" {
+			var calls []string
+			for _, f := range files {
+				calls = append(calls, fmt.Sprintf("nyanRunSQL(%q)", f))
+			}
+			code = strings.Join(calls, ";")
+		}
+		body, err := runScriptWithSnapshot(snapshot, []string{writeTestScript(t, code)}, map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		var value any
+		if err := json.Unmarshal([]byte(body), &value); err != nil {
+			t.Fatal(err)
+		}
+		if route == "nyanCallMe" {
+			return envelope(value)
+		}
+		return value, nil
+	default:
+		server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: "op"}}}
+		msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"op","arguments":{}}}`
+		var v map[string]any
+		if route == "MCP-HTTP" {
+			rec := performTestMCPRequest(t, snapshot, server, msg, "")
+			v = decodeTestJSONObject(t, rec.Body.Bytes())
+		} else {
+			state := mcpStdioReady
+			v, _ = handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(msg))
+		}
+		if v["jsonrpc"] != "2.0" || fmt.Sprint(v["id"]) != "1" {
+			t.Fatalf("MCP応答の外形 %v", v)
+		}
+		raw, _ := json.Marshal(v["result"])
+		m := decodeTestJSONObject(t, raw)
+		if m["isError"] == true {
+			return nil, fmt.Errorf("MCPツールの失敗 %v", m["content"])
+		}
+		content := m["content"].([]any)[0].(map[string]any)
+		if content["type"] != "text" || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(content["text"].(string))), m["structuredContent"]) {
+			t.Fatal("MCP応答の内容が一致しません")
+		}
+		return envelope(m["structuredContent"])
+	}
+}
+
+func TestR05Routes(t *testing.T) {
+	c, reader := setupR05DB(t)
+	dir := t.TempDir()
+	file, prior := filepath.Join(dir, "op.sql"), filepath.Join(dir, "prior.sql")
+	writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+	for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanRunSQL", "nyanCallMe", "MCP-HTTP", "MCP-stdio"} {
+		for _, tc := range []struct {
+			name, q, method, failure string
+			n                        int
+		}{
+			{"通常INSERT", "INSERT t VALUES(1), (2)", "Exec", "", 2}, {"通常UPDATE", "UPDATE t SET n=1 WHERE id=0", "Exec", "", 0}, {"通常DELETE", "DELETE t WHERE id=1", "Exec", "", 1},
+			{"直接INSERT", "INSERT t OUTPUT inserted.id, inserted.n AS [名前] VALUES(1)", "Query", "", 1}, {"直接UPDATE", "UPDATE t SET n=2 OUTPUT inserted.id, inserted.n AS [名前]", "Query", "", 2},
+			{"直接DELETE0行", "DELETE t OUTPUT deleted.id, deleted.n AS [名前] WHERE id=0", "Query", "", 0},
+			{"INTO", "DELETE t OUTPUT deleted.id INTO #s WHERE id=1", "Exec", "", 1}, {"両OUTPUT", "UPDATE t SET n=1 OUTPUT deleted.id INTO #s OUTPUT inserted.id, inserted.n AS [名前]", "Query", "", 2},
+			{"制約違反", "INSERT t VALUES (1)", "Exec", "constraint", 0}, {"読取後失敗", "DELETE t OUTPUT deleted.id", "Query", "late", 1}, {"列メタデータなし", "DELETE t OUTPUT deleted.id", "Query", "metadata", 0}, {"Close失敗", "DELETE t OUTPUT deleted.id", "Query", "close", 1}, {"次セット", "DELETE t OUTPUT deleted.id", "Query", "extra", 1}, {"次セット失敗", "DELETE t OUTPUT deleted.id", "Query", "advance", 1}, {"複数文", "INSERT t VALUES(2) SELECT 3", "", "batch", 0},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				writeTestFile(t, file, tc.q)
+				files := []string{file}
+				var methods []string
+				if tc.failure != "" {
+					files = []string{prior, file}
+					methods = append(methods, "Exec")
+				}
+				if tc.method != "" {
+					methods = append(methods, tc.method)
+				}
+				c.count, c.failure, c.calls, c.affected, c.closed = tc.n, tc.failure, nil, 0, 0
+				got, err := r05Route(t, route, files)
+				if !reflect.DeepEqual(c.calls, methods) {
+					t.Fatalf("ドライバ呼出し=%v 期待=%v", c.calls, methods)
+				}
+				if tc.method == "Query" && c.closed != 1 {
+					t.Fatalf("Close=%d", c.closed)
+				}
+				if tc.failure != "" {
+					var n int
+					if err == nil || reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 {
+						t.Fatalf("失敗時 err=%v 残存=%d", err, n)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.method == "Exec" {
+					want := map[string]any{}
+					if route == "nyanRunSQL" {
+						want["rowsAffected"] = float64(tc.n)
+					}
+					if c.affected != 1 || !reflect.DeepEqual(got, want) {
+						t.Fatalf("更新件数の取得=%d 結果=%v", c.affected, got)
+					}
+				} else {
+					if tc.n == 0 && route == "nyanRunSQL" {
+						if got != nil {
+							t.Fatal(got)
+						}
+						return
+					}
+					rows, ok := got.([]any)
+					if !ok || len(rows) != tc.n {
+						t.Fatalf("行結果=%v", got)
+					}
+					seen := map[int]bool{}
+					for _, v := range rows {
+						m := v.(map[string]any)
+						id := int(m["id"].(float64))
+						if id < 1 || id > tc.n || seen[id] || len(m) != 2 || m["名前"] != fmt.Sprintf("値%d", id) {
+							t.Fatal(rows)
+						}
+						seen[id] = true
+					}
+					if err := validateJSONSchemaValue(generateSQLOutputSchemaFromSource(tc.q), map[string]any{"success": true, "status": 200, "result": rows}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestR05CaughtReadFailureRollsBack(t *testing.T) {
+	c, reader := setupR05DB(t)
+	dir := t.TempDir()
+	prior, bad := filepath.Join(dir, "prior.sql"), filepath.Join(dir, "bad.sql")
+	writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+	writeTestFile(t, bad, "DELETE t OUTPUT deleted.id")
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{bad}}}, filepath.Join(dir, "api.json"), [32]byte{})
+	for _, failure := range []string{"late", "close", "extra", "advance"} {
+		for _, call := range []string{fmt.Sprintf("nyanRunSQL(%q)", bad), "nyanCallMe({api:'op'})"} {
+			c.calls, c.failure, c.count = nil, failure, 1
+			params := map[string]any{}
+			js := fmt.Sprintf("nyanRunSQL(%q); try {%s} catch(e) {nyanAllParams.caught=true}; ({success:true,status:200})", prior, call)
+			_, err := runScriptWithSnapshot(snapshot, []string{writeTestScript(t, js)}, params)
+			var n int
+			if err == nil || params["caught"] != true || !reflect.DeepEqual(c.calls, []string{"Exec", "Query"}) || reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 {
+				t.Fatalf("捕捉した読取失敗 %s err=%v 残存=%d", failure, err, n)
+			}
+		}
+	}
+}
+
+// 一時表の作成・操作・破棄を同じ物理接続に固定する。通常の全体試験では実行しない。
+func TestR05LiveOutput(t *testing.T) {
+	path := os.Getenv("NYANQL_SQLSERVER_OUTPUT_CONFIG")
+	if path == "" {
+		t.Skip("専用SQL Serverの一時表試験は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	kind := dbType
+	defer func() { dbType = kind }()
+	pool, err := connectDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	defer cancel()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal("接続取得失敗")
+	}
+	defer conn.Close()
+	var spid int
+	if err := conn.QueryRowContext(ctx, "SELECT @@SPID WHERE DB_NAME()=@p1 AND ORIGINAL_LOGIN()=@p2", cfg.DBName, cfg.DBUsername).Scan(&spid); err != nil {
+		t.Fatal("専用DB・ログイン照合失敗")
+	}
+	number := func(err error) int32 {
+		var e mssql.Error
+		if errors.As(err, &e) {
+			return e.Number
+		}
+		return 0
+	}
+	for _, table := range []struct{ name, columns string }{{"#nyanql_r05_item", "id INT IDENTITY PRIMARY KEY,n NVARCHAR(32) NOT NULL UNIQUE"}, {"#nyanql_r05_audit", "id INT NOT NULL,n NVARCHAR(32) NOT NULL"}} {
+		// CREATEの送信後に応答を失った場合にも後片付けを試みる。
+		defer func(name string) {
+			c, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			if _, err := conn.ExecContext(c, "DROP TABLE IF EXISTS "+name); err != nil {
+				t.Errorf("一時表の後片付けに失敗 (番号%d)", number(err))
+			}
+		}(table.name)
+		if _, err := conn.ExecContext(ctx, "CREATE TABLE "+table.name+" ("+table.columns+")"); err != nil {
+			t.Fatalf("引数なしのローカル一時表作成に失敗 (番号%d)", number(err))
+		}
+	}
+	t.Logf("専用ログインでローカル一時表2個を引数なしで作成、セッション%d", spid)
+	prepare := func(src string, params map[string]any, wantRows bool) (string, []any) {
+		t.Helper()
+		q, args, rows, err := prepareSQLExecution(processConditionals(processWhereBlock(src, params), params), params)
+		if err != nil || rows != wantRows {
+			t.Fatal("本体のバインド・実行方法の照合に失敗")
+		}
+		return q, args
+	}
+	mutate := func(src string, params map[string]any, want int64) error {
+		t.Helper()
+		q, args := prepare(src, params, false)
+		r, err := conn.ExecContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		n, err := r.RowsAffected()
+		if err != nil || n != want {
+			t.Fatalf("更新件数=%d 期待=%d エラー=%t", n, want, err != nil)
+		}
+		return nil
+	}
+	exec := func(src string, p map[string]any, want int64) {
+		t.Helper()
+		if err := mutate(src, p, want); err != nil {
+			t.Fatalf("更新失敗 (番号%d)", number(err))
+		}
+	}
+	// NyanQLの結果読取り・JSON生成とスキーマを通し、順序に依存せず名前とIDを照合する。
+	query := func(src string, p map[string]any) map[string]int {
+		t.Helper()
+		q, args := prepare(src, p, true)
+		r, err := conn.QueryContext(ctx, q, args...)
+		if err != nil {
+			t.Fatalf("Query失敗 (番号%d)", number(err))
+		}
+		data, err := RowsToJSON(r)
+		closeErr := r.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("結果読取り失敗 (番号%d)", number(errors.Join(err, closeErr)))
+		}
+		var rows []any
+		if err := json.Unmarshal(data, &rows); err != nil {
+			t.Fatal("JSON行の復元に失敗")
+		}
+		if rows == nil {
+			rows = []any{}
+		}
+		if err := validateJSONSchemaValue(generateSQLOutputSchemaFromSource(src), map[string]any{"success": true, "status": 200, "result": rows}); err != nil {
+			t.Fatal("行と出力スキーマが不一致")
+		}
+		found := map[string]int{}
+		for _, v := range rows {
+			row, ok := v.(map[string]any)
+			if !ok {
+				t.Fatal("結果行がオブジェクトではありません")
+			}
+			id, ok := row["id"].(float64)
+			name, nok := row["名前"].(string)
+			if len(row) != 2 || !ok || !nok || id <= 0 || id != float64(int(id)) || found[name] != 0 {
+				t.Fatal("列名・型・値が不一致")
+			}
+			found[name] = int(id)
+		}
+		return found
+	}
+	equal := func(got, want map[string]int) {
+		t.Helper()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatal("行集合が期待値と不一致")
+		}
+	}
+	const item = "SELECT id,n AS [名前] FROM #nyanql_r05_item"
+	const audit = "SELECT id,n AS [名前] FROM #nyanql_r05_audit"
+	const insert = "INSERT INTO #nyanql_r05_item(n) VALUES(/*n*/'手本')"
+	exec("INSERT INTO #nyanql_r05_item(n) VALUES(/*a*/'a'),(/*b*/'b')", map[string]any{"a": "甲", "b": "乙"}, 2)
+	equal(query(item, nil), map[string]int{"甲": 1, "乙": 2})
+	exec("UPDATE #nyanql_r05_item SET n=/*n*/'x' WHERE id=1", map[string]any{"n": "改"}, 1)
+	equal(query(item, nil), map[string]int{"改": 1, "乙": 2})
+	exec("UPDATE #nyanql_r05_item SET n=N'対象外' WHERE id=0", nil, 0)
+	err = mutate(insert, map[string]any{"n": "改"}, 0)
+	if n := number(err); n != 2627 && n != 2601 {
+		t.Fatalf("一意制約違反を確認できません (番号%d)", n)
+	}
+	equal(query(item, nil), map[string]int{"改": 1, "乙": 2})
+	t.Logf("通常INSERT=2、UPDATE=1、0件更新=0、重複は番号%d、失敗後の内容は不変", number(err))
+	exec("DELETE FROM #nyanql_r05_item WHERE id=2", nil, 1)
+	equal(query(item, nil), map[string]int{"改": 1})
+	t.Log("通常DELETE=1、削除後の内容を照合")
+	added := query("INSERT INTO #nyanql_r05_item(n) OUTPUT inserted.id, inserted.n AS [名前] VALUES (/*a*/'a'),(/*b*/'b')", map[string]any{"a": "三'号", "b": "四号"})
+	a, b := added["三'号"], added["四号"]
+	if len(added) != 2 || a <= 2 || b <= 2 || a == b {
+		t.Fatal("採番値の照合に失敗")
+	}
+	equal(query(item, nil), map[string]int{"改": 1, "三'号": a, "四号": b})
+	equal(query(";WITH c AS (SELECT id,n FROM #nyanql_r05_item WHERE id=/*id*/0) UPDATE c SET n=N'更新' OUTPUT inserted.id, inserted.n AS [名前]", map[string]any{"id": a}), map[string]int{"更新": a})
+	equal(query("DELETE FROM #nyanql_r05_item OUTPUT deleted.id, deleted.n AS [名前] WHERE id=0", nil), map[string]int{})
+	equal(query("DELETE FROM #nyanql_r05_item OUTPUT deleted.id, deleted.n AS [名前] WHERE id=/*id*/0", map[string]any{"id": b}), map[string]int{"四号": b})
+	t.Logf("直接OUTPUTでINSERTの2採番値（%d、%d）・CTE UPDATEの1行・DELETEの0行と1行を照合", a, b)
+	const captureOnly = "UPDATE #nyanql_r05_item SET n=N'保存' OUTPUT deleted.id, deleted.n INTO #nyanql_r05_audit(id,n) WHERE id=1"
+	// 製品のExecとは別に、同じSQLをロールバックする診断用Queryでも実行し、列・行・次結果がないことを実測する。
+	func() {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal("診断用トランザクションを開始できません")
+		}
+		defer tx.Rollback()
+		r, err := tx.QueryContext(ctx, captureOnly)
+		if err != nil {
+			t.Fatalf("INTOの診断に失敗 (番号%d)", number(err))
+		}
+		defer r.Close()
+		cols, err := r.Columns()
+		if err != nil || len(cols) != 0 || r.Next() || r.NextResultSet() || r.Err() != nil || r.Close() != nil {
+			t.Fatal("INTOだけのSQLが結果を返したか読取りに失敗")
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal("診断用トランザクションの取消しに失敗")
+		}
+	}()
+	equal(query(audit, nil), map[string]int{})
+	t.Log("OUTPUT INTOだけの診断用Queryは列0・行0・追加結果なし、ROLLBACK後の保存先は空")
+	exec(captureOnly, nil, 1)
+	equal(query(audit, nil), map[string]int{"改": 1})
+	equal(query("UPDATE #nyanql_r05_item SET n=N'完了' OUTPUT deleted.id, deleted.n INTO #nyanql_r05_audit(id,n) OUTPUT inserted.id, inserted.n AS [名前] WHERE id=/*id*/0", map[string]any{"id": a}), map[string]int{"完了": a})
+	equal(query(audit, nil), map[string]int{"改": 1, "更新": a})
+	equal(query(item, nil), map[string]int{"保存": 1, "完了": a})
+	t.Log("OUTPUT INTOのみはExecで1件、両OUTPUTはQueryで直接1行、いずれも保存先と変更元の内容を照合")
 }

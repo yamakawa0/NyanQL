@@ -11,6 +11,15 @@ if [[ ! -s "$HOME/.config/nyanql-probe/ca.pem" || ! -r "$HOME/.config/nyanql-pro
   printf '%s\n' '試験用CAファイルを読み取れません。' >&2
   exit 2
 fi
+case "${2:-connection}" in
+  connection) test_name=TestSQLServerLiveConnection; config_env=NYANQL_SQLSERVER_LIVE_CONFIG ;;
+  output) test_name=TestR05LiveOutput; config_env=NYANQL_SQLSERVER_OUTPUT_CONFIG ;;
+  *) printf '%s\n' '試験名はconnectionまたはoutputを指定してください。' >&2; exit 2 ;;
+esac
+if [[ "$(./nyanql.test -test.list "^$test_name$")" != "$test_name" ]]; then
+  printf '%s\n' '指定した試験がバイナリに存在しません。' >&2
+  exit 2
+fi
 run=$(mktemp -d "$PWD/run.XXXXXXXX")
 cp build-info.txt bundle.sha256 "$run/"
 cat > "$run/config.json" <<'JSON'
@@ -30,8 +39,9 @@ fi
 printf '\n' >/dev/tty
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$run/started-utc.txt"
 status=0
-NYANQL_SQLSERVER_LIVE_CONFIG="$run/config.json" NYANQL_SQLSERVER_LIVE_PASSWORD="$secret" \
-  ./nyanql.test -test.run='^TestSQLServerLiveConnection$' -test.v -test.timeout=90s >"$run/result.log" 2>&1 || status=$?
+export "$config_env=$run/config.json"
+NYANQL_SQLSERVER_LIVE_PASSWORD="$secret" \
+  ./nyanql.test -test.run="^$test_name$" -test.v -test.timeout=90s >"$run/result.log" 2>&1 || status=$?
 unset secret
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$run/ended-utc.txt"
 printf '%d\n' "$status" >"$run/exit-code.txt"

@@ -100,7 +100,7 @@ SELECT句の `AS` で指定した列名が、そのままJSONの項目名にな�
 - SQLite
 - DuckDB
 
-`config.json` の `DBType` で `mysql`、`postgres`、`sqlite`、`duckdb` を選べます。開発中の `sqlserver` ではSQL Server認証による接続と2Way SQLのパラメータ変換を実装しています。[設定と検証範囲](docs/sqlserver/stage03-connection.md)を確認してください。
+`config.json` の `DBType` で `mysql`、`postgres`、`sqlite`、`duckdb` を選べます。開発中の `sqlserver` ではSQL Server認証、2Way SQLのバインド、通常更新と直接OUTPUTに対応しています。[SQL Serverの接続設定と対応範囲](#sqlserver-connection)を確認してください。
 
 ---
 
@@ -289,11 +289,18 @@ HTTP 200で次のJSONが返ります（キーの順序は問いません）。�
 
 通常のHTTP/HTTPS起動では、`certPath`・`keyPath` は環境変数の展開後の値で判定します。両方を省略するか両方が空文字列ならHTTP、両方にファイルパスがあればHTTPSを使用します。片方だけにパスがある場合、または指定ファイルが存在しない・通常ファイルでない場合は起動エラーです。証明書・秘密鍵の内容が不正な場合もHTTPS起動時にエラーとなり、HTTPへ切り替えません。従来、片方だけ指定してHTTPで起動していた設定は、HTTPを使うなら両方を省略または空に、HTTPSを使うなら両方を正しく指定してください。
 
-`config.json` 内の相対パスは、`config.json` がある場所を基準にして扱われます。対象は `CertPath`、`KeyPath`、SQLite/DuckDB の `DBName`、`log.Filename`、`javascript_include` です。
+`config.json` 内の相対パスは、`config.json` がある場所を基準にして扱われます。対象は `CertPath`、`KeyPath`、SQLite/DuckDB の `DBName`、SQL Server の `DBCAFile`、`log.Filename`、`javascript_include` です。
 
-DB接続設定の未指定文字列は空文字列です。NyanQLは `DBHost` や `DBPort` を補完せず、その値をドライバの接続文字列へ渡します。上のSQLite用サンプルをMySQL/PostgreSQLへ変更する場合は、接続先・認証情報も指定してください。接続プールの3項目は全DB種類で共通です。`MaxIdleConnections` の既定値は現在のGo標準ライブラリでは2ですが、正の `MaxOpenConnections` がそれより小さければ、その上限までに調整されます。明示したアイドル接続数も同様に最大オープン接続数を超えません。
+DB接続設定の未指定文字列は空文字列です。MySQL/PostgreSQLでは `DBHost` や `DBPort` を補完せず、その値をドライバの接続文字列へ渡します。上のSQLite用サンプルをMySQL/PostgreSQLへ変更する場合は、接続先・認証情報も指定してください。接続プールの3項目は全DB種類で共通です。`MaxIdleConnections` の既定値は現在のGo標準ライブラリでは2ですが、正の `MaxOpenConnections` がそれより小さければ、その上限までに調整されます。明示したアイドル接続数も同様に最大オープン接続数を超えません。
 
 NyanQLは `MaxIdleConnections` が0以下のとき `SetMaxIdleConns` を呼ばないため、`MaxIdleConnections: 0` は「アイドル接続を保持しない」の指定にはなりません。`ConnMaxLifetimeSeconds` は実行中SQLのタイムアウトではなく、接続の再利用期間です。DB接続設定の変更には再起動が必要です。
+
+<a id="sqlserver-connection"></a>
+### SQL Serverの接続設定と対応範囲
+
+`DBType` を `sqlserver` にし、`DBHost`、`DBName`、SQL Server認証の `DBUser` を指定します。`DBPort` は文字列で、省略時は `1433` です。`DBPasswordEnv` を使う場合、指定した変数が未設定・空なら起動を中止します。署名・有効期限・接続先名を検証するため、通常は `DBTrustServerCertificate` を `false` にします。独自CAは `DBCAFile` でOS標準の信頼ルートに追加できます。起動時と新規接続時はTCP接続からPingまで合計30秒が上限です。
+
+単一のSELECTと通常のINSERT・UPDATE・DELETE（CTE付きも可）、直接OUTPUTとOUTPUT INTOを扱います。ストアドプロシージャ・複数結果セットは対象外です。SQL Server製品型ごとのJSON変換は未確定です。
 
 ### SQL結果の上限と共通JSの読込設定
 
