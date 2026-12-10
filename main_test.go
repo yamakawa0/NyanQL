@@ -16026,6 +16026,8 @@ func TestR05ClassificationAndSchema(t *testing.T) {
 // QueryとExec、RowsAffectedの実呼出しを記録する。先行書込みだけはSQLiteへ渡し、別接続からROLLBACKを照合する。
 type r05Connector struct {
 	path, failure    string
+	faultAt          string
+	connections      int
 	count            int
 	calls            []string
 	affected, closed int
@@ -16037,6 +16039,7 @@ func (c *r05Connector) Connect(context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.connections++
 	return &r05Conn{db.(*sqlite3.SQLiteConn), c}, nil
 }
 
@@ -16046,12 +16049,55 @@ type r05Conn struct {
 }
 type r05Result struct{ r *r05Connector }
 
+// R03では指定した操作だけで、架空の非公開文言を持つドライバエラーを返す。
+func (c *r05Connector) fault(op string) error {
+	if c.faultAt == "bad-conn-"+op {
+		c.faultAt = ""
+		return fmt.Errorf("R03-fixture-connection: %w", driver.ErrBadConn)
+	}
+	if c.faultAt != op {
+		return nil
+	}
+	return fmt.Errorf("R03-fixture-wrapper: %w", mssql.Error{Number: 2627, Message: "R03-fixture-primary", All: []mssql.Error{
+		{Number: 2601, Message: "R03-fixture-first"}, {Number: 2627, Message: "R03-fixture-primary"},
+	}})
+}
+
+func (c *r05Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := c.recorder.fault("begin"); err != nil {
+		return nil, err
+	}
+	tx, err := c.SQLiteConn.BeginTx(ctx, opts)
+	if err != nil || c.recorder.faultAt != "commit" {
+		return tx, err
+	}
+	return r03CommitFailure{tx, c.recorder}, nil
+}
+
+type r03CommitFailure struct {
+	driver.Tx
+	recorder *r05Connector
+}
+
+func (tx r03CommitFailure) Commit() error {
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	return tx.recorder.fault("commit")
+}
+
 func (v r05Result) LastInsertId() (int64, error) { panic("LastInsertIdは使用できません") }
-func (v r05Result) RowsAffected() (int64, error) { v.r.affected++; return int64(v.r.count), nil }
+func (v r05Result) RowsAffected() (int64, error) {
+	v.r.affected++
+	return int64(v.r.count), v.r.fault("affected")
+}
 func (c *r05Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.recorder.calls = append(c.recorder.calls, "Exec")
 	if strings.HasPrefix(q, "INSERT INTO saved ") {
 		return c.SQLiteConn.ExecContext(ctx, q, args)
+	}
+	if err := c.recorder.fault("exec"); err != nil {
+		return nil, err
 	}
 	if c.recorder.failure == "constraint" {
 		return nil, errors.New("試験用の制約違反")
@@ -16060,6 +16106,9 @@ func (c *r05Conn) ExecContext(ctx context.Context, q string, args []driver.Named
 }
 func (c *r05Conn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 	c.recorder.calls = append(c.recorder.calls, "Query")
+	if err := c.recorder.fault("query"); err != nil {
+		return nil, err
+	}
 	return &r05Rows{r: c.recorder}, nil
 }
 
@@ -16082,6 +16131,9 @@ func (r *r05Rows) ColumnTypeDatabaseTypeName(i int) string {
 }
 func (r *r05Rows) Close() error {
 	r.r.closed++
+	if err := r.r.fault("close"); err != nil {
+		return err
+	}
 	if r.r.failure == "close" {
 		return errors.New("試験用Closeエラー")
 	}
@@ -16089,6 +16141,9 @@ func (r *r05Rows) Close() error {
 }
 func (r *r05Rows) Next(dest []driver.Value) error {
 	if r.sent >= r.r.count {
+		if err := r.r.fault("next"); err != nil {
+			return err
+		}
 		if r.r.failure == "late" {
 			return errors.New("試験用の取得後エラー")
 		}
@@ -17613,4 +17668,248 @@ nyanRunSQL("./sql/sqlserver/precise_values.sql", {id, amount});`)
 	}
 	t.Fatal("同梱のvalidPreciseValues関数が見つかりません")
 	return ""
+}
+
+// エラー本文自体を試験の失敗出力に書かない。
+func r03CheckPrivate(t *testing.T, where, text string) {
+	t.Helper()
+	if strings.Contains(text, "R03-fixture-") {
+		t.Errorf("%sに架空のドライバエラー原文が含まれます", where)
+	}
+}
+
+func TestR03DriverErrorRoutes(t *testing.T) {
+	c, reader := setupR05DB(t)
+	dir := t.TempDir()
+	file, prior := filepath.Join(dir, "op.sql"), filepath.Join(dir, "prior.sql")
+	writeTestFile(t, file, "SELECT 1 AS id")
+	writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+	call := fmt.Sprintf("nyanRunSQL(%q)", file)
+	js := writeTestScript(t, call+`; ({success:true,status:200,result:{}})`)
+	snap := newAPIConfigSnapshot(map[string]APIConfig{
+		"op": {SQL: []string{file}}, "script": {Script: js},
+		"check": {ParamCheck: js, SQL: []string{file}},
+		"out":   {Script: writeTestScript(t, "({success:true,status:200})"), OutCheck: js},
+	}, filepath.Join(dir, "api.json"), [32]byte{})
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			logs := captureServiceLogs(t, level)
+			for _, route := range []string{"HTTP", "JSON-RPC", "HTTP-JS", "JSON-RPC-JS", "paramCheck", "outCheck", "内部API", "nyanRunSQL", "nyanCallMe", "MCP-HTTP", "MCP-stdio", "Push", "スケジュール"} {
+				t.Run(route, func(t *testing.T) {
+					logs.Reset()
+					c.faultAt, c.calls, c.count = "query", nil, 1
+					switch route {
+					case "HTTP", "HTTP-JS", "JSON-RPC", "JSON-RPC-JS", "paramCheck", "outCheck":
+						api := "op"
+						if strings.HasSuffix(route, "-JS") {
+							api = "script"
+						} else if route == "paramCheck" {
+							api = "check"
+						} else if route == "outCheck" {
+							api = "out"
+						}
+						rec := httptest.NewRecorder()
+						if strings.HasPrefix(route, "JSON-RPC") {
+							req := httptest.NewRequest("POST", "/nyan-rpc", strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":{}}`, api)))
+							req.Header.Set("Content-Type", "application/json")
+							handleJSONRPCWithSnapshot(snap, rec, req)
+							body := decodeTestJSONObject(t, rec.Body.Bytes())
+							e, _ := body["error"].(map[string]any)
+							if rec.Code != http.StatusInternalServerError || body["id"] != float64(1) || body["result"] != nil || e["code"] != float64(-32603) || e["data"] == nil {
+								t.Fatal("RPCエラーの形式が異なります")
+							}
+						} else {
+							req := httptest.NewRequest("POST", "/"+api, strings.NewReader("{}"))
+							req.Header.Set("Content-Type", "application/json")
+							handleRequestWithSnapshot(snap, rec, req)
+							body := decodeTestJSONObject(t, rec.Body.Bytes())
+							if rec.Code != 500 || body["success"] != false || body["error"] == nil || body["result"] != nil {
+								t.Fatal("HTTPエラーの形式が異なります")
+							}
+						}
+						r03CheckPrivate(t, "応答", rec.Body.String())
+					case "内部API":
+						body, err := executeSQLAPI("op", []string{file}, nil)
+						if body != nil || err == nil {
+							t.Fatal("SQL失敗時の部分応答")
+						}
+						r03CheckPrivate(t, "内部エラー", err.Error())
+					case "nyanRunSQL", "nyanCallMe":
+						fn := call
+						if route == "nyanCallMe" {
+							fn = "nyanCallMe({api:'op'})"
+						}
+						script := fmt.Sprintf("nyanRunSQL(%q); try {%s} catch(e) {nyanAllParams.caught=String(e)}; ({success:true})", prior, fn)
+						params := map[string]any{}
+						body, err := runScriptWithSnapshot(snap, []string{writeTestScript(t, script)}, params)
+						caught, _ := params["caught"].(string)
+						var n int
+						if body != "" || err == nil || caught == "" || reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 {
+							t.Fatal("捕捉後の先行書込みがロールバックされません")
+						}
+						r03CheckPrivate(t, "JS捕捉例外", caught)
+						r03CheckPrivate(t, "共有トランザクションのエラー", err.Error())
+					case "MCP-HTTP", "MCP-stdio":
+						server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: "op"}}}
+						msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"op","arguments":{}}}`
+						var body map[string]any
+						if route == "MCP-HTTP" {
+							body = decodeTestJSONObject(t, performTestMCPRequest(t, snap, server, msg, "").Body.Bytes())
+						} else {
+							server.Transport = "stdio"
+							state := mcpStdioReady
+							body, _ = handleMCPStdioMessage(snap, "mcp", server, &state, []byte(msg))
+						}
+						b, err := json.Marshal(body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						m := decodeTestJSONObject(t, b)
+						want := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}
+						if m["id"] != float64(1) || m["error"] != nil || !reflect.DeepEqual(m["result"], want) {
+							t.Fatal("MCPツールエラーの形式が異なります")
+						}
+						r03CheckPrivate(t, "MCP応答", string(b))
+					case "Push":
+						performPush(snap, APIConfig{Push: "op"}, nil)
+						if !strings.Contains(logs.String(), "push_api_failed") {
+							t.Fatal("Pushの失敗記録がありません")
+						}
+					case "スケジュール":
+						body, err := runScheduleScriptWithSnapshot(snap, scheduleJobConfig{scriptPath: js}, map[string]any{})
+						if body != "" || err == nil {
+							t.Fatal("スケジュールの失敗が伝播しません")
+						}
+						r03CheckPrivate(t, "ジョブのエラー", err.Error())
+					}
+					want := []string{"Query"}
+					if route == "nyanCallMe" || route == "nyanRunSQL" {
+						want = []string{"Exec", "Query"}
+					}
+					if !reflect.DeepEqual(c.calls, want) || db.Stats().InUse != 0 {
+						t.Fatal("呼出し回数または接続解放に不一致")
+					}
+					if route == "HTTP" && level == slog.LevelDebug && !strings.Contains(logs.String(), "error_detail") {
+						t.Fatal("デバッグの診断項目がありません")
+					}
+					r03CheckPrivate(t, "ログ", logs.String())
+					switch route {
+					case "HTTP", "JSON-RPC", "内部API", "nyanRunSQL", "nyanCallMe", "MCP-HTTP", "MCP-stdio":
+						c.faultAt = ""
+						if got, err := r05Route(t, route, []string{file}); err != nil || got == nil || db.Stats().InUse != 0 {
+							t.Fatal("同じプールで後続の正常要求が失敗")
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestR03DriverErrorOperations(t *testing.T) {
+	c, _ := setupR05DB(t)
+	dir := t.TempDir()
+	file, prior := filepath.Join(dir, "op.sql"), filepath.Join(dir, "prior.sql")
+	writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+	for _, op := range []string{"begin", "exec", "affected", "next", "close", "commit"} {
+		t.Run(op, func(t *testing.T) {
+			q := "SELECT 1 AS id"
+			if op == "exec" || op == "affected" {
+				q = "UPDATE t SET n=1"
+			}
+			writeTestFile(t, file, q)
+			c.faultAt, c.closed, c.count = op, 0, 1
+			files := []string{file}
+			if op == "begin" || op == "commit" {
+				files = []string{prior, file}
+			}
+			body, err := executeSQLAPI("op", files, nil)
+			if err == nil || body != nil || db.Stats().InUse != 0 {
+				t.Fatal("エラー伝播・接続解放に失敗")
+			}
+			if (op == "next" || op == "close") && c.closed != 1 {
+				t.Fatal("Rowsが閉じられません")
+			}
+			r03CheckPrivate(t, "SQL操作エラー", err.Error())
+			c.faultAt = ""
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			execution := &sqlExecution{ctx: ctx}
+			defer execution.close()
+			next, err := executeSQLAPIInExecution("op", []string{file}, nil, execution)
+			if err != nil || execution.commit() != nil || !bytes.Contains(next, []byte(`"success":true`)) {
+				t.Fatal("同じプールで後続の要求が失敗")
+			}
+		})
+	}
+}
+
+func TestR03DriverErrorClassification(t *testing.T) {
+	c, _ := setupR05DB(t)
+	private := errors.New("R03-fixture-unknown")
+	server := &mssql.Error{Number: 2628, Message: "R03-fixture-input"}
+	for _, tc := range []struct {
+		input  error
+		number int32
+		kinds  []error
+	}{
+		{private, 0, nil}, {server, 2628, nil},
+		{errors.Join(private, context.Canceled, context.DeadlineExceeded, driver.ErrBadConn), 0, []error{context.Canceled, context.DeadlineExceeded, driver.ErrBadConn}},
+	} {
+		got := sqlDriverError(tc.input)
+		var diag *sqlServerExecutionError
+		var raw *mssql.Error
+		if !errors.As(got, &diag) || diag.number != tc.number || errors.As(got, &raw) || errors.Is(got, private) {
+			t.Fatal("安全な診断情報の分離に失敗")
+		}
+		r03CheckPrivate(t, "診断", got.Error())
+		for _, k := range tc.kinds {
+			if !errors.Is(got, k) {
+				t.Fatal("既知のエラー種別が失われました")
+			}
+		}
+		if len(diag.causes) != len(tc.kinds) {
+			t.Fatal("元のエラーにない種別を追加しました")
+		}
+	}
+	login := safeSQLServerError(mssql.Error{Number: 18456, Message: "R03-fixture-login"})
+	if sqlDriverError(fmt.Errorf("R03-fixture-wrap: %w", login)) != login {
+		t.Fatal("接続時のエラー分類が変わりました")
+	}
+	file := filepath.Join(t.TempDir(), "op.sql")
+	writeTestFile(t, file, "UPDATE t SET n=1")
+	c.faultAt = "exec"
+	_, err := executeSQLAPI("op", []string{file}, nil)
+	var diag *sqlServerExecutionError
+	if !errors.As(err, &diag) || diag.number != 2627 || !reflect.DeepEqual(c.calls, []string{"Exec"}) {
+		t.Fatal("内部APIのエラー番号または書込みの呼出し回数が不一致")
+	}
+	for _, kind := range []string{"mysql", "postgres", "sqlite3", "duckdb"} {
+		dbType = kind
+		_, err := executeSQLAPI("op", []string{file}, nil)
+		if sqlDriverError(private) != private || err == nil || err.Error() != "failed to execute SQL statement for API op: "+c.fault("exec").Error() {
+			t.Errorf("%sの既存の実行エラーが変わりました", kind)
+		}
+	}
+}
+
+func TestR03DriverBadConn(t *testing.T) {
+	c, _ := setupR05DB(t)
+	file := filepath.Join(t.TempDir(), "op.sql")
+	writeTestFile(t, file, "SELECT 1 AS id")
+	c.faultAt = "bad-conn-query"
+	// DB.Queryに元からある安全な読取り再試行はdatabase/sql自身が行う。
+	if _, err := executeSQLAPI("op", []string{file}, nil); err != nil || c.connections != 2 || !reflect.DeepEqual(c.calls, []string{"Query", "Query"}) {
+		t.Fatal("接続破棄後の読取り再試行が変わりました")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	e := &sqlExecution{ctx: ctx}
+	defer e.close()
+	c.faultAt, c.calls = "bad-conn-exec", nil
+	_, err := e.Exec("UPDATE t SET n=1")
+	if !errors.Is(err, driver.ErrBadConn) || !errors.Is(e.commit(), driver.ErrBadConn) || !reflect.DeepEqual(c.calls, []string{"Exec"}) {
+		t.Fatal("共有トランザクションの書込み失敗を再実行または成功扱いしました")
+	}
+	r03CheckPrivate(t, "接続障害", err.Error())
 }

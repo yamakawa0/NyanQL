@@ -5993,6 +5993,47 @@ func safeSQLServerError(err error) error {
 	}
 }
 
+// database/sql が接続の破棄・再試行を判断した後で、実行エラーから公開可能な情報だけを取り出す。
+// 元のエラーは保持しない。JS例外、RPC、debugログへ渡してもドライバの本文には到達しない。
+type sqlServerExecutionError struct {
+	number int32
+	causes []error
+}
+
+func (e *sqlServerExecutionError) Error() string {
+	if e.number != 0 {
+		return fmt.Sprintf("SQL ServerのSQL実行に失敗しました（エラー番号%d）", e.number)
+	}
+	return "SQL ServerのSQL実行に失敗しました"
+}
+
+func (e *sqlServerExecutionError) Unwrap() []error { return e.causes }
+
+func sqlDriverError(err error) error {
+	if err == nil || dbType != "sqlserver" {
+		return err
+	}
+	var connection sqlServerConnectionError
+	if errors.As(err, &connection) {
+		return connection
+	}
+	safe := &sqlServerExecutionError{}
+	var numbered interface{ SQLErrorNumber() int32 }
+	if errors.As(err, &numbered) {
+		safe.number = numbered.SQLErrorNumber()
+	}
+	for _, kind := range []error{context.Canceled, context.DeadlineExceeded, driver.ErrBadConn, sql.ErrTxDone, sql.ErrConnDone, sql.ErrNoRows} {
+		if errors.Is(err, kind) {
+			safe.causes = append(safe.causes, kind)
+		}
+	}
+	return safe
+}
+
+func sqlDriverResult[T any](value T, err error) (T, error) {
+	return value, sqlDriverError(err)
+}
+
 func sqlServerParams(config Config) (msdsn.Config, error) {
 	var zero msdsn.Config
 	host := config.DBHost
@@ -6356,7 +6397,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 
 	var tx *sql.Tx
 	if len(apiConfig.SQL) > 1 {
-		tx, err = db.Begin()
+		tx, err = sqlDriverResult(db.Begin())
 		if err != nil {
 			logServiceError(slog.LevelError, "transaction_begin_failed", err, "api", apiKey)
 			sendJSONError(w, "Failed to start transaction", http.StatusInternalServerError)
@@ -6366,6 +6407,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		serviceLog(slog.LevelDebug, "transaction_started", "api", apiKey)
 	}
 
+	execer := apiSQLExecer(tx, nil)
 	var lastJSON []byte
 	for _, sqlPath := range apiConfig.SQL {
 		query, err := os.ReadFile(sqlPath)
@@ -6387,12 +6429,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		}
 
 		if returnsRows {
-			var rows *sql.Rows
-			if tx != nil {
-				rows, err = tx.Query(queryStr, args...)
-			} else {
-				rows, err = db.Query(queryStr, args...)
-			}
+			rows, err := execer.Query(queryStr, args...)
 			if err != nil {
 				logServiceError(slog.LevelError, "sql_execution_failed", err, "api", apiKey, "file", sqlPath)
 				sendJSONError(w, "Error executing SQL query", http.StatusInternalServerError)
@@ -6406,18 +6443,13 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 				return
 			}
 		} else {
-			var result sql.Result
-			if tx != nil {
-				result, err = tx.Exec(queryStr, args...)
-			} else {
-				result, err = db.Exec(queryStr, args...)
-			}
+			result, err := execer.Exec(queryStr, args...)
 			if err != nil {
 				logServiceError(slog.LevelError, "sql_execution_failed", err, "api", apiKey, "file", sqlPath)
 				sendJSONError(w, "Error executing SQL query", http.StatusInternalServerError)
 				return
 			}
-			rowsAffected, err := result.RowsAffected()
+			rowsAffected, err := sqlDriverResult(result.RowsAffected())
 			if err != nil {
 				logServiceError(slog.LevelError, "sql_rows_affected_failed", err, "api", apiKey)
 				sendJSONError(w, "Error retrieving rows affected", http.StatusInternalServerError)
@@ -6429,7 +6461,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 	}
 
 	if tx != nil {
-		if err := tx.Commit(); err != nil {
+		if err := sqlDriverError(tx.Commit()); err != nil {
 			logServiceError(slog.LevelError, "transaction_commit_failed", err, "api", apiKey)
 			sendJSONError(w, "Failed to commit transaction", http.StatusInternalServerError)
 			return
@@ -6826,12 +6858,14 @@ func scanBalancedSQLValue(s string, start int, open byte, close byte) int {
 	return len(s)
 }
 
+var errSQLServerColumnMetadata = errors.New("SQL Serverの結果列情報を取得できません")
+
 // 固定ドライバは未対応のCLR UDTの列長取得でpanicする。型名を含むpanic値は外へ渡さない。
 func sqlServerColumnTypes(rows *sql.Rows) (columns []*sql.ColumnType, err error) {
 	defer func() {
 		if recover() != nil {
 			columns = nil
-			err = errors.New("SQL Serverの結果列情報を取得できません")
+			err = errSQLServerColumnMetadata
 		}
 	}()
 	return rows.ColumnTypes()
@@ -6840,7 +6874,7 @@ func sqlServerColumnTypes(rows *sql.Rows) (columns []*sql.ColumnType, err error)
 func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 	limits := config.SQLResultLimits
 	maxRows, maxBytes := limits.rowLimit(), limits.byteLimit()
-	columns, err := rows.Columns()
+	columns, err := sqlDriverResult(rows.Columns())
 	if err != nil {
 		return nil, err
 	}
@@ -6852,7 +6886,10 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		}
 		metadata, err := sqlServerColumnTypes(rows)
 		if err != nil {
-			return nil, err
+			if err == errSQLServerColumnMetadata {
+				return nil, err
+			}
+			return nil, sqlDriverError(err)
 		}
 		converters, err = sqlserverjson.Plan(metadata)
 		if err != nil {
@@ -6871,7 +6908,7 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		for i := range columns {
 			valuePtrs[i] = &values[i]
 		}
-		if err := rows.Scan(valuePtrs...); err != nil {
+		if err := sqlDriverError(rows.Scan(valuePtrs...)); err != nil {
 			return nil, err
 		}
 
@@ -6935,7 +6972,7 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		}
 		results = append(results, entry)
 	}
-	if err := rows.Err(); err != nil {
+	if err := sqlDriverError(rows.Err()); err != nil {
 		return nil, err
 	}
 	if dbType == "sqlserver" {
@@ -6944,7 +6981,7 @@ func RowsToJSON(rows *sql.Rows) ([]byte, error) {
 		if rows.NextResultSet() {
 			extra = errors.New("SQL Serverの複数結果セットには対応していません")
 		}
-		if err := errors.Join(extra, rows.Err(), rows.Close()); err != nil {
+		if err := errors.Join(extra, sqlDriverError(rows.Err()), sqlDriverError(rows.Close())); err != nil {
 			return nil, err
 		}
 	}
@@ -8167,12 +8204,34 @@ type nyanSQLExecer interface {
 	Exec(query string, args ...interface{}) (sql.Result, error)
 }
 
-func nyanRunSQLHandler(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall) goja.Value {
-	return nyanRunSQLHandlerWithExecer(snapshot, vm, call, db, nil)
+// 共有実行はトランザクションの失敗を記録する前にドライバエラーを変換する。
+// 単一SQLと通常の複数SQLでは同じ変換をDBまたはTxの直後で行う。
+type directSQLExecer struct{ nyanSQLExecer }
+
+func (e directSQLExecer) Query(query string, args ...interface{}) (*sql.Rows, error) {
+	return sqlDriverResult(e.nyanSQLExecer.Query(query, args...))
 }
 
-func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall, execer nyanSQLExecer, allowedSQLFiles map[string]struct{}) goja.Value {
-	if execution, ok := execer.(*sqlExecution); ok {
+func (e directSQLExecer) Exec(query string, args ...interface{}) (sql.Result, error) {
+	return sqlDriverResult(e.nyanSQLExecer.Exec(query, args...))
+}
+
+func apiSQLExecer(tx *sql.Tx, execution *sqlExecution) nyanSQLExecer {
+	if execution != nil {
+		return execution
+	}
+	if tx != nil {
+		return directSQLExecer{tx}
+	}
+	return directSQLExecer{db}
+}
+
+func nyanRunSQLHandler(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall) goja.Value {
+	return nyanRunSQLHandlerWithExecer(snapshot, vm, call, nil, nil)
+}
+
+func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall, execution *sqlExecution, allowedSQLFiles map[string]struct{}) goja.Value {
+	if execution != nil {
 		defer func() {
 			if failure := recover(); failure != nil {
 				err, ok := failure.(error)
@@ -8234,9 +8293,7 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 		panic(vm.ToValue(err.Error()))
 	}
 
-	if execer == nil {
-		execer = db
-	}
+	execer := apiSQLExecer(nil, execution)
 
 	// SQL の実行
 	// SELECT・RETURNING・直接OUTPUTは、それぞれのDBの判定に従う。
@@ -8247,7 +8304,7 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 		}
 		defer rows.Close()
 		jsonBytes, err := RowsToJSON(rows)
-		closeErr := rows.Close()
+		closeErr := sqlDriverError(rows.Close())
 		if err != nil {
 			panic(vm.ToValue(fmt.Sprintf("error converting rows to JSON: %v", err)))
 		}
@@ -8266,7 +8323,7 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 		if err != nil {
 			panic(vm.ToValue(fmt.Sprintf("error executing SQL query: %v", err)))
 		}
-		affected, err := result.RowsAffected()
+		affected, err := sqlDriverResult(result.RowsAffected())
 		if err != nil {
 			panic(vm.ToValue(fmt.Sprintf("error retrieving rows affected: %v", err)))
 		}
@@ -8535,13 +8592,13 @@ func (execution *sqlExecution) begin() error {
 		return nil
 	}
 	wait, cancel := context.WithTimeout(execution.ctx, sqlConnectionWaitTimeout)
-	conn, err := db.Conn(wait)
+	conn, err := sqlDriverResult(db.Conn(wait))
 	cancel()
 	if err != nil {
 		return execution.fail(err)
 	}
 	execution.conn = conn
-	execution.tx, err = conn.BeginTx(execution.ctx, nil)
+	execution.tx, err = sqlDriverResult(conn.BeginTx(execution.ctx, nil))
 	return execution.fail(err)
 }
 
@@ -8549,7 +8606,7 @@ func (execution *sqlExecution) Query(query string, args ...interface{}) (*sql.Ro
 	if err := execution.begin(); err != nil {
 		return nil, err
 	}
-	rows, err := execution.tx.QueryContext(execution.ctx, query, args...)
+	rows, err := sqlDriverResult(execution.tx.QueryContext(execution.ctx, query, args...))
 	return rows, execution.fail(err)
 }
 
@@ -8557,7 +8614,7 @@ func (execution *sqlExecution) Exec(query string, args ...interface{}) (sql.Resu
 	if err := execution.begin(); err != nil {
 		return nil, err
 	}
-	result, err := execution.tx.ExecContext(execution.ctx, query, args...)
+	result, err := sqlDriverResult(execution.tx.ExecContext(execution.ctx, query, args...))
 	return result, execution.fail(err)
 }
 
@@ -8580,7 +8637,7 @@ func (execution *sqlExecution) commit() error {
 		return err
 	}
 	if execution.tx != nil {
-		if err := execution.tx.Commit(); err != nil {
+		if err := sqlDriverError(execution.tx.Commit()); err != nil {
 			return err
 		}
 		execution.tx = nil
@@ -8929,13 +8986,14 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 	}
 	var tx *sql.Tx
 	if execution == nil && len(sqlFiles) > 1 {
-		tx, err = db.Begin()
+		tx, err = sqlDriverResult(db.Begin())
 		if err != nil {
-			return nil, fmt.Errorf("failed to start transaction for API %s: %v", apiName, err)
+			return nil, fmt.Errorf("failed to start transaction for API %s: %w", apiName, err)
 		}
 		defer tx.Rollback()
 	}
 
+	execer := apiSQLExecer(tx, execution)
 	var lastJSON []byte
 	for _, sqlPath := range sqlFiles {
 		query, err := os.ReadFile(sqlPath)
@@ -8950,41 +9008,27 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 		}
 
 		if returnsRows {
-			var rows *sql.Rows
-			if execution != nil {
-				rows, err = execution.Query(queryStr, args...)
-			} else if tx != nil {
-				rows, err = tx.Query(queryStr, args...)
-			} else {
-				rows, err = db.Query(queryStr, args...)
-			}
+			rows, err := execer.Query(queryStr, args...)
 			if err != nil {
-				return nil, fmt.Errorf("failed to execute SQL query for API %s: %v", apiName, err)
+				return nil, fmt.Errorf("failed to execute SQL query for API %s: %w", apiName, err)
 			}
 
 			lastJSON, err = RowsToJSON(rows)
-			closeErr := rows.Close()
+			closeErr := sqlDriverError(rows.Close())
 			if err != nil {
-				return nil, fmt.Errorf("failed to format SQL result for API %s: %v", apiName, err)
+				return nil, fmt.Errorf("failed to format SQL result for API %s: %w", apiName, err)
 			}
 			if closeErr != nil {
-				return nil, fmt.Errorf("failed to close SQL rows for API %s: %v", apiName, closeErr)
+				return nil, fmt.Errorf("failed to close SQL rows for API %s: %w", apiName, closeErr)
 			}
 		} else {
-			var result sql.Result
-			if execution != nil {
-				result, err = execution.Exec(queryStr, args...)
-			} else if tx != nil {
-				result, err = tx.Exec(queryStr, args...)
-			} else {
-				result, err = db.Exec(queryStr, args...)
-			}
+			result, err := execer.Exec(queryStr, args...)
 			if err != nil {
-				return nil, fmt.Errorf("failed to execute SQL statement for API %s: %v", apiName, err)
+				return nil, fmt.Errorf("failed to execute SQL statement for API %s: %w", apiName, err)
 			}
-			rowsAffected, err := result.RowsAffected()
+			rowsAffected, err := sqlDriverResult(result.RowsAffected())
 			if err != nil {
-				return nil, fmt.Errorf("failed to get rows affected for API %s: %v", apiName, err)
+				return nil, fmt.Errorf("failed to get rows affected for API %s: %w", apiName, err)
 			}
 			serviceLog(slog.LevelDebug, "sql_mutation_completed", "api", apiName, "file", sqlPath, "rows_affected", rowsAffected)
 			lastJSON = []byte("{}")
@@ -8992,8 +9036,8 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 	}
 
 	if tx != nil {
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("failed to commit transaction for API %s: %v", apiName, err)
+		if err := sqlDriverError(tx.Commit()); err != nil {
+			return nil, fmt.Errorf("failed to commit transaction for API %s: %w", apiName, err)
 		}
 	}
 
@@ -9813,13 +9857,14 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 	} else if len(apiConfig.SQL) > 0 {
 		var tx *sql.Tx
 		if len(apiConfig.SQL) > 1 {
-			tx, err = db.Begin()
+			tx, err = sqlDriverResult(db.Begin())
 			if err != nil {
 				respondJSONRPCError(w, rpcReq.ID, -32603, "Failed to start transaction", err.Error())
 				return
 			}
 			defer tx.Rollback()
 		}
+		execer := apiSQLExecer(tx, nil)
 		var lastJSON []byte
 		for _, sqlPath := range apiConfig.SQL {
 			query, err := os.ReadFile(sqlPath)
@@ -9835,12 +9880,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 				return
 			}
 			if returnsRows {
-				var rows *sql.Rows
-				if tx != nil {
-					rows, err = tx.Query(queryStr, args...)
-				} else {
-					rows, err = db.Query(queryStr, args...)
-				}
+				rows, err := execer.Query(queryStr, args...)
 				if err != nil {
 					respondJSONRPCError(w, rpcReq.ID, -32603, "Error executing SQL query", err.Error())
 					return
@@ -9852,17 +9892,12 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 					return
 				}
 			} else {
-				var result sql.Result
-				if tx != nil {
-					result, err = tx.Exec(queryStr, args...)
-				} else {
-					result, err = db.Exec(queryStr, args...)
-				}
+				result, err := execer.Exec(queryStr, args...)
 				if err != nil {
 					respondJSONRPCError(w, rpcReq.ID, -32603, "Error executing SQL query", err.Error())
 					return
 				}
-				rowsAffected, err := result.RowsAffected()
+				rowsAffected, err := sqlDriverResult(result.RowsAffected())
 				if err != nil {
 					respondJSONRPCError(w, rpcReq.ID, -32603, "Error retrieving rows affected", err.Error())
 					return
@@ -9872,7 +9907,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			}
 		}
 		if tx != nil {
-			if err := tx.Commit(); err != nil {
+			if err := sqlDriverError(tx.Commit()); err != nil {
 				respondJSONRPCError(w, rpcReq.ID, -32603, "Failed to commit transaction", err.Error())
 				return
 			}
