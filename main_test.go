@@ -15,6 +15,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -16600,6 +16602,455 @@ func TestR05ReviewHTTPColumnsMatchSchema(t *testing.T) {
 		}
 		if err = validateJSONSchemaValue(schema, body); err != nil {
 			t.Fatalf("返却列と生成スキーマが不一致 %v", err)
+		}
+	}
+}
+
+const r06WideDecimal = "12345678901234567890.123456789012345670"
+
+type r06Column struct{ name, typ, input, want string }
+type r06Group struct {
+	name    string
+	columns []r06Column
+}
+
+func r06TypeGroups() []r06Group {
+	// inputは精度を保った文字列引数。NULLとバイナリの固定リテラルだけ直接CASTする。
+	return []r06Group{
+		{"整数", []r06Column{
+			{"tiny_min", "TINYINT", "0", "0"}, {"tiny_max", "TINYINT", "255", "255"}, {"tiny_null", "TINYINT", "NULL", "NULL"},
+			{"small_min", "SMALLINT", "-32768", "-32768"}, {"small_max", "SMALLINT", "32767", "32767"}, {"small_null", "SMALLINT", "NULL", "NULL"},
+			{"int_min", "INT", "-2147483648", "-2147483648"}, {"int_max", "INT", "2147483647", "2147483647"}, {"int_null", "INT", "NULL", "NULL"},
+			{"big_string", "BIGINT", "9007199254740993", "9007199254740993"}, {"big_null", "BIGINT", "NULL", "NULL"},
+		}},
+		{"十進数", []r06Column{
+			{"dec_neg", "DECIMAL(38,18)", "-" + r06WideDecimal, "-" + r06WideDecimal}, {"dec_zero", "DECIMAL(10,3)", "0", "0.000"},
+			{"num_scale", "NUMERIC(12,4)", "-12.3400", "-12.3400"}, {"num_integer", "NUMERIC(8,0)", "12345678", "12345678"}, {"dec_null", "DECIMAL(8,3)", "NULL", "NULL"},
+			{"money_neg", "MONEY", "-123456.7800", "-123456.7800"}, {"money_zero", "MONEY", "0", "0.0000"}, {"smallmoney_f", "SMALLMONEY", "0.0100", "0.0100"},
+		}},
+		{"近似数と真偽", []r06Column{
+			{"float_f", "FLOAT(53)", "0.1", "0.1"}, {"real_f", "REAL", "0.1", "0.10000000149011612"},
+			{"bit_t", "BIT", "1", "true"}, {"bit_f", "BIT", "0", "false"}, {"bit_null", "BIT", "NULL", "NULL"},
+		}},
+		{"文字列", []r06Column{
+			{"v_text", "VARCHAR(40)", "O'Reilly", "O'Reilly"}, {"v_empty", "VARCHAR(12)", "", ""}, {"v_null", "VARCHAR(12)", "NULL", "NULL"},
+			{"nv_text", "NVARCHAR(40)", "山田𠮷😀 O'Reilly\"", "山田𠮷😀 O'Reilly\""}, {"nv_empty", "NVARCHAR(10)", "", ""}, {"nv_null", "NVARCHAR(10)", "NULL", "NULL"},
+			{"fixed_v", "CHAR(5)", "ab", "ab   "}, {"fixed_n", "NCHAR(4)", "山", "山   "},
+			{"json_obj", "VARCHAR(16)", `{"a":1}`, `{"a":1}`}, {"json_array", "NVARCHAR(16)", "[1]", "[1]"}, {"json_null", "NVARCHAR(8)", "null", "null"},
+			{"v_max", "VARCHAR(MAX)", strings.Repeat("a", 8001), strings.Repeat("a", 8001)}, {"nv_max", "NVARCHAR(MAX)", strings.Repeat("山", 4001), strings.Repeat("山", 4001)},
+		}},
+		{"日時", []r06Column{
+			{"date_d", "DATE", "2026-01-02", "2026-01-02T00:00:00.000000000+00:00"},
+			{"time_s0", "TIME(0)", "03:04:05", "0001-01-01T03:04:05.000000000+00:00"},
+			{"time_s3", "TIME(3)", "03:04:05.120", "0001-01-01T03:04:05.120000000+00:00"},
+			{"time_s7", "TIME(7)", "03:04:05.1234560", "0001-01-01T03:04:05.123456000+00:00"},
+			{"dt_round", "DATETIME", "2026-01-02T03:04:05.005", "2026-01-02T03:04:05.007000000+00:00"},
+			{"sdt_round", "SMALLDATETIME", "2026-01-02T03:04:30", "2026-01-02T03:05:00.000000000+00:00"},
+			{"dt2_s0", "DATETIME2(0)", "2026-01-02T03:04:05.8", "2026-01-02T03:04:06.000000000+00:00"},
+			{"dt2_s3", "DATETIME2(3)", "2026-01-02T03:04:05.1239", "2026-01-02T03:04:05.124000000+00:00"},
+			{"dt2_s7", "DATETIME2(7)", "2026-01-02T03:04:05.1234500", "2026-01-02T03:04:05.123450000+00:00"},
+			{"dto_pos", "DATETIMEOFFSET(0)", "2026-01-02T00:04:05+05:45", "2026-01-02T00:04:05.000000000+05:45"},
+			{"dto_neg", "DATETIMEOFFSET(3)", "2026-01-02T23:04:05.120-03:30", "2026-01-02T23:04:05.120000000-03:30"},
+			{"dto_zero", "DATETIMEOFFSET(7)", "2026-01-02T03:04:05.1234500+00:00", "2026-01-02T03:04:05.123450000+00:00"},
+		}},
+		{"バイナリとGUID", []r06Column{
+			{"bin_empty", "VARBINARY(8)", "0x", ""}, {"bin_null", "VARBINARY(8)", "NULL", "NULL"},
+			{"bin_fixed", "BINARY(4)", "0x00FF", "00ff0000"},
+			{"guid_zero", "UNIQUEIDENTIFIER", "00000000-0000-0000-0000-000000000000", strings.Repeat("00", 16)},
+			{"guid_null", "UNIQUEIDENTIFIER", "NULL", "NULL"},
+		}},
+	}
+}
+
+type r06Observation struct {
+	Group, Column, SQLType, DBType, ScanType, Length, Precision, Scale string
+	LengthOK, DecimalOK, Nullable, NullableOK                          bool
+	GoType                                                             string
+	Null                                                               bool
+	Value, ByteLength, Hex, Float64Bits                                string
+	Match                                                              bool
+}
+
+func r06Select(g r06Group) (string, []any) {
+	var cols []string
+	var args []any
+	for _, c := range g.columns {
+		expr := c.input
+		if expr != "NULL" && !strings.HasPrefix(expr, "0x") {
+			args = append(args, c.input)
+			expr = fmt.Sprintf("@p%d", len(args))
+		}
+		cols = append(cols, "CAST("+expr+" AS "+c.typ+") AS ["+c.name+"]")
+	}
+	return "SELECT " + strings.Join(cols, ", "), args
+}
+func r06Observe(g string, c r06Column, meta *sql.ColumnType, v any) r06Observation {
+	n, nok := meta.Length()
+	p, s, dok := meta.DecimalSize()
+	nullable, uok := meta.Nullable()
+	o := r06Observation{Group: g, Column: meta.Name(), SQLType: c.typ, DBType: meta.DatabaseTypeName(), ScanType: meta.ScanType().String(),
+		Length: strconv.FormatInt(n, 10), LengthOK: nok, Precision: strconv.FormatInt(p, 10), Scale: strconv.FormatInt(s, 10), DecimalOK: dok, Nullable: nullable, NullableOK: uok, Null: v == nil, GoType: fmt.Sprintf("%T", v)}
+	base, _, _ := strings.Cut(c.typ, "(")
+	dbName := base
+	if base == "NUMERIC" {
+		dbName = "DECIMAL"
+	}
+	wantType := "string"
+	switch base {
+	case "TINYINT", "SMALLINT", "INT", "BIGINT":
+		wantType = "int64"
+	case "FLOAT", "REAL":
+		wantType = "float64"
+	case "BIT":
+		wantType = "bool"
+	case "DATE", "TIME", "DATETIME", "SMALLDATETIME", "DATETIME2", "DATETIMEOFFSET":
+		wantType = "time.Time"
+	case "DECIMAL", "NUMERIC", "MONEY", "SMALLMONEY", "BINARY", "VARBINARY", "UNIQUEIDENTIFIER":
+		wantType = "[]uint8"
+	}
+	if c.input == "NULL" {
+		wantType = "<nil>"
+	}
+	switch x := v.(type) {
+	case nil:
+		o.Value = "NULL"
+	case string:
+		o.Value = x
+	case []byte:
+		b := bytes.Clone(x)
+		o.ByteLength = strconv.Itoa(len(b))
+		o.Hex = hex.EncodeToString(b)
+		if base == "BINARY" || base == "VARBINARY" || base == "UNIQUEIDENTIFIER" {
+			o.Value = o.Hex
+		} else {
+			o.Value = string(b)
+		}
+	case int64:
+		o.Value = strconv.FormatInt(x, 10)
+	case float64:
+		o.Value = strconv.FormatFloat(x, 'g', -1, 64)
+		o.Float64Bits = fmt.Sprintf("%016x", math.Float64bits(x))
+	case bool:
+		o.Value = strconv.FormatBool(x)
+	case time.Time:
+		o.Value = x.Format("2006-01-02T15:04:05.000000000-07:00")
+	}
+	o.Match = o.Column == c.name && o.DBType == dbName && o.GoType == wantType && o.Value == c.want
+	return o
+}
+
+func TestR06LiveTypes(t *testing.T) {
+	path := os.Getenv("NYANQL_SQLSERVER_TYPES_CONFIG")
+	if path == "" {
+		t.Skip("専用SQL Serverの型観測は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	old := dbType
+	defer func() { dbType = old }()
+	pool, err := connectDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx, end := context.WithTimeout(context.Background(), 50*time.Second)
+	defer end()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal("接続取得失敗")
+	}
+	defer conn.Close()
+	var version, edition string
+	if err := conn.QueryRowContext(ctx, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) WHERE DB_NAME()=@p1 AND ORIGINAL_LOGIN()=@p2", cfg.DBName, cfg.DBUsername).Scan(&version, &edition); err != nil {
+		t.Fatal("専用接続の照合に失敗")
+	}
+	t.Logf("バージョン %s、エディション %s", version, edition)
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(path), "columns.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal("型観測ファイルを作成できません")
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error("型観測ファイルを閉じられません")
+		}
+	}()
+	enc := json.NewEncoder(f)
+	for _, g := range r06TypeGroups() {
+		t.Run(g.name, func(t *testing.T) {
+			q, args := r06Select(g)
+			c, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			rows, err := conn.QueryContext(c, q, args...)
+			if err != nil {
+				var e mssql.Error
+				errors.As(err, &e)
+				t.Fatalf("SELECT失敗、SQL番号%d、期限超過=%t", e.Number, errors.Is(c.Err(), context.DeadlineExceeded))
+			}
+			defer rows.Close()
+			cols, err := rows.ColumnTypes()
+			if err != nil || len(cols) != len(g.columns) || !rows.Next() {
+				t.Fatal("列数または先頭行が不正")
+			}
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal("型Scanに失敗")
+			}
+			for i, col := range cols {
+				o := r06Observe(g.name, g.columns[i], col, vals[i])
+				if err := enc.Encode(o); err != nil {
+					t.Fatal("型記録に失敗")
+				}
+				if !o.Match {
+					t.Errorf("%s の型または値が期待と不一致（型観測ファイル参照）", o.Column)
+				}
+			}
+			if rows.Next() || rows.Err() != nil || rows.NextResultSet() || rows.Err() != nil || rows.Close() != nil {
+				t.Fatal("読取り完了の確認に失敗")
+			}
+			t.Logf("%d列を照合", len(cols))
+		})
+	}
+}
+
+// SQLiteはトランザクションの枠だけを提供する。引数検査には固定版SQL Serverドライバを使う。
+type r06Connector struct {
+	query   string
+	calls   int
+	args    []driver.NamedValue
+	columns []string
+	row     []driver.Value
+}
+
+func (c *r06Connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (c *r06Connector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	return &r06Conn{conn.(*sqlite3.SQLiteConn), c}, nil
+}
+
+type r06Conn struct {
+	*sqlite3.SQLiteConn
+	probe *r06Connector
+}
+
+func (c *r06Conn) CheckNamedValue(v *driver.NamedValue) error {
+	return new(mssql.Conn).CheckNamedValue(v)
+}
+func (c *r06Conn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	c.probe.calls++
+	c.probe.query = q
+	c.probe.args = append([]driver.NamedValue(nil), args...)
+	return &r06Rows{c.probe.columns, c.probe.row}, nil
+}
+
+type r06Rows struct {
+	columns []string
+	row     []driver.Value
+}
+
+func (r *r06Rows) Columns() []string { return r.columns }
+func (r *r06Rows) Close() error      { return nil }
+func (r *r06Rows) Next(dst []driver.Value) error {
+	if r.row == nil {
+		return io.EOF
+	}
+	copy(dst, r.row)
+	r.row = nil
+	return nil
+}
+
+func TestR06InputPrecision(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	const src = "SELECT CAST(/*i53*/'0' AS BIGINT) AS i53, CAST(/*i64*/'0' AS BIGINT) AS i64, CAST(/*amount*/'0' AS DECIMAL(38,18)) AS amount;"
+	const bound = "SELECT CAST(@p1 AS BIGINT) AS i53, CAST(@p2 AS BIGINT) AS i64, CAST(@p3 AS DECIMAL(38,18)) AS amount;"
+	raw := `{"i53":9007199254740993,"i64":9223372036854775807,"amount":` + r06WideDecimal + `}`
+	quoted := `{"i53":"9007199254740993","i64":"9223372036854775807","amount":"` + r06WideDecimal + `"}`
+	wantStrings := []any{"9007199254740993", "9223372036854775807", r06WideDecimal}
+	wantNums := []any{float64(9007199254740992), float64(9223372036854775808), float64(12345678901234567168)}
+	r := &r06Connector{columns: []string{"i53", "i64", "amount"}}
+	prev, kind := db, dbType
+	pool := sql.OpenDB(r)
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = prev, kind; pool.Close() })
+	file := filepath.Join(dir, "op.sql")
+	numericFile := filepath.Join(dir, "numbers.sql")
+	writeTestFile(t, file, src)
+	writeTestFile(t, numericFile, strings.NewReplacer("/*i53*/'0'", "/*i53*/0", "/*i64*/'0'", "/*i64*/0", "/*amount*/'0'", "/*amount*/0.1").Replace(src))
+	check := filepath.Join(dir, "check.js")
+	writeTestFile(t, check, `(function(){ const ok = ["i53","i64","amount"].every(k => typeof nyanAllParams[k] === "string"); return {success:ok,status:ok?200:400,error:ok?null:"精密数値には文字列が必要です"}; })()`)
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{
+		"op": {SQL: []string{file}}, "numbers": {SQL: []string{numericFile}}, "checked": {SQL: []string{file}, ParamCheck: check},
+	}, filepath.Join(dir, "api.json"), [32]byte{})
+	call := func(t *testing.T, route, api, payload string) bool {
+		t.Helper()
+		switch route {
+		case "HTTP", "JSON-RPC":
+			path, body := "/"+api, payload
+			if route == "JSON-RPC" {
+				path = "/nyan-rpc"
+				body = `{"jsonrpc":"2.0","id":1,"method":"` + api + `","params":` + payload + `}`
+			}
+			req := httptest.NewRequest("POST", path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			if route == "HTTP" {
+				handleRequestWithSnapshot(snapshot, rec, req)
+			} else {
+				handleJSONRPCWithSnapshot(snapshot, rec, req)
+			}
+			v := decodeTestJSONObject(t, rec.Body.Bytes())
+			if route == "HTTP" {
+				if api == "checked" && payload == raw && (rec.Code != http.StatusBadRequest || v["success"] != false) {
+					t.Fatalf("明示Checkの拒否応答 HTTP=%d 本文=%v", rec.Code, v)
+				}
+				return rec.Code == 200 && v["success"] == true
+			}
+			bodyMap, _ := v["result"].(map[string]any)
+			return rec.Code == 200 && bodyMap["success"] == true
+		case "内部SQL API":
+			// 呼出し元が通常のJSONデコーダを使った場合。内部関数自体はGoのmapを直接受け取る。
+			p := decodeTestJSONObject(t, []byte(payload))
+			_, err := executeSQLAPIInExecution(api, []string{file}, p, nil)
+			return err == nil
+		case "nyanRunSQL", "nyanCallMe":
+			code := fmt.Sprintf("nyanRunSQL(%q,%s)", file, payload)
+			if route == "nyanCallMe" {
+				code = fmt.Sprintf("nyanCallMe(Object.assign({api:%q},%s))", api, payload)
+			}
+			_, err := runScriptWithSnapshot(snapshot, []string{writeTestScript(t, code)}, nil)
+			return err == nil
+		case "MCP HTTP", "MCP stdio":
+			server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: api}}}
+			msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + api + `","arguments":` + payload + `}}`
+			var v map[string]any
+			if route == "MCP HTTP" {
+				v = decodeTestJSONObject(t, performTestMCPRequest(t, snapshot, server, msg, "").Body.Bytes())
+			} else {
+				server.Transport = "stdio"
+				state := mcpStdioReady
+				v, _ = handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(msg))
+			}
+			if v["error"] != nil || v["result"] == nil {
+				t.Fatalf("MCPプロトコル応答 %v", v)
+			}
+			b, err := json.Marshal(v["result"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := decodeTestJSONObject(t, b)
+			if result["isError"] == true {
+				if !strings.Contains(fmt.Sprint(result["content"]), "arguments") {
+					t.Fatalf("MCP入力検証以外のエラー %v", result)
+				}
+				return false
+			}
+			return true
+		default:
+			t.Fatalf("未知の計測経路 %q", route)
+			return false
+		}
+	}
+	assertArgs := func(t *testing.T, before int, want []any) {
+		t.Helper()
+		if r.calls != before+1 || r.query != bound || len(r.args) != len(want) {
+			t.Fatalf("呼出し %d→%d SQL %q 引数 %v", before, r.calls, r.query, r.args)
+		}
+		for i, a := range r.args {
+			if a.Ordinal != i+1 || !reflect.DeepEqual(a.Value, want[i]) {
+				t.Errorf("引数%d %T(%v) 期待 %T(%v)", i+1, a.Value, a.Value, want[i], want[i])
+			}
+		}
+	}
+	for _, route := range []string{"HTTP", "JSON-RPC", "内部SQL API", "nyanRunSQL", "nyanCallMe", "MCP HTTP", "MCP stdio"} {
+		t.Run(route, func(t *testing.T) {
+			before := r.calls
+			if !call(t, route, "op", quoted) {
+				t.Fatal("文字列入力が失敗")
+			}
+			assertArgs(t, before, wantStrings)
+			before = r.calls
+			if strings.HasPrefix(route, "MCP") {
+				if call(t, route, "op", raw) || r.calls != before {
+					t.Fatal("生成したstringスキーマの拒否前にDBへ到達")
+				}
+				if !call(t, route, "numbers", raw) {
+					t.Fatal("数値スキーマでの入力失敗")
+				}
+			} else if !call(t, route, "op", raw) {
+				t.Fatal("比較用数値入力が失敗")
+			}
+			assertArgs(t, before, wantNums)
+		})
+	}
+	t.Run("内部で型を保ったGo引数", func(t *testing.T) {
+		p := map[string]any{"i53": int64(9007199254740993), "i64": int64(math.MaxInt64), "amount": r06WideDecimal}
+		before := r.calls
+		if _, err := executeSQLAPIInExecution("op", []string{file}, p, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertArgs(t, before, []any{p["i53"], p["i64"], p["amount"]})
+	})
+	t.Run("HTTPの明示Check", func(t *testing.T) {
+		before := r.calls
+		if call(t, "HTTP", "checked", raw) || r.calls != before {
+			t.Fatal("Checkが数値を実行前に拒否していません")
+		}
+		if !call(t, "HTTP", "checked", quoted) {
+			t.Fatal("Checkが文字列を誤拒否")
+		}
+		assertArgs(t, before, wantStrings)
+	})
+}
+
+func TestR06ExistingDBJSON(t *testing.T) {
+	prev := dbType
+	t.Cleanup(func() { dbType = prev })
+	cols := []string{"object", "array", "jsonNull", "ordinary", "invalid", "spaced", "bytesEmpty", "binary", "digits", "jsonFalse", "stringObject", "stringArray", "stringNull", "null", "empty", "zero", "false"}
+	values := []driver.Value{[]byte(`{"a":1}`), []byte("[1]"), []byte("null"), []byte("ab"), []byte("{broken"), []byte(" [1]"), []byte{}, []byte{0xff}, []byte("0"), []byte("false"), `{"a":1}`, "[1]", "null", nil, "", int64(0), false}
+	want := `[{"object":{"a":1},"array":[1],"jsonNull":null,"ordinary":"ab","invalid":"{broken","spaced":" [1]","bytesEmpty":"","binary":"�","digits":"0","jsonFalse":"false","stringObject":"{\"a\":1}","stringArray":"[1]","stringNull":"null","null":null,"empty":"","zero":0,"false":false}]`
+	for _, kind := range []string{"mysql", "postgres", "sqlite3", "duckdb"} {
+		t.Run(kind, func(t *testing.T) {
+			dbType = kind
+			pool := sql.OpenDB(&r06Connector{columns: cols, row: values})
+			defer pool.Close()
+			rows, err := pool.Query("SELECT")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			got, err := RowsToJSON(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var a, b any
+			if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+				t.Fatalf("既存出力が不一致 %s", got)
+			}
+		})
+	}
+}
+
+func TestR06ProposedValuesFitSchema(t *testing.T) {
+	prev := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = prev })
+	schema := generateSQLOutputSchemaFromSource("SELECT CAST(1 AS BIGINT) AS value")
+	if !reflect.DeepEqual(schema, sqlResultSetOutputSchema([]string{"value"}, true)) {
+		t.Fatal("別名のスキーマが不一致")
+	}
+	for _, sqlText := range []string{"SELECT CAST(1 AS BIGINT) AS value", "SELECT * FROM sample"} {
+		s := generateSQLOutputSchemaFromSource(sqlText)
+		for _, v := range []any{"9223372036854775807", r06WideDecimal, "-1.0000", "03:04:05.120", "2026-01-02T03:04:05.1234500+00:00", "AP+A", "00112233-4455-6677-8899-aabbccddeeff", `{"a":1}`, "", nil, float64(0), false, 0.10000000149011612} {
+			body := map[string]any{"success": true, "status": 200, "result": []any{map[string]any{"value": v}}}
+			if err := validateJSONSchemaValue(s, body); err != nil {
+				t.Fatalf("仕様案 %v がスキーマに不整合 %v", v, err)
+			}
 		}
 	}
 }
