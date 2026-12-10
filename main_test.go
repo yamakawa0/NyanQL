@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dop251/goja"
@@ -6171,7 +6172,7 @@ func TestScriptRuntimeTimeoutBeyondHistoricalLimit(t *testing.T) {
 				job := scheduleJobConfig{scriptPath: script, runtime: APIRuntimeConfig{Timeout: &unlimited, Settings: map[string]interface{}{"enabled": true}}}
 				body, err = runScheduleScriptWithSnapshot(nil, job, params)
 			} else {
-				execution := &oauthScriptExecution{runtime: effectiveMCPOAuthRuntime(APIConfig{OAuthRuntime: &MCPOAuthRuntimeOverride{Timeout: &long}})}
+				execution := &oauthScriptExecution{ctx: context.Background(), runtime: effectiveMCPOAuthRuntime(APIConfig{OAuthRuntime: &MCPOAuthRuntimeOverride{Timeout: &long}})}
 				body, err = execution.run(nil, script, params, APIRuntimeConfig{})
 			}
 			if err != nil || body != `{"ok":true}` {
@@ -6560,7 +6561,7 @@ func TestOAuthRuntimeBusyAfterCompletedStage(t *testing.T) {
 			definitions, _, mark, stages := newOAuthChecksFixture(t)
 			runtimeConfig := definitions["token"].Runtime
 			runtimeConfig.Capabilities = []string{"sql", "password"}
-			execution := &oauthScriptExecution{}
+			execution := &oauthScriptExecution{ctx: context.Background()}
 			first := writeTestScript(t, mark(previous)+`({success:true,status:200});`)
 			if previous == "input" {
 				if allowed, _, err := runMCPOAuthCheck(execution, nil, first, map[string]interface{}{}, runtimeConfig); err != nil || !allowed {
@@ -13958,7 +13959,7 @@ func TestCancelledCheckDoesNotExecute(t *testing.T) {
 	cancel()
 	params := map[string]interface{}{}
 	check := writeTestScript(t, `nyanAllParams.executed = true; ({success:true,status:200});`)
-	_, _, _, _, err := runCheckScriptInExecution(newAPIConfigSnapshot(nil, "", [32]byte{}), check, params, nil, &sqlExecution{ctx: ctx})
+	_, _, _, _, err := runCheckScriptInExecution(context.Background(), newAPIConfigSnapshot(nil, "", [32]byte{}), check, params, nil, &sqlExecution{ctx: ctx})
 	if err == nil || params["executed"] != nil {
 		t.Fatalf("cancelled check ran: params=%v err=%v", params, err)
 	}
@@ -15355,7 +15356,7 @@ func TestSQLServerParameterLimitAcrossRoutes(t *testing.T) {
 						t.Fatalf("応答=%s", rec.Body.String())
 					}
 				case "内部API":
-					_, err := executeSQLAPIInExecution("both", []string{insert, over}, newParams(), nil)
+					_, err := executeSQLAPIInExecution(context.Background(), "both", []string{insert, over}, newParams(), nil)
 					if err == nil || err.Error() != wantErr {
 						t.Fatalf("内部API err=%v", err)
 					}
@@ -16025,6 +16026,7 @@ func TestR05ClassificationAndSchema(t *testing.T) {
 
 // QueryとExec、RowsAffectedの実呼出しを記録する。先行書込みだけはSQLiteへ渡し、別接続からROLLBACKを照合する。
 type r05Connector struct {
+	observe          func(context.Context, string, string) error
 	path, failure    string
 	faultAt          string
 	connections      int
@@ -16063,7 +16065,16 @@ func (c *r05Connector) fault(op string) error {
 	}})
 }
 
+func (c *r05Connector) observeSQL(ctx context.Context, stage, sqlText string) error {
+	if c.observe != nil {
+		return c.observe(ctx, stage, sqlText)
+	}
+	return nil
+}
 func (c *r05Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := c.recorder.observeSQL(ctx, "Begin", ""); err != nil {
+		return nil, err
+	}
 	if err := c.recorder.fault("begin"); err != nil {
 		return nil, err
 	}
@@ -16093,6 +16104,9 @@ func (v r05Result) RowsAffected() (int64, error) {
 }
 func (c *r05Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.recorder.calls = append(c.recorder.calls, "Exec")
+	if err := c.recorder.observeSQL(ctx, "Exec", q); err != nil {
+		return nil, err
+	}
 	if strings.HasPrefix(q, "INSERT INTO saved ") {
 		return c.SQLiteConn.ExecContext(ctx, q, args)
 	}
@@ -16104,17 +16118,22 @@ func (c *r05Conn) ExecContext(ctx context.Context, q string, args []driver.Named
 	}
 	return r05Result{c.recorder}, nil
 }
-func (c *r05Conn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+func (c *r05Conn) QueryContext(ctx context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.recorder.calls = append(c.recorder.calls, "Query")
+	if err := c.recorder.observeSQL(ctx, "Query", q); err != nil {
+		return nil, err
+	}
 	if err := c.recorder.fault("query"); err != nil {
 		return nil, err
 	}
-	return &r05Rows{r: c.recorder}, nil
+	return &r05Rows{r: c.recorder, ctx: ctx, query: q}, nil
 }
 
 type r05Rows struct {
-	r    *r05Connector
-	sent int
+	ctx   context.Context
+	query string
+	r     *r05Connector
+	sent  int
 }
 
 func (r *r05Rows) Columns() []string {
@@ -16141,6 +16160,9 @@ func (r *r05Rows) Close() error {
 }
 func (r *r05Rows) Next(dest []driver.Value) error {
 	if r.sent >= r.r.count {
+		if err := r.r.observeSQL(r.ctx, "Next", r.query); err != nil {
+			return err
+		}
 		if err := r.r.fault("next"); err != nil {
 			return err
 		}
@@ -16227,7 +16249,7 @@ func r05Route(t *testing.T, route string, files []string) (any, error) {
 		}
 		return inner["result"], nil
 	case "内部API":
-		body, err := executeSQLAPIInExecution("op", files, nil, nil)
+		body, err := executeSQLAPIInExecution(context.Background(), "op", files, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -17035,7 +17057,7 @@ func TestR06InputPrecision(t *testing.T) {
 		case "内部SQL API":
 			// 呼出し元が通常のJSONデコーダを使った場合。内部関数自体はGoのmapを直接受け取る。
 			p := decodeTestJSONObject(t, []byte(payload))
-			_, err := executeSQLAPIInExecution(api, []string{file}, p, nil)
+			_, err := executeSQLAPIInExecution(context.Background(), api, []string{file}, p, nil)
 			return err == nil
 		case "nyanRunSQL", "nyanCallMe":
 			code := fmt.Sprintf("nyanRunSQL(%q,%s)", file, payload)
@@ -17110,7 +17132,7 @@ func TestR06InputPrecision(t *testing.T) {
 	t.Run("内部で型を保ったGo引数", func(t *testing.T) {
 		p := map[string]any{"i53": int64(9007199254740993), "i64": int64(math.MaxInt64), "amount": r06WideDecimal}
 		before := r.calls
-		if _, err := executeSQLAPIInExecution("op", []string{file}, p, nil); err != nil {
+		if _, err := executeSQLAPIInExecution(context.Background(), "op", []string{file}, p, nil); err != nil {
 			t.Fatal(err)
 		}
 		assertArgs(t, before, []any{p["i53"], p["i64"], p["amount"]})
@@ -17474,7 +17496,7 @@ func TestR06ColumnMetadataPanicRoutes(t *testing.T) {
 			t.Cleanup(func() { db, dbType = prev, kind; pool.Close() })
 			if route == "内部SQL API" {
 				pool.SetMaxOpenConns(1)
-				body, err := executeSQLAPIInExecution("op", files, nil, nil)
+				body, err := executeSQLAPIInExecution(context.Background(), "op", files, nil, nil)
 				if body != nil || err == nil || !strings.Contains(err.Error(), "SQL Serverの結果列情報を取得できません") || strings.Contains(err.Error(), "計測用の非公開型名") || c.closed != 1 || pool.Stats().InUse != 0 {
 					t.Fatal("内部SQL APIが安全なエラーを返すか、失敗したRowsを解放するかの確認に失敗")
 				}
@@ -17483,7 +17505,7 @@ func TestR06ColumnMetadataPanicRoutes(t *testing.T) {
 				defer cancel()
 				execution := &sqlExecution{ctx: ctx}
 				defer execution.close()
-				body, err = executeSQLAPIInExecution("op", files, nil, execution)
+				body, err = executeSQLAPIInExecution(context.Background(), "op", files, nil, execution)
 				if err != nil || execution.commit() != nil || !reflect.DeepEqual(decodeTestJSONObject(t, body)["result"], want) {
 					t.Fatal("メタデータ異常後の内部SQL要求が失敗")
 				}
@@ -17836,7 +17858,7 @@ func TestR03DriverErrorOperations(t *testing.T) {
 			defer cancel()
 			execution := &sqlExecution{ctx: ctx}
 			defer execution.close()
-			next, err := executeSQLAPIInExecution("op", []string{file}, nil, execution)
+			next, err := executeSQLAPIInExecution(context.Background(), "op", []string{file}, nil, execution)
 			if err != nil || execution.commit() != nil || !bytes.Contains(next, []byte(`"success":true`)) {
 				t.Fatal("同じプールで後続の要求が失敗")
 			}
@@ -17912,4 +17934,501 @@ func TestR03DriverBadConn(t *testing.T) {
 		t.Fatal("共有トランザクションの書込み失敗を再実行または成功扱いしました")
 	}
 	r03CheckPrivate(t, "接続障害", err.Error())
+}
+
+// 仮想時計内で本番の30秒をそのまま進める。取消し伝播が壊れた場合にも監視期限で終了する。
+func waitForR03SQL(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(90 * time.Second):
+		return errors.New("試験の監視期限を超過")
+	}
+}
+
+func TestR03SQLDeadline(t *testing.T) {
+	for _, stage := range []string{"Pool", "Begin", "Query", "Exec", "Output", "Next", "Batch", "ShortParent", "AlreadyCanceled"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, reader := setupR05DB(t)
+				c.count = 1
+				base := time.Now()
+				parent, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				want := base.Add(30 * time.Second)
+				if stage == "ShortParent" {
+					var stop context.CancelFunc
+					parent, stop = context.WithTimeout(parent, 3*time.Second)
+					defer stop()
+					want = base.Add(3 * time.Second)
+				}
+				if stage == "AlreadyCanceled" {
+					cancel()
+				}
+				dir := t.TempDir()
+				file, prior := filepath.Join(dir, "op.sql"), filepath.Join(dir, "prior.sql")
+				writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+				q := "SELECT 1 AS id"
+				switch stage {
+				case "Exec":
+					q = "UPDATE t SET n=1"
+				case "Output":
+					q = "INSERT t OUTPUT inserted.id VALUES(1)"
+				}
+				writeTestFile(t, file, q)
+				files := []string{file}
+				if stage == "Batch" || stage == "Begin" {
+					files = []string{prior, file}
+				}
+				var observed []string
+				c.observe = func(ctx context.Context, op, q string) error {
+					d, ok := ctx.Deadline()
+					if !ok || !d.Equal(want) {
+						t.Errorf("%sの期限が共通期限と異なります", op)
+					}
+					observed = append(observed, op)
+					if stage == "Batch" && op == "Exec" {
+						<-time.After(4 * time.Second)
+					}
+					if op == stage || op == "Query" && (stage == "Output" || stage == "Batch" || stage == "ShortParent") {
+						return waitForR03SQL(ctx)
+					}
+					return nil
+				}
+				var held *sql.Conn
+				if stage == "Pool" {
+					var err error
+					held, err = db.Conn(parent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer held.Close()
+				}
+				body, err := executeSQLAPIInExecution(parent, "op", files, nil, nil)
+				cause := context.DeadlineExceeded
+				if stage == "AlreadyCanceled" {
+					cause = context.Canceled
+				}
+				if body != nil || !errors.Is(err, cause) {
+					t.Fatalf("失敗種別または部分結果が不正 err=%v", err)
+				}
+				if stage != "AlreadyCanceled" && !time.Now().Equal(want) {
+					t.Fatalf("SQLの取消し開始が想定期限と異なります")
+				}
+				wantOps := map[string][]string{"Begin": {"Begin"}, "Query": {"Query"}, "Exec": {"Exec"}, "Output": {"Query"}, "Next": {"Query", "Next"}, "Batch": {"Begin", "Exec", "Query"}, "ShortParent": {"Query"}}
+				if !reflect.DeepEqual(observed, wantOps[stage]) {
+					t.Fatalf("ドライバの呼出し=%v", observed)
+				}
+				if stage == "Next" && c.closed != 1 {
+					t.Fatal("部分行の取得後にRowsが閉じられません")
+				}
+				if held != nil {
+					held.Close()
+				}
+				synctest.Wait()
+				if db.Stats().InUse != 0 {
+					t.Fatal("接続が解放されません")
+				}
+				var n int
+				if reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 {
+					t.Fatal("先行書込みが残っています")
+				}
+				c.observe = nil
+				if body, err := executeSQLAPI("op", []string{file}, nil); err != nil || body == nil {
+					t.Fatal("同じプールでの後続要求が失敗")
+				}
+			})
+		})
+	}
+}
+
+func TestR03SQLScopeSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, reader := setupR05DB(t)
+		dir := t.TempDir()
+		c.count = 1
+		prior := filepath.Join(dir, "prior.sql")
+		writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+		file := filepath.Join(dir, "op.sql")
+		// DB取得前に親の時間が進んでも、SQLを初めて使った時点から30秒。
+		parent, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		execution := &sqlExecution{ctx: parent}
+		defer execution.close()
+		js := writeTestScript(t, "({success:true,status:200})")
+		if _, err := runScriptInExecution(parent, nil, []string{js}, map[string]any{}, APIRuntimeConfig{}, false, execution); err != nil || execution.sqlCtx != nil || db.Stats().InUse != 0 {
+			t.Fatal("SQLを使わないJSがSQLの期限または接続を作りました")
+		}
+		<-time.After(time.Minute)
+		if _, err := execution.Exec("INSERT INTO saved VALUES(1)"); err != nil {
+			t.Fatal(err)
+		}
+		d, _ := execution.sqlCtx.Deadline()
+		if !d.Equal(time.Now().Add(30 * time.Second)) {
+			t.Fatal("共有SQLの期限の開始時刻が不正")
+		}
+		if err := execution.commit(); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			q     string
+			multi bool
+			calls []string
+		}{
+			{"SELECT 1 AS id", false, []string{"Query"}},
+			{"UPDATE t SET n=1", false, []string{"Exec"}},
+			{"INSERT t OUTPUT inserted.id VALUES(1)", false, []string{"Query"}},
+			{"SELECT 1 AS id", true, []string{"Exec", "Query"}},
+		} {
+			files := []string{file}
+			if tc.multi {
+				files = []string{prior, file}
+			}
+			writeTestFile(t, file, tc.q)
+			c.calls = nil
+			var seen context.Context
+			c.observe = func(ctx context.Context, op, q string) error {
+				if seen == nil {
+					seen = ctx
+				}
+				if ctx != seen {
+					t.Fatal("同じSQL実行のcontextが変わりました")
+				}
+				d, ok := ctx.Deadline()
+				if !ok || !d.Equal(time.Now().Add(30*time.Second)) {
+					t.Fatal("独立した後続要求の期限が不正")
+				}
+				return nil
+			}
+			body, err := executeSQLAPIInExecution(parent, "op", files, nil, nil)
+			if err != nil || !bytes.Contains(body, []byte(`"success":true`)) || !reflect.DeepEqual(tc.calls, c.calls) || seen.Err() != context.Canceled || db.Stats().InUse != 0 {
+				t.Fatal("正常応答・実行方法・タイマー解放が不正")
+			}
+		}
+		var n int
+		if reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 2 {
+			t.Fatal("期限内の共有・複数SQLの確定に失敗")
+		}
+		for _, kind := range []string{"mysql", "postgres", "sqlite3", "duckdb"} {
+			dbType = kind
+			c.observe = func(ctx context.Context, op, q string) error {
+				if _, ok := ctx.Deadline(); ok {
+					t.Fatalf("%sにSQL期限が追加されました", kind)
+				}
+				return nil
+			}
+			if _, err := executeSQLAPI("op", []string{file}, nil); err != nil {
+				t.Fatal(err)
+			}
+			e := &sqlExecution{ctx: parent}
+			_, err := e.Exec("UPDATE t SET n=1")
+			e.close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestR03SQLSharedTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, reader := setupR05DB(t)
+		dir := t.TempDir()
+		prior, wait := filepath.Join(dir, "prior.sql"), filepath.Join(dir, "wait.sql")
+		writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+		writeTestFile(t, wait, "SELECT 1 AS id")
+		root := writeTestScript(t, `nyanCallMe({api:'prior'}); try {nyanCallMe({api:'child'})}catch(e){nyanAllParams.caught=true}; try{nyanCallMe({api:'prior'})}catch(e){}; ({success:true,status:200})`)
+		child := writeTestScript(t, `nyanCallMe({api:'grandchild'})`)
+		snap := newAPIConfigSnapshot(map[string]APIConfig{"prior": {SQL: []string{prior}, Push: "notify"}, "notify": {SQL: []string{prior}}, "child": {Script: child}, "grandchild": {SQL: []string{wait}}}, filepath.Join(dir, "api.json"), [32]byte{})
+		deadline := time.Now().Add(30 * time.Second)
+		c.observe = func(ctx context.Context, op, q string) error {
+			if d, ok := ctx.Deadline(); !ok || !d.Equal(deadline) {
+				t.Fatal("子・孫の共通SQL期限が不正")
+			}
+			if op == "Exec" {
+				<-time.After(3 * time.Second)
+			}
+			if op == "Query" {
+				return waitForR03SQL(ctx)
+			}
+			return nil
+		}
+		params := map[string]any{}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		body, err := runScriptInExecutionWithTimeout(ctx, snap, []string{root}, params, APIRuntimeConfig{}, false, nil, 0)
+		synctest.Wait()
+		var n int
+		if body != "" || !errors.Is(err, context.DeadlineExceeded) || params["caught"] != true || !reflect.DeepEqual(c.calls, []string{"Exec", "Query"}) || reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 || db.Stats().InUse != 0 {
+			t.Fatalf("期限超過後の捕捉・ROLLBACK・Push抑止・接続解放に失敗 err=%v", err)
+		}
+	})
+}
+
+func TestR03SQLRequestCancellation(t *testing.T) {
+	for _, route := range []string{"HTTP", "JSON-RPC", "MCP-HTTP", "HTTP-paramCheck", "HTTP-outCheck", "孫API", "Push"} {
+		t.Run(route, func(t *testing.T) {
+
+			c, reader := setupR05DB(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			file, prior := filepath.Join(dir, "op.sql"), filepath.Join(dir, "prior.sql")
+			writeTestFile(t, file, "INSERT t OUTPUT inserted.id VALUES(1)")
+			writeTestFile(t, prior, "INSERT INTO saved VALUES(1)")
+			check := writeTestScript(t, fmt.Sprintf(`nyanRunSQL(%q); ({success:true,status:200})`, file))
+			def := APIConfig{SQL: []string{file}}
+			switch route {
+			case "HTTP-paramCheck":
+				def.ParamCheck = check
+			case "HTTP-outCheck":
+				def.Script = writeTestScript(t, `({success:true,status:200})`)
+				def.SQL = nil
+				def.OutCheck = check
+			case "孫API":
+				def = APIConfig{Script: writeTestScript(t, fmt.Sprintf(`nyanRunSQL(%q); nyanCallMe({api:"child"})`, prior))}
+			}
+			snap := newAPIConfigSnapshot(map[string]APIConfig{"op": def, "child": {Script: writeTestScript(t, `nyanCallMe({api:"grand"})`)}, "grand": {SQL: []string{file}}}, filepath.Join(dir, "api.json"), [32]byte{})
+			c.observe = func(sqlCtx context.Context, stage, _ string) error {
+				d, ok := sqlCtx.Deadline()
+				want, _ := ctx.Deadline()
+				if !ok || !d.Equal(want) {
+					t.Error("親の短い期限が渡っていません")
+				}
+				if stage == "Query" {
+					cancel()
+					select {
+					case <-sqlCtx.Done():
+						return sqlCtx.Err()
+					case <-time.After(time.Second):
+						return errors.New("試験の監視期限超過")
+					}
+				}
+				return nil
+			}
+			path, body := "/op", "{}"
+			server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", ProtocolVersions: []string{mcpProtocolVersion20251125}, Tools: []MCPToolConfig{{API: "op"}}}
+			switch route {
+			case "JSON-RPC":
+				path, body = "/nyan-rpc", `{"jsonrpc":"2.0","id":1,"method":"op","params":{}}`
+			case "MCP-HTTP":
+				path, body = "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"op","arguments":{}}}`
+			}
+			req := httptest.NewRequest("POST", path, strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			switch route {
+			case "JSON-RPC":
+				handleJSONRPCWithSnapshot(snap, rec, req)
+				v := decodeTestJSONObject(t, rec.Body.Bytes())
+				e, _ := v["error"].(map[string]any)
+				if rec.Code != 500 || e["code"] != float64(-32603) || v["result"] != nil {
+					t.Fatal("RPCエラー応答が不正")
+				}
+			case "MCP-HTTP":
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion20251125)
+				handleMCPRequestWithSnapshot(snap, rec, req, "test_mcp", server)
+				v := decodeTestJSONObject(t, rec.Body.Bytes())
+				m, _ := v["result"].(map[string]any)
+				if rec.Code != 200 || m["isError"] != true || m["structuredContent"] != nil {
+					t.Fatal("MCPツールエラーが不正")
+				}
+			case "Push":
+				logs := captureServiceLogs(t, slog.LevelInfo)
+				performPushContext(ctx, snap, APIConfig{Push: "op"}, nil)
+				if !strings.Contains(logs.String(), "push_api_failed") {
+					t.Fatal("Pushの失敗が記録されません")
+				}
+			default:
+				handleRequestWithSnapshot(snap, rec, req)
+				v := decodeTestJSONObject(t, rec.Body.Bytes())
+				if rec.Code != 500 || v["success"] != false || v["result"] != nil {
+					t.Fatal("HTTPの取消し応答が不正")
+				}
+			}
+			want := []string{"Query"}
+			if route == "孫API" {
+				want = []string{"Exec", "Query"}
+			}
+			waitCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			conn, err := db.Conn(waitCtx)
+			if err != nil {
+				t.Fatal("取消し後の接続を取得できません")
+			}
+			conn.Close()
+			var n int
+			if !reflect.DeepEqual(c.calls, want) || db.Stats().InUse != 0 || ctx.Err() != context.Canceled || reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 {
+				t.Fatal("親の途中取消し、呼出し回数、接続解放またはROLLBACKに失敗")
+			}
+		})
+	}
+}
+
+func TestR03SQLIndependentRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := setupR05DB(t)
+		db.SetMaxOpenConns(2)
+		arrived, resume := make(chan struct{}), make(chan struct{})
+		c.observe = func(ctx context.Context, op, q string) error {
+			if op == "Query" && strings.Contains(q, "keep") {
+				close(arrived)
+				select {
+				case <-resume:
+					return ctx.Err()
+				case <-time.After(time.Minute):
+					return errors.New("別要求の監視期限")
+				}
+			}
+			if op == "Exec" {
+				return waitForR03SQL(ctx)
+			}
+			return nil
+		}
+		dir := t.TempDir()
+		keep, bad := filepath.Join(dir, "keep.sql"), filepath.Join(dir, "bad.sql")
+		writeTestFile(t, keep, "SELECT 1 AS keep")
+		writeTestFile(t, bad, "UPDATE t SET n=1")
+		done := make(chan error, 1)
+		go func() { _, err := executeSQLAPI("keep", []string{keep}, nil); done <- err }()
+		select {
+		case <-arrived:
+		case <-time.After(time.Minute):
+			t.Fatal("別要求が開始しません")
+		}
+		short, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := executeSQLAPIInExecution(short, "bad", []string{bad}, nil, nil)
+		close(resume)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("短い要求がタイムアウトしません")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal("別要求が巻き込まれました")
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("別要求が終了しません")
+		}
+		if db.Stats().InUse != 0 || c.connections != 2 {
+			t.Fatal("並行要求の接続管理に失敗")
+		}
+	})
+}
+
+func TestR03SQLBackgroundDeadlines(t *testing.T) {
+	for _, route := range []string{"MCP-stdio", "schedule"} {
+		t.Run(route, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _ := setupR05DB(t)
+				file := filepath.Join(t.TempDir(), "op.sql")
+				writeTestFile(t, file, "SELECT 1 AS id")
+				snap := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{file}}}, "", [32]byte{})
+				start := time.Now()
+				c.observe = func(ctx context.Context, stage, _ string) error {
+					d, ok := ctx.Deadline()
+					if !ok || !d.Equal(start.Add(30*time.Second)) {
+						t.Fatal("HTTP要求のない入口にSQL期限がありません")
+					}
+					if stage == "Query" {
+						return waitForR03SQL(ctx)
+					}
+					return nil
+				}
+				if route == "schedule" {
+					job := scheduleJobConfig{scriptPath: writeTestScript(t, fmt.Sprintf("nyanRunSQL(%q)", file))}
+					body, err := runScheduleScriptWithSnapshot(snap, job, map[string]any{})
+					if body != "" || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatal("スケジュールのSQL期限が伝播しません")
+					}
+				} else {
+					server := APIConfig{Type: apiTypeMCP, Transport: "stdio", Tools: []MCPToolConfig{{API: "op"}}}
+					state := mcpStdioReady
+					v, _ := handleMCPStdioMessage(snap, "test_mcp", server, &state, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"op"}}`))
+					raw, _ := json.Marshal(v["result"])
+					m := decodeTestJSONObject(t, raw)
+					if v["error"] != nil || m["isError"] != true || m["structuredContent"] != nil {
+						t.Fatal("stdioのツールエラーが不正")
+					}
+				}
+				synctest.Wait()
+				if db.Stats().InUse != 0 || !reflect.DeepEqual(c.calls, []string{"Query"}) {
+					t.Fatalf("SQL取消し後の使用中接続=%d 呼出し=%v", db.Stats().InUse, c.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestR03SQLAmbiguousWrite(t *testing.T) {
+	c, _ := setupR05DB(t)
+	path := filepath.Join(t.TempDir(), "write.sql")
+	for _, tc := range []struct{ q, method string }{{"UPDATE t SET n=1", "Exec"}, {"UPDATE t SET n=1 OUTPUT inserted.id", "Query"}} {
+		writeTestFile(t, path, tc.q)
+		c.calls = nil
+		c.observe = func(context.Context, string, string) error { return io.ErrUnexpectedEOF }
+		body, err := executeSQLAPI("op", []string{path}, nil)
+		if err == nil || body != nil || errors.Is(err, driver.ErrBadConn) || !reflect.DeepEqual(c.calls, []string{tc.method}) {
+			t.Fatal("送信後の応答途絶を模擬した書込みが成功または再実行されました")
+		}
+	}
+}
+
+func TestR03SQLCheckTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := setupR05DB(t)
+		file := filepath.Join(t.TempDir(), "op.sql")
+		writeTestFile(t, file, "SELECT 1 AS id")
+		snap := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{file}}}, "", [32]byte{})
+		c.observe = func(ctx context.Context, stage, _ string) error {
+			if stage == "Query" {
+				return waitForR03SQL(ctx)
+			}
+			return nil
+		}
+		for _, js := range []string{fmt.Sprintf("nyanRunSQL(%q)", file), "nyanCallMe({api:'op'})"} {
+			ok, code, _, body, err := runCheckScriptInExecution(context.Background(), snap, writeTestScript(t, js), nil, nil, nil)
+			if ok || code != 500 || body != "" || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("単独チェックJSからのSQL期限を識別できません")
+			}
+		}
+	})
+}
+
+func TestR03SQLDeadlineBeforeCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, reader := setupR05DB(t)
+		e := &sqlExecution{ctx: context.Background()}
+		defer e.close()
+		if _, err := e.Exec("INSERT INTO saved VALUES(1)"); err != nil {
+			t.Fatal(err)
+		}
+		// JSが制御を返すまでSQLを一度も呼ばずに期限が過ぎた場合を再現。
+		<-time.After(31 * time.Second)
+		synctest.Wait()
+		if db.Stats().InUse != 0 {
+			t.Fatal("JSの終了を待つ間も期限切れのConnがプールを占有しています")
+		}
+		other, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		file := filepath.Join(t.TempDir(), "next.sql")
+		writeTestFile(t, file, "SELECT 1 AS id")
+		if _, err := executeSQLAPIInExecution(other, "next", []string{file}, nil, nil); err != nil {
+			t.Fatal("元のJSが戻る前の後続要求が失敗")
+		}
+		if e.failure != nil || e.ctx.Err() != nil || !errors.Is(e.commit(), context.DeadlineExceeded) {
+			t.Fatal("SQLの成功後に期限切れとなったTxを確定しようとしました")
+		}
+		if _, err := e.Exec("UPDATE t SET n=1"); !errors.Is(err, context.DeadlineExceeded) || !reflect.DeepEqual(c.calls, []string{"Exec", "Query"}) {
+			t.Fatal("期限後に新しいSQLを開始しました")
+		}
+		e.close()
+		synctest.Wait()
+		var n int
+		if reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&n) != nil || n != 0 || db.Stats().InUse != 0 {
+			t.Fatal("期限後のROLLBACK・接続解放に失敗")
+		}
+	})
 }

@@ -300,6 +300,10 @@ NyanQLは `MaxIdleConnections` が0以下のとき `SetMaxIdleConns` を呼ば�
 
 `DBType` を `sqlserver` にし、`DBHost`、`DBName`、SQL Server認証の `DBUser` を指定します。`DBPort` は文字列で、省略時は `1433` です。`DBPasswordEnv` を使う場合、指定した変数が未設定・空なら起動を中止します。署名・有効期限・接続先名を検証するため、通常は `DBTrustServerCertificate` を `false` にします。独自CAは `DBCAFile` でOS標準の信頼ルートに追加できます。起動時と新規接続時はTCP接続からPingまで合計30秒が上限です。
 
+SQL ServerのSQL実行には、新規接続用の期限とは別に**30秒の実行期限**があります。最初の接続取得から、実行と結果行の読取り・解放までが対象です。複数SQLはトランザクション終了まで、scriptは最初のSQLから子・孫APIを含む共有トランザクション終了まで、同じ期限を使います。親要求の短い期限や途中のキャンセルも有効です。SQLを使わないJSにはこの期限はかかりません。
+
+期限に達すると実行中のSQLの取消しを開始し、未確定のトランザクションをロールバックします。ドライバがサーバーの取消し確認を待つ時間や同期JSの処理により、応答まで30秒を超える場合があります。既に自動コミットまたは確定した書込みは取り消せません。通信が切れて結果が分からない更新や直接OUTPUTは、再送前に処理結果を確認してください。このSQL期限の公開設定項目はありません。
+
 単一のSELECTと通常のINSERT・UPDATE・DELETE（CTE付きも可）、直接OUTPUTとOUTPUT INTOを扱います。ストアドプロシージャ・複数結果セットは対象外です。型別のJSON表現と精密数値の入力例は[SQL Serverの結果列とJSON](#sqlserver-json)を参照してください。
 
 <a id="sqlserver-json"></a>
@@ -583,7 +587,7 @@ OAuthが設定済みのMCPサーバー定義に追加する項目の例です。
 | MCP定義の `oauthRuntime.timeout` | そのMCPサーバーのOAuth経路で実行する各 `paramCheck`・本体script・`outCheck`。`verifyAccess` とメタデータAPIのチェックも含む | 各実行に15秒 |
 | schedule定義の `runtime.timeout` | そのジョブの1回の実行 | 既存の制限付きVMを使うジョブは15秒。それ以外は期限なし |
 
-scheduleでは `runtime.capabilities`・`runtime.sqlFiles`・`runtime.settings` のいずれかに内容があると、従来どおり制限付きVMで実行します。`runtime.timeout` だけの指定は、利用可能な関数を制限せず、実行期限だけを設定します。`runtime` を省略したジョブや、各項目が空で期限も未指定のジョブに、新たな実行期限は加わりません。同梱 `api.json` のサンプルジョブは、従来の期限なしの動作を保つため `"timeout": "0s"` を指定しています。
+scheduleでは `runtime.capabilities`・`runtime.sqlFiles`・`runtime.settings` のいずれかに内容があると、従来どおり制限付きVMで実行します。`runtime.timeout` だけの指定は、利用可能な関数を制限せず、実行期限だけを設定します。`runtime` を省略したジョブや、各項目が空で期限も未指定のジョブには、JS全体の実行期限は加わりません。SQL Serverを使ったときは[SQL専用の期限](#sqlserver-connection)が適用されます。同梱 `api.json` のサンプルジョブは、従来の期限なしの動作を保つため `"timeout": "0s"` を指定しています。
 
 通常API・JSON-RPC・通常WebSocket・MCP Toolの本体・`ws_client` にも、この変更による一律の期限を追加しません。`type: "api"` のAPIでも、MCP設定の `oauth` から呼び出す経路ではMCP用OAuthの期限を適用します。Go側はトークンの種類やJavaScript内部の処理内容を解析して期限を選びません。`runtime.timeout` はschedule専用であり、他のtypeに非nullの値を指定すると設定エラーです。`oauthRuntime` はOAuthが設定された `type: "mcp"` 専用です。
 
@@ -1823,7 +1827,7 @@ scriptの結果は前後の空白・改行を除去してから扱います。�
 
 この例では、毎日10:00に `./javascript/daily_job.js` が実行されます。`type: "schedule"` の定義はHTTP APIとしては公開されないため、外部リクエストから直接実行されません。
 
-各ジョブの `runtime.timeout` に `"5m"` などを指定すると、そのジョブの実行期限を設定できます。`"0s"` は期限なしです。`runtime.timeout` だけの指定で関数の利用制限は加わりません。省略時は従来の動作を維持し、上の例は期限なし、`runtime.capabilities`・`runtime.sqlFiles`・`runtime.settings` に内容があるジョブは既定15秒です。互換用のconfig設定との優先順位やホットリロードの扱いは [JavaScriptの実行期限](#script-runtime-timeouts) を参照してください。
+各ジョブの `runtime.timeout` に `"5m"` などを指定すると、そのジョブの実行期限を設定できます。`"0s"` は期限なしです。`runtime.timeout` だけの指定で関数の利用制限は加わりません。省略時は従来の動作を維持し、上の例はJS全体の期限なし、`runtime.capabilities`・`runtime.sqlFiles`・`runtime.settings` に内容があるジョブは既定15秒です。互換用のconfig設定との優先順位やホットリロードの扱いは [JavaScriptの実行期限](#script-runtime-timeouts) を参照してください。
 
 scheduleでは `paramCheck`・`outCheck` は不要であり、実行しません。これらにスクリプトを指定すると、起動時・ホットリロード時の設定読み込みで、ジョブ名と対象項目を含むWARNログ（`schedule_check_ignored`）を出力します。ログには、その指定は不要で適用できず、実行されないことと、設定の削除を案内します。互換名の `check`・`paramcheck`・`outcheck` も同じ扱いです。ジョブ自体の登録・実行は継続し、定期実行のたびにこの警告を繰り返すことはありません。script内から `nyanCallMe()` で通常APIを呼ぶ場合は、呼び出し先APIのチェックが通常どおり適用されます。
 

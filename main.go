@@ -1593,7 +1593,7 @@ func handleMCPOAuthHTTPRequest(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		return
 	}
 	params["nyan_mode"] = mode
-	result, err := invokeMCPOAuthHook(snapshot, serverName, serverConfig, runtimeURLs, role, params)
+	result, err := invokeMCPOAuthHook(r.Context(), snapshot, serverName, serverConfig, runtimeURLs, role, params)
 	if err != nil {
 		if prepareOAuthRuntimeBusyResponse(w, err, serverConfig) {
 			http.Error(w, "OAuth runtime is busy", http.StatusServiceUnavailable)
@@ -2432,7 +2432,7 @@ func handleMCPToolCall(snapshot *APIConfigSnapshot, w http.ResponseWriter, r *ht
 	if principal != nil {
 		executionParams["mcp_principal"] = cloneJSONCompatibleValue(principal)
 	}
-	execution, err := executeAPIWithSnapshot(snapshot, toolConfig.API, executionParams)
+	execution, err := executeAPIInExecution(r.Context(), snapshot, toolConfig.API, executionParams, nil)
 	if err != nil {
 		logServiceError(slog.LevelError, "mcp_tool_execution_failed", err, "tool", toolConfig.Name)
 		writeMCPResult(w, request.ID, mcpToolErrorResult("Tool execution failed", nil))
@@ -2469,7 +2469,7 @@ func handleMCPToolCall(snapshot *APIConfigSnapshot, w http.ResponseWriter, r *ht
 	}
 	// Validate the complete MCP response before starting this API's Push.
 	if !execution.CheckRejected && !execution.CheckOnly {
-		performPushForResponse(snapshot, apiConfig, execution.Params, execution.Status, []byte(resultJSON))
+		performPushForResponseContext(r.Context(), snapshot, apiConfig, execution.Params, execution.Status, []byte(resultJSON))
 	}
 	writeMCPResult(w, request.ID, toolResult)
 }
@@ -2553,7 +2553,7 @@ func runMCPGuard(snapshot *APIConfigSnapshot, r *http.Request, serverConfig APIC
 }
 
 func validateMCPAccessToken(snapshot *APIConfigSnapshot, serverName string, serverConfig APIConfig, runtimeURLs mcpRuntimeURLs, r *http.Request, tool string, requiredScopes []string) (interface{}, bool, bool, error) {
-	execution, err := invokeMCPOAuthHook(snapshot, serverName, serverConfig, runtimeURLs, "oauthValidateAccessToken", map[string]interface{}{
+	execution, err := invokeMCPOAuthHook(r.Context(), snapshot, serverName, serverConfig, runtimeURLs, "oauthValidateAccessToken", map[string]interface{}{
 		"authorization": r.Header.Get("Authorization"), "tool": tool, "required_scopes": requiredScopes,
 		"nyan_request": scriptHTTPRequestContext(r),
 	})
@@ -2643,12 +2643,13 @@ func (err *oauthRuntimeBusyError) Unwrap() error { return errRestrictedRuntimeBu
 // Each OAuth stage commits independently. Retrying after a completed stage
 // could repeat its effects, even if the next stage could not acquire a VM.
 type oauthScriptExecution struct {
+	ctx            context.Context
 	completedStage bool
 	runtime        MCPOAuthRuntimeConfig
 }
 
 func (execution *oauthScriptExecution) run(snapshot *APIConfigSnapshot, path string, params map[string]interface{}, runtimeConfig APIRuntimeConfig) (string, error) {
-	result, err := runScriptInExecutionWithTimeout(context.Background(), snapshot, []string{path}, params, runtimeConfig, true, nil, execution.runtime.Timeout.value())
+	result, err := runScriptInExecutionWithTimeout(execution.ctx, snapshot, []string{path}, params, runtimeConfig, true, nil, execution.runtime.Timeout.value())
 	if errors.Is(err, errRestrictedRuntimeBusy) {
 		return "", &oauthRuntimeBusyError{BeforeExecution: !execution.completedStage}
 	}
@@ -2775,7 +2776,7 @@ func runMCPOAuthCheck(execution *oauthScriptExecution, snapshot *APIConfigSnapsh
 	return *check.Success, response, nil
 }
 
-func invokeMCPOAuthHook(snapshot *APIConfigSnapshot, serverName string, serverConfig APIConfig, runtimeURLs mcpRuntimeURLs, role string, extra map[string]interface{}) (execution mcpOAuthExecutionResult, err error) {
+func invokeMCPOAuthHook(ctx context.Context, snapshot *APIConfigSnapshot, serverName string, serverConfig APIConfig, runtimeURLs mcpRuntimeURLs, role string, extra map[string]interface{}) (execution mcpOAuthExecutionResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			execution = mcpOAuthExecutionResult{}
@@ -2827,7 +2828,7 @@ func invokeMCPOAuthHook(snapshot *APIConfigSnapshot, serverName string, serverCo
 	runtimeConfig.Settings["scopes"] = append([]string(nil), snapshot.Definitions[serverConfig.OAuth.VerifyAccess].Scopes...)
 	runtimeConfig.Settings["redirectURIAllowedPrefixes"] = append([]string(nil), serverConfig.RedirectURIAllowedPrefixes...)
 	checkPath := getParamCheckScriptPath(definition)
-	scriptExecution := &oauthScriptExecution{runtime: effectiveMCPOAuthRuntime(serverConfig)}
+	scriptExecution := &oauthScriptExecution{ctx: sqlServerRequestParent(ctx), runtime: effectiveMCPOAuthRuntime(serverConfig)}
 	if execution.CheckOnly && checkPath == "" {
 		return execution, fmt.Errorf("OAuth API has no input check")
 	}
@@ -3126,7 +3127,7 @@ func checkWebSocketConnection(snapshot *APIConfigSnapshot, w http.ResponseWriter
 		logServiceError(slog.LevelWarn, "accepted_params_load_failed", err, "api", apiName)
 		acceptedKeys = []string{}
 	}
-	success, status, _, body, err := runCheckScriptWithSnapshot(snapshot, checkPath, params, acceptedKeys)
+	success, status, _, body, err := runCheckScriptInExecution(r.Context(), snapshot, checkPath, params, acceptedKeys, nil)
 	if err != nil || status < 200 || status > 599 {
 		if err == nil {
 			err = fmt.Errorf("invalid connection check status: %d", status)
@@ -4811,10 +4812,10 @@ func runOutCheckScript(apiConfig APIConfig, params map[string]interface{}, statu
 }
 
 func runOutCheckScriptWithSnapshot(snapshot *APIConfigSnapshot, apiConfig APIConfig, params map[string]interface{}, statusCode int, contentType string, body []byte) (bool, int, string, error) {
-	return runOutCheckScriptInExecution(snapshot, apiConfig, params, statusCode, contentType, body, nil)
+	return runOutCheckScriptInExecution(context.Background(), snapshot, apiConfig, params, statusCode, contentType, body, nil)
 }
 
-func runOutCheckScriptInExecution(snapshot *APIConfigSnapshot, apiConfig APIConfig, params map[string]interface{}, statusCode int, contentType string, body []byte, execution *sqlExecution) (bool, int, string, error) {
+func runOutCheckScriptInExecution(ctx context.Context, snapshot *APIConfigSnapshot, apiConfig APIConfig, params map[string]interface{}, statusCode int, contentType string, body []byte, execution *sqlExecution) (bool, int, string, error) {
 	outCheckPath := strings.TrimSpace(apiConfig.OutCheck)
 	if outCheckPath == "" {
 		return false, statusCode, "", nil
@@ -4837,7 +4838,7 @@ func runOutCheckScriptInExecution(snapshot *APIConfigSnapshot, apiConfig APIConf
 	checkParams["nyan_output_body"] = bodyString
 	checkParams["nyan_output_body_base64"] = bodyBase64
 
-	success, checkStatusCode, _, jsonStr, err := runCheckScriptInExecution(snapshot, outCheckPath, checkParams, nil, execution)
+	success, checkStatusCode, _, jsonStr, err := runCheckScriptInExecution(ctx, snapshot, outCheckPath, checkParams, nil, execution)
 	if err != nil {
 		return true, http.StatusInternalServerError, "", err
 	}
@@ -4982,7 +4983,7 @@ func handlePublicRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.Respons
 		return
 	}
 	if checkScriptPath != "" {
-		success, statusCode, errorObj, jsonStr, err := runCheckScriptWithSnapshot(snapshot, checkScriptPath, params, nil)
+		success, statusCode, errorObj, jsonStr, err := runCheckScriptInExecution(r.Context(), snapshot, checkScriptPath, params, nil, nil)
 		if err != nil {
 			logServiceError(slog.LevelError, "public_param_check_failed", err, "api", apiKey)
 			sendJSONError(w, err.Error(), statusCode)
@@ -5028,7 +5029,7 @@ func handlePublicRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.Respons
 		return
 	}
 	contentType := http.DetectContentType(fileContent)
-	handled, outStatusCode, outJSON, err := runOutCheckScriptWithSnapshot(snapshot, apiConfig, params, http.StatusOK, contentType, fileContent)
+	handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(r.Context(), snapshot, apiConfig, params, http.StatusOK, contentType, fileContent, nil)
 	if handled {
 		if err != nil {
 			logServiceError(slog.LevelError, "public_out_check_failed", err, "api", apiKey)
@@ -6333,7 +6334,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		return
 	}
 	if checkScriptPath != "" {
-		success, statusCode, _, jsonStr, err := runCheckScriptWithSnapshot(snapshot, checkScriptPath, params, acceptedKeys)
+		success, statusCode, _, jsonStr, err := runCheckScriptInExecution(r.Context(), snapshot, checkScriptPath, params, acceptedKeys, nil)
 		if err != nil {
 			logServiceError(slog.LevelError, "param_check_failed", err, "api", apiKey)
 			sendJSONError(w, err.Error(), statusCode)
@@ -6375,7 +6376,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			sendJSONError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		handled, outStatusCode, outJSON, err := runOutCheckScriptWithSnapshot(snapshot, apiConfig, params, statusCode, "application/json", body)
+		handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(r.Context(), snapshot, apiConfig, params, statusCode, "application/json", body, nil)
 		if handled {
 			if err != nil {
 				logServiceError(slog.LevelError, "out_check_failed", err, "api", apiKey)
@@ -6388,16 +6389,18 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			return
 		}
 		statusCode = outStatusCode
-		performPushForResponse(snapshot, apiConfig, params, statusCode, body)
+		performPushForResponseContext(r.Context(), snapshot, apiConfig, params, statusCode, body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		w.Write(body)
 		return
 	}
 
+	direct := newDirectSQLExecer(r.Context())
+	defer direct.close()
 	var tx *sql.Tx
 	if len(apiConfig.SQL) > 1 {
-		tx, err = sqlDriverResult(db.Begin())
+		tx, err = direct.begin()
 		if err != nil {
 			logServiceError(slog.LevelError, "transaction_begin_failed", err, "api", apiKey)
 			sendJSONError(w, "Failed to start transaction", http.StatusInternalServerError)
@@ -6407,7 +6410,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		serviceLog(slog.LevelDebug, "transaction_started", "api", apiKey)
 	}
 
-	execer := apiSQLExecer(tx, nil)
+	execer := direct
 	var lastJSON []byte
 	for _, sqlPath := range apiConfig.SQL {
 		query, err := os.ReadFile(sqlPath)
@@ -6437,6 +6440,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			}
 			defer rows.Close()
 			lastJSON, err = RowsToJSON(rows)
+			err = execer.check(err)
 			if err != nil {
 				logServiceError(slog.LevelError, "sql_result_encode_failed", err, "api", apiKey)
 				sendJSONError(w, "Error formatting results", http.StatusInternalServerError)
@@ -6450,6 +6454,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 				return
 			}
 			rowsAffected, err := sqlDriverResult(result.RowsAffected())
+			err = execer.check(err)
 			if err != nil {
 				logServiceError(slog.LevelError, "sql_rows_affected_failed", err, "api", apiKey)
 				sendJSONError(w, "Error retrieving rows affected", http.StatusInternalServerError)
@@ -6461,12 +6466,13 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 	}
 
 	if tx != nil {
-		if err := sqlDriverError(tx.Commit()); err != nil {
+		if err := direct.commit(tx); err != nil {
 			logServiceError(slog.LevelError, "transaction_commit_failed", err, "api", apiKey)
 			sendJSONError(w, "Failed to commit transaction", http.StatusInternalServerError)
 			return
 		}
 	}
+	direct.close()
 	lastJSONString := string(lastJSON)
 	if lastJSONString == "null" {
 		lastJSON = []byte("[]")
@@ -6489,7 +6495,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		sendJSONError(w, "Error formatting results", http.StatusInternalServerError)
 		return
 	}
-	handled, outStatusCode, outJSON, err := runOutCheckScriptWithSnapshot(snapshot, apiConfig, params, http.StatusOK, "application/json", body)
+	handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(r.Context(), snapshot, apiConfig, params, http.StatusOK, "application/json", body, nil)
 	if handled {
 		if err != nil {
 			logServiceError(slog.LevelError, "out_check_failed", err, "api", apiKey)
@@ -6501,7 +6507,7 @@ func handleRequestWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		w.Write([]byte(outJSON))
 		return
 	}
-	performPushForResponse(snapshot, apiConfig, params, outStatusCode, body)
+	performPushForResponseContext(r.Context(), snapshot, apiConfig, params, outStatusCode, body)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(outStatusCode)
 	w.Write(body)
@@ -8199,38 +8205,156 @@ func isReturningQuery(query string) bool {
 	return false
 }
 
+// SQLにだけ適用する初期設計値。物理接続やJS全体の期限とは独立している。
+const sqlServerExecutionTimeout = 30 * time.Second
+
+// 最初の接続取得で開始し、Rowsの読取りとトランザクションの終了まで同じcontextを使う。
+type sqlLifetime struct {
+	sqlCtx context.Context
+	cancel context.CancelFunc
+}
+
+func (l *sqlLifetime) start(parent context.Context) context.Context {
+	if l.sqlCtx == nil {
+		l.sqlCtx = parent
+		if dbType == "sqlserver" {
+			l.sqlCtx, l.cancel = context.WithTimeout(parent, sqlServerExecutionTimeout)
+		}
+	}
+	return l.sqlCtx
+}
+func (l *sqlLifetime) close() {
+	if l.cancel != nil {
+		l.cancel()
+	}
+}
+
+// ドライバが取消しを別のエラーにした場合も、判定用のcontextエラーを残す。
+// errには機密保護済みのドライバエラーまたは製品が生成したエラーだけを渡す。
+func (l *sqlLifetime) check(err error) error {
+	if l.cancel != nil {
+		if cause := l.sqlCtx.Err(); cause != nil && !errors.Is(err, cause) {
+			var connection sqlServerConnectionError
+			if err == nil || errors.As(err, &connection) {
+				return cause
+			}
+			return errors.Join(cause, err)
+		}
+	}
+	return err
+}
+
 type nyanSQLExecer interface {
 	Query(query string, args ...interface{}) (*sql.Rows, error)
 	Exec(query string, args ...interface{}) (sql.Result, error)
+	check(error) error
 }
 
-// 共有実行はトランザクションの失敗を記録する前にドライバエラーを変換する。
-// 単一SQLと通常の複数SQLでは同じ変換をDBまたはTxの直後で行う。
-type directSQLExecer struct{ nyanSQLExecer }
-
-func (e directSQLExecer) Query(query string, args ...interface{}) (*sql.Rows, error) {
-	return sqlDriverResult(e.nyanSQLExecer.Query(query, args...))
+type contextSQLExecer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func (e directSQLExecer) Exec(query string, args ...interface{}) (sql.Result, error) {
-	return sqlDriverResult(e.nyanSQLExecer.Exec(query, args...))
+// 共有JS以外の単一SQLはDBで自動コミットし、複数SQLだけがTxを持つ。
+type directSQLExecer struct {
+	sqlLifetime
+	parent context.Context
+	target contextSQLExecer
 }
 
-func apiSQLExecer(tx *sql.Tx, execution *sqlExecution) nyanSQLExecer {
+// 従来contextを持たなかった入口では、既存4DBの期限・取消しの仕様を保つ。
+func sqlServerRequestParent(parent context.Context) context.Context {
+	if dbType == "sqlserver" {
+		return parent
+	}
+	return context.Background()
+}
+func newDirectSQLExecer(parent context.Context) *directSQLExecer {
+	return &directSQLExecer{parent: sqlServerRequestParent(parent), target: db}
+}
+func (e *directSQLExecer) begin() (*sql.Tx, error) {
+	ctx := e.start(e.parent)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, e.check(sqlDriverError(err))
+	}
+	e.target = tx
+	return tx, nil
+}
+func (e *directSQLExecer) commit(tx *sql.Tx) error {
+	if err := e.check(nil); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return e.check(sqlDriverError(err))
+	}
+	return nil
+}
+func (e *directSQLExecer) Query(query string, args ...interface{}) (*sql.Rows, error) {
+	ctx := e.start(e.parent)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := e.target.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, e.check(sqlDriverError(err))
+	}
+	return rows, nil
+}
+func (e *directSQLExecer) Exec(query string, args ...interface{}) (sql.Result, error) {
+	ctx := e.start(e.parent)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res, err := e.target.ExecContext(ctx, query, args...)
+	return res, e.check(sqlDriverError(err))
+}
+func apiSQLExecer(direct *directSQLExecer, execution *sqlExecution) nyanSQLExecer {
 	if execution != nil {
 		return execution
 	}
-	if tx != nil {
-		return directSQLExecer{tx}
+	return direct
+}
+
+// SQLの取消しだけはGoの原因をVMの例外にも残す。任意のドライバエラーをJSオブジェクトへ渡さない。
+type sqlJSCancellation struct {
+	cause  error
+	prefix string
+}
+
+func (e *sqlJSCancellation) String() string { return e.prefix + e.cause.Error() }
+
+// 自分で生成した取消しだけをGoのエラーへ戻す。業務例外のオブジェクトをログへ引き渡さない。
+func scriptRunError(stage string, err error) error {
+	if ex, ok := err.(*goja.Exception); ok && dbType == "sqlserver" {
+		if v := ex.Value(); v != nil && v.ExportType() == reflect.TypeFor[*sqlJSCancellation]() {
+			e := v.Export().(*sqlJSCancellation)
+			return fmt.Errorf("%s: %s%w", stage, e.prefix, e.cause)
+		}
 	}
-	return directSQLExecer{db}
+	if interrupted, ok := err.(*goja.InterruptedError); ok && dbType == "sqlserver" {
+		if cause := interrupted.Unwrap(); cause == context.Canceled || cause == context.DeadlineExceeded {
+			return fmt.Errorf("%s: %w", stage, cause)
+		}
+	}
+	return fmt.Errorf("%s: %v", stage, err)
 }
 
-func nyanRunSQLHandler(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall) goja.Value {
-	return nyanRunSQLHandlerWithExecer(snapshot, vm, call, nil, nil)
+func sqlJSException(vm *goja.Runtime, prefix string, err error) goja.Value {
+	if dbType == "sqlserver" {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			if errors.Is(err, cause) {
+				return vm.ToValue(&sqlJSCancellation{cause: cause, prefix: prefix})
+			}
+		}
+	}
+	return vm.ToValue(prefix + err.Error())
 }
 
-func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall, execution *sqlExecution, allowedSQLFiles map[string]struct{}) goja.Value {
+func nyanRunSQLHandlerWithExecer(ctx context.Context, snapshot *APIConfigSnapshot, vm *goja.Runtime, call goja.FunctionCall, execution *sqlExecution, allowedSQLFiles map[string]struct{}) goja.Value {
 	if execution != nil {
 		defer func() {
 			if failure := recover(); failure != nil {
@@ -8293,23 +8417,26 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 		panic(vm.ToValue(err.Error()))
 	}
 
-	execer := apiSQLExecer(nil, execution)
+	direct := newDirectSQLExecer(ctx)
+	defer direct.close()
+	execer := apiSQLExecer(direct, execution)
 
 	// SQL の実行
 	// SELECT・RETURNING・直接OUTPUTは、それぞれのDBの判定に従う。
 	if returnsRows {
 		rows, err := execer.Query(queryStr, args...)
 		if err != nil {
-			panic(vm.ToValue(fmt.Sprintf("error executing SQL query: %v", err)))
+			panic(sqlJSException(vm, "error executing SQL query: ", err))
 		}
 		defer rows.Close()
 		jsonBytes, err := RowsToJSON(rows)
-		closeErr := sqlDriverError(rows.Close())
+		closeErr := execer.check(sqlDriverError(rows.Close()))
+		err = execer.check(err)
 		if err != nil {
-			panic(vm.ToValue(fmt.Sprintf("error converting rows to JSON: %v", err)))
+			panic(sqlJSException(vm, "error converting rows to JSON: ", err))
 		}
 		if closeErr != nil {
-			panic(vm.ToValue(fmt.Sprintf("error closing SQL rows: %v", closeErr)))
+			panic(sqlJSException(vm, "error closing SQL rows: ", closeErr))
 		}
 		// 返却する前に JSON 文字列を Go の値にパースする
 		var result interface{}
@@ -8321,11 +8448,12 @@ func nyanRunSQLHandlerWithExecer(snapshot *APIConfigSnapshot, vm *goja.Runtime, 
 		// それ以外の場合は Exec を使用して結果を取得
 		result, err := execer.Exec(queryStr, args...)
 		if err != nil {
-			panic(vm.ToValue(fmt.Sprintf("error executing SQL query: %v", err)))
+			panic(sqlJSException(vm, "error executing SQL query: ", err))
 		}
 		affected, err := sqlDriverResult(result.RowsAffected())
+		err = execer.check(err)
 		if err != nil {
-			panic(vm.ToValue(fmt.Sprintf("error retrieving rows affected: %v", err)))
+			panic(sqlJSException(vm, "error retrieving rows affected: ", err))
 		}
 		response := map[string]interface{}{
 			"rowsAffected": affected,
@@ -8403,10 +8531,10 @@ func (cfg *Config) javascriptIncludes() (string, error) {
 }
 
 func runCheckScriptWithSnapshot(snapshot *APIConfigSnapshot, apiCheckScriptPath string, params map[string]interface{}, acceptedParamsKeys []string) (bool, int, interface{}, string, error) {
-	return runCheckScriptInExecution(snapshot, apiCheckScriptPath, params, acceptedParamsKeys, nil)
+	return runCheckScriptInExecution(context.Background(), snapshot, apiCheckScriptPath, params, acceptedParamsKeys, nil)
 }
 
-func runCheckScriptInExecution(snapshot *APIConfigSnapshot, apiCheckScriptPath string, params map[string]interface{}, acceptedParamsKeys []string, execution *sqlExecution) (bool, int, interface{}, string, error) {
+func runCheckScriptInExecution(ctx context.Context, snapshot *APIConfigSnapshot, apiCheckScriptPath string, params map[string]interface{}, acceptedParamsKeys []string, execution *sqlExecution) (bool, int, interface{}, string, error) {
 	includes, err := config.javascriptIncludes()
 	if err != nil {
 		return false, 500, nil, "", err
@@ -8421,7 +8549,7 @@ func runCheckScriptInExecution(snapshot *APIConfigSnapshot, apiCheckScriptPath s
 	combinedScript.WriteString("\n")
 
 	vm := goja.New()
-	registerNyanFuncsInExecution(vm, snapshot, params, acceptedParamsKeys, execution)
+	registerNyanFuncsInExecution(ctx, vm, snapshot, params, acceptedParamsKeys, execution)
 	if execution != nil {
 		stopInterrupt := interruptScriptOnCancellation(execution.ctx, vm)
 		defer stopInterrupt()
@@ -8429,7 +8557,7 @@ func runCheckScriptInExecution(snapshot *APIConfigSnapshot, apiCheckScriptPath s
 
 	value, err := vm.RunString(combinedScript.String())
 	if err != nil {
-		return false, 500, nil, "", fmt.Errorf("check script error: %v", err)
+		return false, 500, nil, "", scriptRunError("check script error", err)
 	}
 	jsonStr, err := checkResultToJSONString(value)
 	if err != nil {
@@ -8567,8 +8695,9 @@ const sqlConnectionWaitTimeout = 30 * time.Second
 // sqlExecution belongs to a synchronous script call tree. Only its owner commits.
 // Any descendant SQL/script error makes the shared transaction rollback-only.
 type sqlExecution struct {
+	sqlLifetime
 	ctx         context.Context
-	conn        *sql.Conn
+	releaseConn func()
 	tx          *sql.Tx
 	failure     error
 	afterCommit []func()
@@ -8585,47 +8714,65 @@ func (execution *sqlExecution) begin() error {
 	if execution.failure != nil {
 		return execution.failure
 	}
-	if err := execution.ctx.Err(); err != nil {
+	ctx := execution.start(execution.ctx)
+	if err := ctx.Err(); err != nil {
 		return execution.fail(err)
 	}
 	if execution.tx != nil {
 		return nil
 	}
-	wait, cancel := context.WithTimeout(execution.ctx, sqlConnectionWaitTimeout)
+	wait, cancel := context.WithTimeout(ctx, sqlConnectionWaitTimeout)
 	conn, err := sqlDriverResult(db.Conn(wait))
 	cancel()
 	if err != nil {
-		return execution.fail(err)
+		return execution.fail(execution.check(err))
 	}
-	execution.conn = conn
-	execution.tx, err = sqlDriverResult(conn.BeginTx(execution.ctx, nil))
-	return execution.fail(err)
+	execution.releaseConn = func() { _ = conn.Close() }
+	execution.tx, err = sqlDriverResult(conn.BeginTx(ctx, nil))
+	if err == nil && dbType == "sqlserver" {
+		// JSが同期処理中でも、database/sqlの自動ROLLBACK後に専有したConnを返す。
+		// Closeは進行中のTxを待つ。コールバックはこの要求で取得したConnだけを参照する。
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() { defer close(done); _ = conn.Close() })
+		execution.releaseConn = func() {
+			if stop() {
+				_ = conn.Close()
+			} else {
+				<-done
+			}
+		}
+	}
+	return execution.fail(execution.check(err))
 }
 
 func (execution *sqlExecution) Query(query string, args ...interface{}) (*sql.Rows, error) {
 	if err := execution.begin(); err != nil {
 		return nil, err
 	}
-	rows, err := sqlDriverResult(execution.tx.QueryContext(execution.ctx, query, args...))
-	return rows, execution.fail(err)
+	rows, err := sqlDriverResult(execution.tx.QueryContext(execution.sqlCtx, query, args...))
+	if err != nil {
+		return nil, execution.fail(execution.check(err))
+	}
+	return rows, nil
 }
 
 func (execution *sqlExecution) Exec(query string, args ...interface{}) (sql.Result, error) {
 	if err := execution.begin(); err != nil {
 		return nil, err
 	}
-	result, err := sqlDriverResult(execution.tx.ExecContext(execution.ctx, query, args...))
-	return result, execution.fail(err)
+	result, err := sqlDriverResult(execution.tx.ExecContext(execution.sqlCtx, query, args...))
+	return result, execution.fail(execution.check(err))
 }
 
 func (execution *sqlExecution) close() {
+	defer execution.sqlLifetime.close()
 	if execution.tx != nil {
 		_ = execution.tx.Rollback()
 		execution.tx = nil
 	}
-	if execution.conn != nil {
-		_ = execution.conn.Close()
-		execution.conn = nil
+	if execution.releaseConn != nil {
+		execution.releaseConn()
+		execution.releaseConn = nil
 	}
 }
 
@@ -8633,12 +8780,12 @@ func (execution *sqlExecution) commit() error {
 	if execution.failure != nil {
 		return fmt.Errorf("transaction aborted by execution error: %w", execution.failure)
 	}
-	if err := execution.ctx.Err(); err != nil {
+	if err := execution.check(execution.ctx.Err()); err != nil {
 		return err
 	}
 	if execution.tx != nil {
 		if err := sqlDriverError(execution.tx.Commit()); err != nil {
-			return err
+			return execution.check(err)
 		}
 		execution.tx = nil
 	}
@@ -8714,7 +8861,12 @@ func runScriptInExecutionWithTimeout(ctx context.Context, snapshot *APIConfigSna
 		execution = &sqlExecution{ctx: ctx}
 		defer execution.close()
 	}
-	defer func() { execution.fail(resultErr) }()
+	defer func() {
+		if resultErr != nil {
+			resultErr = execution.check(resultErr)
+		}
+		execution.fail(resultErr)
+	}()
 
 	if restricted && runtimeHasCapability(runtimeConfig, "password") {
 		select {
@@ -8744,7 +8896,7 @@ func runScriptInExecutionWithTimeout(ctx context.Context, snapshot *APIConfigSna
 	vm := goja.New()
 
 	// 既存の関数群を登録
-	registerNyanFuncsInExecution(vm, snapshot, params, nil, execution)
+	registerNyanFuncsInExecution(execution.ctx, vm, snapshot, params, nil, execution)
 	var allowedSQLFiles map[string]struct{}
 	if restricted {
 		allowedSQLFiles = make(map[string]struct{}, len(runtimeConfig.SQLFiles))
@@ -8761,7 +8913,7 @@ func runScriptInExecutionWithTimeout(ctx context.Context, snapshot *APIConfigSna
 		}
 	}
 	vm.Set("nyanRunSQL", func(call goja.FunctionCall) goja.Value {
-		return nyanRunSQLHandlerWithExecer(snapshot, vm, call, execution, allowedSQLFiles)
+		return nyanRunSQLHandlerWithExecer(execution.ctx, snapshot, vm, call, execution, allowedSQLFiles)
 	})
 	if runtimeConfig.Settings == nil {
 		vm.Set("nyanRuntimeSettings", map[string]interface{}{})
@@ -8780,7 +8932,7 @@ func runScriptInExecutionWithTimeout(ctx context.Context, snapshot *APIConfigSna
 	value, err := vm.RunString(combinedScript.String())
 	if err != nil {
 		// The owner rolls back the shared transaction on execution/export failure.
-		return "", fmt.Errorf("script execution error: %v", err)
+		return "", scriptRunError("script execution error", err)
 	}
 
 	exported, err := exportScriptValue(value)
@@ -8876,16 +9028,16 @@ type apiExecutionResult struct {
 }
 
 func callNyanAPIFromVMWithSnapshot(snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}) (string, error) {
-	return callNyanAPIInExecution(snapshot, apiName, allParams, nil)
+	return callNyanAPIInExecution(context.Background(), snapshot, apiName, allParams, nil)
 }
 
-func callNyanAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}, execution *sqlExecution) (string, error) {
-	result, err := executeAPIInExecution(snapshot, apiName, allParams, execution)
+func callNyanAPIInExecution(ctx context.Context, snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}, execution *sqlExecution) (string, error) {
+	result, err := executeAPIInExecution(ctx, snapshot, apiName, allParams, execution)
 	if err != nil {
 		return "", err
 	}
 	if !result.CheckRejected && !result.CheckOnly {
-		performPushForResponseInExecution(snapshot, snapshot.Definitions[apiName], result.Params, result.Status, []byte(result.Body), execution)
+		performPushForResponseInExecution(ctx, snapshot, snapshot.Definitions[apiName], result.Params, result.Status, []byte(result.Body), execution)
 	}
 	return result.Body, nil
 }
@@ -8894,10 +9046,13 @@ func callNyanAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allPara
 // Callers decide whether to return the result or broadcast it, and whether to
 // invoke the API's own Push target.
 func executeAPIWithSnapshot(snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}) (apiExecutionResult, error) {
-	return executeAPIInExecution(snapshot, apiName, allParams, nil)
+	return executeAPIInExecution(context.Background(), snapshot, apiName, allParams, nil)
 }
 
-func executeAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}, execution *sqlExecution) (apiExecutionResult, error) {
+func executeAPIInExecution(ctx context.Context, snapshot *APIConfigSnapshot, apiName string, allParams map[string]interface{}, execution *sqlExecution) (apiExecutionResult, error) {
+	if execution == nil {
+		ctx = sqlServerRequestParent(ctx)
+	}
 	result := apiExecutionResult{}
 	if strings.TrimSpace(apiName) == "" {
 		return result, fmt.Errorf("api name is required")
@@ -8927,9 +9082,9 @@ func executeAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParam
 			logServiceError(slog.LevelWarn, "accepted_params_load_failed", err, "api", apiName)
 			acceptedKeys = []string{}
 		}
-		success, checkStatus, _, jsonStr, err := runCheckScriptInExecution(snapshot, checkScriptPath, params, acceptedKeys, execution)
+		success, checkStatus, _, jsonStr, err := runCheckScriptInExecution(ctx, snapshot, checkScriptPath, params, acceptedKeys, execution)
 		if err != nil {
-			return result, fmt.Errorf("check script error: %v", err)
+			return result, fmt.Errorf("check script error: %w", err)
 		}
 		result.Status = checkStatus
 		if !success {
@@ -8947,13 +9102,13 @@ func executeAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParam
 	}
 	switch {
 	case apiConfig.Script != "":
-		body, err := runScriptInExecution(context.Background(), snapshot, []string{apiConfig.Script}, params, APIRuntimeConfig{}, false, execution)
+		body, err := runScriptInExecution(ctx, snapshot, []string{apiConfig.Script}, params, APIRuntimeConfig{}, false, execution)
 		if err != nil {
-			return result, fmt.Errorf("failed to run API %s: %v", apiName, err)
+			return result, fmt.Errorf("failed to run API %s: %w", apiName, err)
 		}
 		result.Body = body
 	case len(apiConfig.SQL) > 0:
-		body, err := executeSQLAPIInExecution(apiName, apiConfig.SQL, params, execution)
+		body, err := executeSQLAPIInExecution(ctx, apiName, apiConfig.SQL, params, execution)
 		if err != nil {
 			return result, err
 		}
@@ -8965,11 +9120,11 @@ func executeAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParam
 	if err != nil {
 		return result, err
 	}
-	handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(snapshot, apiConfig, params, statusCode, "application/json", []byte(result.Body), execution)
+	handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(ctx, snapshot, apiConfig, params, statusCode, "application/json", []byte(result.Body), execution)
 	result.Status = outStatusCode
 	if handled {
 		if err != nil {
-			return result, fmt.Errorf("outCheck script error: %v", err)
+			return result, fmt.Errorf("outCheck script error: %w", err)
 		}
 		result.Body, result.CheckRejected = outJSON, true
 	}
@@ -8977,23 +9132,25 @@ func executeAPIInExecution(snapshot *APIConfigSnapshot, apiName string, allParam
 }
 
 func executeSQLAPI(apiName string, sqlFiles []string, params map[string]interface{}) ([]byte, error) {
-	return executeSQLAPIInExecution(apiName, sqlFiles, params, nil)
+	return executeSQLAPIInExecution(context.Background(), apiName, sqlFiles, params, nil)
 }
 
-func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[string]interface{}, execution *sqlExecution) (body []byte, err error) {
+func executeSQLAPIInExecution(ctx context.Context, apiName string, sqlFiles []string, params map[string]interface{}, execution *sqlExecution) (body []byte, err error) {
 	if execution != nil {
 		defer func() { execution.fail(err) }()
 	}
+	direct := newDirectSQLExecer(ctx)
+	defer direct.close()
 	var tx *sql.Tx
 	if execution == nil && len(sqlFiles) > 1 {
-		tx, err = sqlDriverResult(db.Begin())
+		tx, err = direct.begin()
 		if err != nil {
 			return nil, fmt.Errorf("failed to start transaction for API %s: %w", apiName, err)
 		}
 		defer tx.Rollback()
 	}
 
-	execer := apiSQLExecer(tx, execution)
+	execer := apiSQLExecer(direct, execution)
 	var lastJSON []byte
 	for _, sqlPath := range sqlFiles {
 		query, err := os.ReadFile(sqlPath)
@@ -9014,7 +9171,8 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 			}
 
 			lastJSON, err = RowsToJSON(rows)
-			closeErr := sqlDriverError(rows.Close())
+			closeErr := execer.check(sqlDriverError(rows.Close()))
+			err = execer.check(err)
 			if err != nil {
 				return nil, fmt.Errorf("failed to format SQL result for API %s: %w", apiName, err)
 			}
@@ -9027,6 +9185,7 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 				return nil, fmt.Errorf("failed to execute SQL statement for API %s: %w", apiName, err)
 			}
 			rowsAffected, err := sqlDriverResult(result.RowsAffected())
+			err = execer.check(err)
 			if err != nil {
 				return nil, fmt.Errorf("failed to get rows affected for API %s: %w", apiName, err)
 			}
@@ -9036,7 +9195,7 @@ func executeSQLAPIInExecution(apiName string, sqlFiles []string, params map[stri
 	}
 
 	if tx != nil {
-		if err := sqlDriverError(tx.Commit()); err != nil {
+		if err := direct.commit(tx); err != nil {
 			return nil, fmt.Errorf("failed to commit transaction for API %s: %w", apiName, err)
 		}
 	}
@@ -9801,7 +9960,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		return
 	}
 	if checkScriptPath != "" {
-		success, statusCode, errorObj, jsonStr, err := runCheckScriptWithSnapshot(snapshot, checkScriptPath, allParams, acceptedKeys)
+		success, statusCode, errorObj, jsonStr, err := runCheckScriptInExecution(r.Context(), snapshot, checkScriptPath, allParams, acceptedKeys, nil)
 		if err != nil {
 			respondJSONRPCError(w, rpcReq.ID, -32603, "Check script error", err.Error())
 			return
@@ -9855,16 +10014,18 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		}
 		finalBody = []byte(scriptResult)
 	} else if len(apiConfig.SQL) > 0 {
+		direct := newDirectSQLExecer(r.Context())
+		defer direct.close()
 		var tx *sql.Tx
 		if len(apiConfig.SQL) > 1 {
-			tx, err = sqlDriverResult(db.Begin())
+			tx, err = direct.begin()
 			if err != nil {
 				respondJSONRPCError(w, rpcReq.ID, -32603, "Failed to start transaction", err.Error())
 				return
 			}
 			defer tx.Rollback()
 		}
-		execer := apiSQLExecer(tx, nil)
+		execer := direct
 		var lastJSON []byte
 		for _, sqlPath := range apiConfig.SQL {
 			query, err := os.ReadFile(sqlPath)
@@ -9887,6 +10048,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 				}
 				defer rows.Close()
 				lastJSON, err = RowsToJSON(rows)
+				err = execer.check(err)
 				if err != nil {
 					respondJSONRPCError(w, rpcReq.ID, -32603, "Error formatting SQL results", err.Error())
 					return
@@ -9898,6 +10060,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 					return
 				}
 				rowsAffected, err := sqlDriverResult(result.RowsAffected())
+				err = execer.check(err)
 				if err != nil {
 					respondJSONRPCError(w, rpcReq.ID, -32603, "Error retrieving rows affected", err.Error())
 					return
@@ -9907,11 +10070,12 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 			}
 		}
 		if tx != nil {
-			if err := sqlDriverError(tx.Commit()); err != nil {
+			if err := direct.commit(tx); err != nil {
 				respondJSONRPCError(w, rpcReq.ID, -32603, "Failed to commit transaction", err.Error())
 				return
 			}
 		}
+		direct.close()
 		if string(lastJSON) == "null" {
 			lastJSON = []byte("[]")
 		}
@@ -9935,7 +10099,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 		respondJSONRPCError(w, rpcReq.ID, -32603, "Invalid API response status", err.Error())
 		return
 	}
-	handled, outStatusCode, outJSON, err := runOutCheckScriptWithSnapshot(snapshot, apiConfig, allParams, statusCode, "application/json", finalBody)
+	handled, outStatusCode, outJSON, err := runOutCheckScriptInExecution(r.Context(), snapshot, apiConfig, allParams, statusCode, "application/json", finalBody, nil)
 	if handled {
 		if err != nil {
 			respondJSONRPCError(w, rpcReq.ID, -32603, "outCheck script error", err.Error())
@@ -9947,7 +10111,7 @@ func handleJSONRPCWithSnapshot(snapshot *APIConfigSnapshot, w http.ResponseWrite
 	statusCode = outStatusCode
 
 	// 6) Push処理（必要な場合）
-	performPushForResponse(snapshot, apiConfig, allParams, statusCode, finalBody)
+	performPushForResponseContext(r.Context(), snapshot, apiConfig, allParams, statusCode, finalBody)
 
 	// 7) 最終レスポンスの返却
 	delete(finalResult, "status")
@@ -10001,12 +10165,12 @@ func responseAllowsPush(statusCode int, body []byte) bool {
 	return true
 }
 
-func performPushForResponseInExecution(snapshot *APIConfigSnapshot, apiConfig APIConfig, params map[string]interface{}, statusCode int, body []byte, execution *sqlExecution) {
+func performPushForResponseInExecution(ctx context.Context, snapshot *APIConfigSnapshot, apiConfig APIConfig, params map[string]interface{}, statusCode int, body []byte, execution *sqlExecution) {
 	if apiConfig.Push == "" || !responseAllowsPush(statusCode, body) {
 		return
 	}
 	if execution == nil {
-		performPush(snapshot, apiConfig, params)
+		performPushContext(ctx, snapshot, apiConfig, params)
 		return
 	}
 	encoded, err := json.Marshal(params)
@@ -10018,16 +10182,23 @@ func performPushForResponseInExecution(snapshot *APIConfigSnapshot, apiConfig AP
 	if err := json.Unmarshal(encoded, &captured); err != nil {
 		return
 	}
-	execution.afterCommit = append(execution.afterCommit, func() { performPush(snapshot, apiConfig, captured) })
+	execution.afterCommit = append(execution.afterCommit, func() { performPushContext(ctx, snapshot, apiConfig, captured) })
 }
 
 func performPushForResponse(snapshot *APIConfigSnapshot, apiConfig APIConfig, allParams map[string]interface{}, statusCode int, body []byte) {
+	performPushForResponseContext(context.Background(), snapshot, apiConfig, allParams, statusCode, body)
+}
+
+func performPushForResponseContext(ctx context.Context, snapshot *APIConfigSnapshot, apiConfig APIConfig, allParams map[string]interface{}, statusCode int, body []byte) {
 	if apiConfig.Push != "" && responseAllowsPush(statusCode, body) {
-		performPush(snapshot, apiConfig, allParams)
+		performPushContext(ctx, snapshot, apiConfig, allParams)
 	}
 }
 
 func performPush(snapshot *APIConfigSnapshot, apiConfig APIConfig, allParams map[string]interface{}) {
+	performPushContext(context.Background(), snapshot, apiConfig, allParams)
+}
+func performPushContext(ctx context.Context, snapshot *APIConfigSnapshot, apiConfig APIConfig, allParams map[string]interface{}) {
 	if apiConfig.Push == "" {
 		return
 	}
@@ -10058,7 +10229,7 @@ func performPush(snapshot *APIConfigSnapshot, apiConfig APIConfig, allParams map
 	if params == nil {
 		params = make(map[string]interface{})
 	}
-	result, err := executeAPIWithSnapshot(snapshot, apiConfig.Push, params)
+	result, err := executeAPIInExecution(ctx, snapshot, apiConfig.Push, params, nil)
 	if err != nil {
 		logServiceError(slog.LevelError, "push_api_failed", err, "api", apiConfig.Push)
 		return
@@ -10100,10 +10271,10 @@ func saveBase64ToFileWithSnapshot(snapshot *APIConfigSnapshot, destPath, b64 str
 }
 
 func registerNyanFuncs(vm *goja.Runtime, snapshot *APIConfigSnapshot, params map[string]interface{}, acceptedParamsKeys []string) {
-	registerNyanFuncsInExecution(vm, snapshot, params, acceptedParamsKeys, nil)
+	registerNyanFuncsInExecution(context.Background(), vm, snapshot, params, acceptedParamsKeys, nil)
 }
 
-func registerNyanFuncsInExecution(vm *goja.Runtime, snapshot *APIConfigSnapshot, params map[string]interface{}, acceptedParamsKeys []string, execution *sqlExecution) {
+func registerNyanFuncsInExecution(ctx context.Context, vm *goja.Runtime, snapshot *APIConfigSnapshot, params map[string]interface{}, acceptedParamsKeys []string, execution *sqlExecution) {
 	writerRoot := ""
 	if snapshot != nil {
 		writerRoot = snapshot.RootPath
@@ -10248,10 +10419,7 @@ func registerNyanFuncsInExecution(vm *goja.Runtime, snapshot *APIConfigSnapshot,
 		return nyanHostExecWrapper(vm, call)
 	})
 	vm.Set("nyanRunSQL", func(call goja.FunctionCall) goja.Value {
-		if execution != nil {
-			return nyanRunSQLHandlerWithExecer(snapshot, vm, call, execution, nil)
-		}
-		return nyanRunSQLHandler(snapshot, vm, call)
+		return nyanRunSQLHandlerWithExecer(ctx, snapshot, vm, call, execution, nil)
 	})
 	vm.Set("nyanGetFile", nyanGetFile(vm, snapshot))
 	vm.Set("nyanCallMe", func(call goja.FunctionCall) goja.Value {
@@ -10291,12 +10459,12 @@ func registerNyanFuncsInExecution(vm *goja.Runtime, snapshot *APIConfigSnapshot,
 		// separately and cannot be replaced by a nyanCallMe argument.
 		params["nyan_request"] = requestContext
 
-		result, err := callNyanAPIInExecution(snapshot, apiName, params, execution)
+		result, err := callNyanAPIInExecution(ctx, snapshot, apiName, params, execution)
 		if err != nil {
 			if execution != nil {
 				execution.fail(err)
 			}
-			panic(vm.ToValue(err.Error()))
+			panic(sqlJSException(vm, "", err))
 		}
 		var parsed interface{}
 		if err := json.Unmarshal([]byte(result), &parsed); err == nil {
