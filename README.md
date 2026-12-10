@@ -349,6 +349,8 @@ if (!validPreciseValues(id, amount)) throw new Error("精密数値の入力が�
 nyanRunSQL("./sql/sqlserver/precise_values.sql", {id, amount});
 ```
 
+MCPでは文字列の入力スキーマと対象APIの `paramCheck` を組み合わせます。`nyanCallMe()` は呼出し先のチェックを利用します。低水準の内部SQL関数を直接使う場合は呼出し側で値を検証してください。引用符のないJSON数値は精度保証の対象外です。一度丸められた値を文字列に変換しても、失われた桁は戻りません。
+
 ### SQL結果の上限と共通JSの読込設定
 
 次は既存の`config.json`へ追加する項目の例です。SQL結果の上限を10万行・32MiBに引き上げ、共通JSのソースを再起動まで保持します。

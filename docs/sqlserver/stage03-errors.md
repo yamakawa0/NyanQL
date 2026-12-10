@@ -1,6 +1,6 @@
 # 段階03　SQL Server実行時のエラー情報保護（R03-01）
 
-**R03のSQL実行時エラー情報保護を実装・ChatGPTレビュー待ち。** 2026年12月10日、`feature/sqlserver` のHEAD・追跡先 `origin/feature/sqlserver` が `b806e27f2d7a3f07204cc3676bd5ca2cba9e5bf5` で一致し、作業ツリーに変更がない状態から開始した。
+**R03-01（P1）は `8de78aa` で修正完了。ChatGPTレビュー済み・受理。追加の修正要求はなく、R03全体の合格判定は行っていない。** 2026年12月10日、`feature/sqlserver` のHEAD・追跡先 `origin/feature/sqlserver` が `b806e27f2d7a3f07204cc3676bd5ca2cba9e5bf5` で一致し、作業ツリーに変更がない状態から開始した。
 
 ## 指摘と再現
 
@@ -53,4 +53,4 @@ Go 1.27.4、Xcode 13.3、macOS arm64、CGO有効、Go Modules読み取り専用�
 
 ## 未実施と残件
 
-実SQL Serverへの接続、実データでの切り捨て・制約違反、VPS・SSH、既存4DBすべてを揃えた実接続回帰、Windows・Linuxのビルドは実施していない。依存関係、接続設定、入力例、JSON契約は変更していない。[精密数値入力例の7経路検証](stage03-types.md#r06-precise-input-routes)はChatGPTレビュー済み・受理。製品全体の入力保証範囲はドキュメント作成者への確認待ち。SQL実行全体の期限・キャンセルは今回の対象外。R03・R06・R07・段階03・T09〜T13・T01〜T14全体の合格判定は行っていない。
+実SQL Serverへの接続、実データでの切り捨て・制約違反、VPS・SSH、既存4DBすべてを揃えた実接続回帰、Windows・Linuxのビルドは実施していない。依存関係、接続設定、入力例、JSON契約は変更していない。[精密数値入力例の7経路検証](stage03-types.md#r06-precise-input-routes)はChatGPTレビュー済み・受理。2026年12月10日共有の[作成者が了承した入力方針](stage03-types.md#precise-input-contract)では、API・呼出し元で検証し、全入口での一律強制は行わない。SQL実行全体の期限・キャンセルは今回の対象外。R03・R06・R07・段階03・T09〜T13・T01〜T14全体の合格判定は行っていない。

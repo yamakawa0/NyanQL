@@ -9,9 +9,9 @@
 
 **段階02は合格済み。段階03のR04実装（`ff6c90b`）とR01・R02・R03の接続部分（`31af687`）は、ChatGPTレビュー済み・受理。** [R05の結果行判定とT05・T06の試験](stage03-output.md)は、`5691eb9` の実装と `18043e9` のP2修正を合わせ、**今回のR05実装範囲がChatGPTレビュー済み・受理**。R06の型観測・入力精度調査・仕様案（`b729c45`）はChatGPTレビュー済み・受理。
 
-**R06の[型別JSON出力変換](stage03-types.md)（`699fdb8`）、[P2-01修正](stage03-types.md#r06-p2-01)（`4f6121c`）、[同梱する精密数値入力例の7経路検証と保証範囲の記録](stage03-types.md#r06-precise-input-routes)（`b806e27`）はChatGPTレビュー済み・受理。** 製品全体の入力保証範囲は作成者への確認待ち。
+**R06の[型別JSON出力変換](stage03-types.md)（`699fdb8`）、[P2-01修正](stage03-types.md#r06-p2-01)（`4f6121c`）、[同梱する精密数値入力例の7経路検証と保証範囲の記録](stage03-types.md#r06-precise-input-routes)（`b806e27`）はChatGPTレビュー済み・受理。** 2026年12月10日共有の作成者回答を受け、APIまたは呼出し元が十進文字列を検証する範囲で段階03のR06を受理した。
 
-**R03のSQL実行時エラー情報保護を実装・ChatGPTレビュー待ち。** [R03-01の経路別再現と修正結果](stage03-errors.md)。[本体の接続設定・試験結果](stage03-connection.md) ／ [R04の変換・境界試験](stage03-r04.md) ／ [段階02の実測結果](stage02-results.md)
+**R03-01のSQL実行時エラー情報保護（`8de78aa`）はChatGPTレビュー済み・受理。** [R03-01の経路別再現と修正結果](stage03-errors.md)。[本体の接続設定・試験結果](stage03-connection.md) ／ [R04の変換・境界試験](stage03-r04.md) ／ [段階02の実測結果](stage02-results.md)
 
 ## 段階01から引き継ぐ基準
 
@@ -63,6 +63,6 @@ SQL Serverには列型に応じた変換を追加し、共通のJSON生成処理
 
 ## 残っている設計事項と作業
 
-- **型別JSON**　[6群54列の観測](stage03-types-observations.md)と段階02の結果を基に出力契約を採用した。[配布READMEの型表・同梱API例](../../README.md#sqlserver-json)では、入力の文字列検証をAPI単位で設定する。全入口で強制する方法・保証範囲はドキュメント作成者への確認事項。R06全体、T09〜T13全体は合格扱いにしていない。
+- **型別JSON**　[6群54列の観測](stage03-types-observations.md)と段階02の結果を基に出力契約を採用した。[配布READMEの型表・同梱API例](../../README.md#sqlserver-json)では、入力の文字列検証をAPI単位で設定する。[確定した入力方針](stage03-types.md#precise-input-contract)に従い、全入口での一律強制は行わない。実SQL ServerによるT09の精密入出力総合試験、T10〜T13等の未実施項目は残る。
 - **接続設定**　SQL Server認証、TCP固定ポート、パスワード環境変数、追加CA、証明書検証とプールの契約は[今回の接続実装](stage03-connection.md)で確定した。
-- **後続作業**　入力精度の保証範囲、SQL実行全体の期限、配布環境と既存4DBすべてでの実接続回帰を扱う。R03全体、T04全体、T01〜T14全体の合格判定はまだ行わない。
+- **後続作業**　SQL実行全体の期限、配布環境と既存4DBすべてでの実接続回帰を扱う。R03全体、T04全体、T01〜T14全体の合格判定はまだ行わない。
