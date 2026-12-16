@@ -6693,14 +6693,8 @@ func prepareQueryWithParams(query string, params map[string]interface{}) (string
 			break
 		}
 		paramName := strings.TrimSpace(query[start+2 : commentEnd])
-		if paramName == "" || strings.ContainsAny(paramName, "*/") || strings.HasPrefix(strings.ToUpper(paramName), "IF ") || strings.EqualFold(paramName, "END") || strings.EqualFold(paramName, "BEGIN") {
-			builder.WriteString(query[i : commentEnd+2])
-			i = commentEnd + 2
-			continue
-		}
-
-		defaultStart, defaultEnd := findPlaceholderDefault(query, commentEnd+2)
-		if defaultEnd == -1 || !isSQLPlaceholderLiteral(query[defaultStart:defaultEnd]) {
+		defaultEnd := sqlParameterDefaultEnd(query, paramName, commentEnd+2)
+		if defaultEnd == -1 {
 			builder.WriteString(query[i : commentEnd+2])
 			i = commentEnd + 2
 			continue
@@ -6755,6 +6749,18 @@ func prepareQueryWithParams(query string, params map[string]interface{}) (string
 		return "", nil, fmt.Errorf("SQL Serverのパラメータ数が上限%d件を超えています（必要%d件）", sqlServerParameterLimit, required)
 	}
 	return builder.String(), args, nil
+}
+
+// バインドと静的スキーマで同じ2Wayパラメータを認識する。対象外のコメントは -1。
+func sqlParameterDefaultEnd(source, name string, afterComment int) int {
+	if name == "" || strings.ContainsAny(name, "*/") || strings.HasPrefix(strings.ToUpper(name), "IF ") || strings.EqualFold(name, "END") || strings.EqualFold(name, "BEGIN") {
+		return -1
+	}
+	start, end := findPlaceholderDefault(source, afterComment)
+	if end == -1 || !isSQLPlaceholderLiteral(source[start:end]) {
+		return -1
+	}
+	return end
 }
 
 // 条件処理済みのSQLをバインドしてから、実際にドライバへ渡す文を判定する。
@@ -7485,7 +7491,7 @@ func generateSQLOutputSchemaFromSources(sources []string) map[string]interface{}
 
 func generateSQLOutputSchemaFromSource(source string) map[string]interface{} {
 	if dbType == "sqlserver" {
-		result, err := tsql.Analyze(source)
+		result, err := tsql.AnalyzeTemplate(source, sqlParameterDefaultEnd)
 		if err != nil || result.Dynamic {
 			return sqlResponseOutputSchema(map[string]interface{}{})
 		}

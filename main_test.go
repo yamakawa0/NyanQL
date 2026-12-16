@@ -21312,3 +21312,135 @@ func TestR03DisconnectFixedDriver(t *testing.T) {
 		}
 	})
 }
+
+func TestR08SQLServerSchemaParameters(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	params := map[string]any{"v": "abc"}
+	arg := []any{"abc"}
+	for _, tc := range []struct {
+		name, source, query string
+		args                []any
+		columns             []string
+	}{
+		{"A", `SELECT /*v*/"sample";`, "SELECT @p1;", arg, nil},
+		{"B", `SELECT /*v*/"other";`, "SELECT @p1;", arg, nil},
+		{"C", `SELECT /*v*/'sample';`, "SELECT @p1;", arg, nil},
+		{"D", `SELECT /*v*/"sample" AS actual;`, "SELECT @p1 AS actual;", arg, []string{"actual"}},
+		{"E", `SELECT "sample" FROM (SELECT 1 AS "sample") AS t;`, `SELECT "sample" FROM (SELECT 1 AS "sample") AS t;`, nil, []string{"sample"}},
+		{"true", "SELECT /*v*/true;", "SELECT @p1;", arg, nil},
+		{"false", "SELECT /*v*/false;", "SELECT @p1;", arg, nil},
+		{"配列形式のテスト値", "SELECT /*v*/[1,2];", "SELECT @p1;", arg, nil},
+		{"識別子と入れ子コメント", `SELECT "a""/*v*/b", [x]]y], '/*v*/true' AS s /* outer /*v*/"test" */;`, `SELECT "a""/*v*/b", [x]]y], '/*v*/true' AS s /* outer /*v*/"test" */;`, nil, []string{`a"/*v*/b`, "x]y", "s"}},
+		{"一部の列だけ不明", `SELECT t.id, /*v*/"test" FROM t;`, "SELECT t.id, @p1 FROM t;", arg, nil},
+		{"CTEと別名", `WITH c AS (SELECT /*v*/"test" AS n) SELECT c.n AS [actual] FROM c;`, "WITH c AS (SELECT @p1 AS n) SELECT c.n AS [actual] FROM c;", arg, []string{"actual"}},
+		{"直接OUTPUT", `DELETE FROM t OUTPUT deleted.id, /*v*/"test";`, "DELETE FROM t OUTPUT deleted.id, @p1;", arg, nil},
+		{"直接OUTPUTの別名", `DELETE FROM t OUTPUT deleted.id, /*v*/true AS actual;`, "DELETE FROM t OUTPUT deleted.id, @p1 AS actual;", arg, []string{"id", "actual"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, args, rows, err := prepareSQLExecution(tc.source, params)
+			if err != nil || !rows || q != tc.query || !reflect.DeepEqual(args, tc.args) {
+				t.Fatalf("実行SQL=%q 引数=%#v Query=%t err=%v", q, args, rows, err)
+			}
+			got := generateSQLOutputSchemaFromSource(tc.source)
+			if !reflect.DeepEqual(got, sqlResultSetOutputSchema(tc.columns, tc.columns != nil)) {
+				t.Errorf("期待列=%v 公開スキーマ=%v", tc.columns, got)
+			}
+		})
+	}
+}
+
+func TestR08SQLServerConditionalSchema(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	for _, tc := range []struct {
+		source string
+		want   map[string]any
+	}{
+		{`SELECT id /*BEGIN*//*IF flag != null*/, /*v*/"test" AS n /*END*//*END*/ FROM t`, sqlResultSetOutputSchema(nil, false)},
+		{`UPDATE t SET n=/*v*/"test" /*IF flag != null*/ OUTPUT inserted.n /*END*/`, sqlResponseOutputSchema(map[string]any{})},
+		{`UPDATE t SET n=/*v*/"test" OUTPUT inserted.n INTO #saved`, sqlMutationOutputSchema()},
+	} {
+		if got := generateSQLOutputSchemaFromSource(tc.source); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("条件・OUTPUTのスキーマ %q: %v", tc.source, got)
+		}
+	}
+	// 全分岐を合算すると上限を超える。静的解析は条件を保存し、実行上限を課さない。
+	condition := " /*IF flag != null*/ AND v IN (" + strings.Repeat("/*v*/1,", sqlServerParameterLimit-1) + "/*v*/1) /*END*/"
+	source := "SELECT /*v*/true AS actual FROM t WHERE 1=1" + condition
+	if got := generateSQLOutputSchemaFromSource(source); !reflect.DeepEqual(got, sqlResultSetOutputSchema([]string{"actual"}, true)) {
+		t.Fatalf("条件内の引数数で列名を失いました: %v", got)
+	}
+	for _, active := range []bool{false, true} {
+		p := map[string]any{"v": "abc"}
+		if active {
+			p["flag"] = true
+		}
+		q, args, rows, err := prepareSQLExecution(processConditionals(source, p), p)
+		if active {
+			if err == nil || q != "" || len(args) != 0 {
+				t.Fatal("実行時の上限超過を拒否できません")
+			}
+		} else if err != nil || !rows || !reflect.DeepEqual(args, []any{"abc"}) {
+			t.Fatalf("条件除外後の実行SQL=%q 引数=%v err=%v", q, args, err)
+		}
+	}
+}
+
+func TestR08PublishedOutputSchema(t *testing.T) {
+	// 「計測列」はこのドライバが与える名前。SQL Serverでの無名式の列名はT12で観測する。
+	c := &r06Connector{columns: []string{"計測列"}, meta: []r06Meta{{name: "NVARCHAR"}}, row: []driver.Value{"abc"}}
+	pool := sql.OpenDB(c)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = oldDB, oldType; pool.Close() })
+	dir := t.TempDir()
+	first, last := filepath.Join(dir, "first.sql"), filepath.Join(dir, "last.sql")
+	writeTestFile(t, first, "SELECT 1 AS first;")
+	writeTestFile(t, last, `SELECT /*v*/"sample";`)
+	api := APIConfig{SQL: []string{first, last}}
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": api}, filepath.Join(dir, "api.json"), [32]byte{})
+	detail := httptest.NewRecorder()
+	handleNyanDetailWithSnapshot(snapshot, detail, httptest.NewRequest("GET", "/nyan/op", nil))
+	if detail.Code != http.StatusOK {
+		t.Fatalf("API詳細=%d %s", detail.Code, detail.Body.String())
+	}
+	detailSchema := decodeTestJSONObject(t, detail.Body.Bytes())["outputSchema"].(map[string]any)
+	server := APIConfig{Tools: []MCPToolConfig{{API: "op"}}}
+	list := performTestMCPRequest(t, snapshot, server, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, "")
+	if list.Code != http.StatusOK {
+		t.Fatalf("MCP tools/list=%d %s", list.Code, list.Body.String())
+	}
+	tool := decodeTestJSONObject(t, list.Body.Bytes())["result"].(map[string]any)["tools"].([]any)[0].(map[string]any)
+	toolSchema := tool["outputSchema"].(map[string]any)
+	if !reflect.DeepEqual(detailSchema, toolSchema) {
+		t.Fatal("API詳細とMCPツール定義が不一致")
+	}
+	call := performTestMCPRequest(t, snapshot, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"op","arguments":{"v":"abc"}}}`, "")
+	if call.Code != http.StatusOK {
+		t.Fatalf("MCP tools/call=%d %s", call.Code, call.Body.String())
+	}
+	result := decodeTestJSONObject(t, call.Body.Bytes())["result"].(map[string]any)
+	body := result["structuredContent"]
+	want := map[string]any{"success": true, "status": float64(200), "result": []any{map[string]any{"計測列": "abc"}}}
+	if !reflect.DeepEqual(body, want) || c.calls != 2 || c.execCalls != 0 || c.query != "SELECT @p1;" || !reflect.DeepEqual(c.args, []driver.NamedValue{{Ordinal: 1, Value: "abc"}}) {
+		t.Fatalf("応答=%v Query=%d Exec=%d SQL=%q 引数=%v", result, c.calls, c.execCalls, c.query, c.args)
+	}
+	if err := validateJSONSchemaValue(toolSchema, body); err != nil {
+		t.Errorf("公開スキーマと計測結果が不一致: %v", err)
+	}
+	// 列名だけを未確定にし、SQL応答と行配列の制約は公開する。
+	if err := validateJSONSchemaValue(detailSchema, map[string]any{"success": true, "status": float64(200), "result": "abc"}); err == nil {
+		t.Error("行配列でない結果を公開スキーマが許容しました")
+	}
+
+	out := filepath.Join(dir, "out.js")
+	writeTestFile(t, out, `const nyanOutputSchema = {type:"object", title:"explicit"};`)
+	api.OutCheck = out
+	resolved, err := resolveAPISchema(api)
+	if err != nil || resolved.OutputSource != schemaSourceOutCheck || resolved.Output["title"] != "explicit" {
+		t.Fatalf("明示スキーマが優先されません: %v %v", resolved, err)
+	}
+}

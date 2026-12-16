@@ -29,7 +29,7 @@ func nameByte(c byte) bool {
 }
 
 // 括弧式は一つのトークンにまとめる。区切りと2Wayディレクティブは引用・コメントの外だけで解釈する。
-func tokenize(s string) ([]token, error) {
+func tokenize(s string, parameterEnd func(string, string, int) int) ([]token, error) {
 	var tokens []token
 	depth, conditional, start := 0, 0, 0
 	groupConditional := false
@@ -70,6 +70,14 @@ func tokenize(s string) ([]token, error) {
 				}
 			} else if strings.EqualFold(body, "END") && conditional > 0 {
 				conditional--
+			} else if parameterEnd != nil {
+				if end := parameterEnd(s, body, i); end > i {
+					// 実行時と同じ変数式として解析する。条件・実値・引数数は評価しない。
+					if depth == 0 {
+						tokens = append(tokens, token{"@P1", "@p1", conditional > 0})
+					}
+					i = end
+				}
 			}
 			continue
 		case c == '(':
@@ -272,7 +280,13 @@ func (s stream) output(i int, r *Result) (int, error) {
 
 // Analyze は対応する主文とOUTPUTの位置を確認する。文法全体の妥当性はSQL Serverが検証する。
 func Analyze(source string) (Result, error) {
-	ts, err := tokenize(source)
+	return AnalyzeTemplate(source, nil)
+}
+
+// AnalyzeTemplate は未展開のSQLを解析する。parameterEnd はSQL、コメント名、コメント直後の
+// 位置を受け取り、バインド対象ならテスト値の終了位置、対象外なら -1 を返す。
+func AnalyzeTemplate(source string, parameterEnd func(string, string, int) int) (Result, error) {
+	ts, err := tokenize(source, parameterEnd)
 	var s stream = ts
 	var r Result
 	if err != nil {

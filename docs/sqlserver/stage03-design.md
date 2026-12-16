@@ -2,6 +2,8 @@
 
 2026年12月17日。開発指示書 v1.0 第7節・R08（6ページ）を、段階01の基準 `f92cf355f44ee687e35422d23a89cde369c69414` と製品ソース `850e047c06610fc6223516d3e83ec0b936300a6e` で比較した。指示書の例は[12月3日の作成者回答](clarifications-2026-12-03.md)と[12月10日確定の入力契約](stage03-types.md#precise-input-contract)を優先する。
 
+**`4193774` の設計調査・文書整備はChatGPTレビュー済み・受理。** R08-01・02・04は変更不要。R08-03の評価Cを受けたP2修正は[再レビュー待ち](#r08-03-fix)。下表は発見時の評価である。
+
 | 要件 | 評価 | 判定を支える事実 |
 | --- | --- | --- |
 | R08-01 製品と接続方式 | B | 公開設定で製品を選び、接続方法は `connectDB` 内で選ぶ。既存4DBでは登録名を内部の製品識別にも使う。現在の1プロセス・1製品では区別できる。 |
@@ -38,7 +40,7 @@ Aは現行構造で充足、Bは充足し将来の変更時に留意、CはSQL S
 5. SQL Serverだけ `sqlServerParameterLimit` と展開後の合計を比較する。超過時は必要数を数え終えて空のSQL・nil引数・エラーを返し、当該Query／Exec前に停止する。固定ドライバの通常SQLは本文・型宣言に2枠使う。実DBのQuery／Execはいずれも利用者引数2,098まで成功、2,099〜2,101で8003だった。[境界実測と経路試験](stage03-r04.md)
 6. 入力スキーマは実値取得と別に `generateSQLInputSchemaFromSources` → `collectSQLInputParameterInferences` が全SQLファイルから名前・既定値・配列の位置・条件付きパラメータを収集し、`inferSQLSchemaDefault` が形と型を推定する。作成者回答のIN記法・既存の必須判定を引き継ぐ。自動生成されたスキーマを全入口が強制する契約はない。[入力精度と検証経路](stage03-types.md)
 
-`TestSQLServerParameterConversion`、`TestSQLServerParameterBoundary`、`TestSQLServerParameterLimitAcrossRoutes`、`TestR04ExistingDialects` がバインド結果と既存4DBを検査する。将来別の記号が必要な場合の変更点は `nextPlaceholder` とそのDB固有の上限判定。配布[README](../../README.md)の2Way SQL説明には「PostgreSQLは `$1`、その他は `?`」に相当する旧4DB時点の記述が残る。現状説明の更新候補は「SQL Serverは `@p1`、PostgreSQLは `$1`、MySQL・SQLite・DuckDBは `?`」。利用者のSQL記法の変更は不要である。
+`TestSQLServerParameterConversion`、`TestSQLServerParameterBoundary`、`TestSQLServerParameterLimitAcrossRoutes`、`TestR04ExistingDialects` がバインド結果と既存4DBを検査する。将来別の記号が必要な場合の変更点は `nextPlaceholder` とそのDB固有の上限判定。設計調査時に残っていた旧4DB時点の記号説明は、P2修正と併せて[配布README](../../README.md)の「パラメータ置換」で訂正した。利用者のSQL記法の変更は不要である。
 
 ## R08-03　実行・応答・トランザクション
 
@@ -81,9 +83,50 @@ R08の共有判定とT12の「出力スキーマと実出力が一致する」�
 
 原因は `generateSQLOutputSchemaFromSource` が元SQLを直接 `tsql.Analyze` に渡す点にある。字句解析が `/*v*/` をコメントとして飛ばし、二重引用の既定値を識別子として `Result.Columns` に渡す。`sqlResultSetOutputSchema` がその名前を `required` とし `additionalProperties:false` を設定する。一方、実行経路は2Way規則に従ってコメントと既定値を一緒に置換してから解析する。条件によって列が不明なため許容しているスキーマとは異なり、ここでは誤った列名を確定している。
 
-**最小修正案（未実装）**　SQL Serverの静的射影の判定で既存の2Wayの名前・既定値の認識を再利用し、対象部分を列名の分からない式として扱う。明確なAS別名は採用し、判定できない場合は既存の列名を限定しないスキーマに落とす。通常の引用識別子、文字列・コメント、条件・配列の構造を保存する。空のparamsで全条件を評価する方法は、実行可能な分岐を消す。製品修正はこのSQL Server分岐に限定できる。
+**発見時に提出した最小修正案**　SQL Serverの静的射影の判定で既存の2Wayの名前・既定値の認識を再利用し、対象部分を列名の分からない式として扱う。明確なAS別名は採用し、判定できない場合は既存の列名を限定しないスキーマに落とす。通常の引用識別子、文字列・コメント、条件・配列の構造を保存する。空のparamsで全条件を評価する方法は、実行可能な分岐を消す。製品修正はこのSQL Server分岐に限定できる。
 
-**修正後に必要な証跡**　既存の `main_test.go` で上表、引用符を含む識別子、条件分岐、直接OUTPUTの投影を比較する。API詳細とMCPの自動スキーマを代表的な実行結果に照合し、4DBの既存スキーマ・応答とR05のCTE・OUTPUT・識別子試験を回帰する。段階04のT12では候補配布物と実DBの列を照合する。既に受理されたR05のOFFSET・THROW修正の判定は維持する。
+**発見時に挙げた回帰条件**　既存の `main_test.go` で上表、引用符を含む識別子、条件分岐、直接OUTPUTの投影を比較する。API詳細とMCPの自動スキーマを代表的な実行結果に照合し、4DBの既存スキーマ・応答とR05のCTE・OUTPUT・識別子試験を回帰する。段階04のT12では候補配布物と実DBの列を照合する。既に受理されたR05のOFFSET・THROW修正の判定は維持する。
+
+<a id="r08-03-fix"></a>
+### R08-03（P2）の修正と回帰結果
+
+**R08-03のP2修正完了・ChatGPT再レビュー待ち。** 2026年12月17日の修正開始時、`feature/sqlserver` のHEADと追跡先は `4193774c44e2ed4988108c720333b2538bcf9bd9` で一致し、作業ツリーはクリーンだった。[本体試験](../../main_test.go)に先に回帰試験を追加し、上記の発見時の診断を自動試験でも再現した。
+
+[main.go](../../main.go) の `sqlParameterDefaultEnd` に、バインド時のコメント名・テスト値の認識条件をそのまま取り出した。SQL Serverの静的解析では [tsql.AnalyzeTemplate](../../internal/tsql/result.go) が引用・コメント・IF／BEGIN／ENDを識別し、通常のブロックコメントにだけこの認識処理を適用する。バインド対象はテスト値の末尾まで読み飛ばし、1個の変数式として解析する。`Result.Columns` は変数式単独なら列名不明、明示AS別名があればその名前を返す。条件評価、配列展開、引数上限の検査はここでは行わない。実行時の `prepareSQLExecution` はバインド後のSQLを従来どおり `tsql.Analyze` に渡す。
+
+下表の各行は `TestR08SQLServerSchemaParameters` の修正前後の結果。`v="abc"`、すべてQuery。列名が「限定なし」の行も `result` は行オブジェクトの配列である。
+
+| ケース・SQL | 両版の実行SQL ／ 別引数 | 修正前の必須列名 | 修正後の必須列名 |
+| --- | --- | --- | --- |
+| A　`SELECT /*v*/"sample";` | `SELECT @p1;` ／ `["abc"]` | `sample` | 限定なし |
+| B　`SELECT /*v*/"other";` | `SELECT @p1;` ／ `["abc"]` | `other` | 限定なし |
+| C　`SELECT /*v*/'sample';` | `SELECT @p1;` ／ `["abc"]` | 限定なし | 限定なし |
+| D　`SELECT /*v*/"sample" AS actual;` | `SELECT @p1 AS actual;` ／ `["abc"]` | `actual` | `actual` |
+| E　`SELECT "sample" FROM (SELECT 1 AS "sample") AS t;` | 左記SQL ／ 引数0件 | `sample` | `sample` |
+| `SELECT /*v*/true;` | `SELECT @p1;` ／ `["abc"]` | `true` | 限定なし |
+| `SELECT /*v*/false;` | `SELECT @p1;` ／ `["abc"]` | `false` | 限定なし |
+| `SELECT /*v*/[1,2];` | `SELECT @p1;` ／ `["abc"]` | `1,2`（1列名） | 限定なし |
+
+`[1,2]` はここではSQL中のテスト値であり、実入力は1個の文字列だった。配列展開は従来どおり実入力に従う。13ケース中、修正前の不一致はA・B・追加3例と、不明式を含む複数列SELECT・直接OUTPUTの計7件。修正後は13件すべて一致した。引用符をエスケープした識別子、角括弧識別子、文字列・入れ子コメント内の疑似パラメータ、CTE・明示別名も照合した。
+
+`TestR08SQLServerConditionalSchema` では、条件付きの列は列名を限定せず、条件付きOUTPUTは `result` の形を限定せず、OUTPUT INTOのみは更新になることを確認した。さらに、条件を含めると2,099引数となるSQLでも静的な別名を公開できた。実行時は条件を含めたときだけ上限超過、除外時は1引数のQueryとなった。
+
+`TestR08PublishedOutputSchema` は2つのSQLファイルを持つAPIを使用する。API詳細とMCP `tools/list` の出力スキーマは一致。`tools/call` はQueryを2回、Execを0回呼び、最後のSQL・引数は `SELECT @p1;`・`["abc"]` だった。計測用ドライバの返却行 `{"計測列":"abc"}` は両版で応答に届いた。その応答を試験側で公開スキーマに照合すると、修正前は不適合、修正後は適合だった。`result` に文字列を置いた対照は修正後も拒否される。明示 `nyanOutputSchema` の優先も確認した。「計測列」は試験ドライバで指定した名前。無名式の実際のSQL Server列名の照合は[段階04のT12](stage04-test-plan.md)に残る。
+
+**射影に実配列を渡す場合の留保**　`SELECT /*v*/[1,2] AS actual;` に、上表の単一値と異なる実入力 `v=[1,2]` を渡す対照も作業ツリー外で調べた。修正前・後ともに生成SQLは `SELECT @p1,@p2 AS actual;`、引数は2件、Queryである。自動入力スキーマの `v` は `{}` で、出力は `actual` のみを許す。実行SQLの射影は2式あり、先頭の式には別名がない。これは実入力によって結果列数が変わる既存の境界で、テスト値を列名にする今回のP2とは発生条件が異なる。実DBの列名・JSONキーは未観測。射影での実配列まで保証するか、その場合に出力スキーマをどう公開するかは別途判断事項とする。現行の配列展開と明示AS別名の契約を維持した。
+
+**検証環境と件数**　macOS ARM64、Go 1.27.4、Xcode 13.3（13E113）、CGO有効、Go Modules読み取り専用。開始コミットを作業ツリー外に展開し、製品・試験の差分を重ね、実DB用の設定を外して実行した。件数は最上位試験単位で、各行には重複がある。
+
+| 検証 | 成功／失敗／スキップ | 観測 |
+| --- | --- | --- |
+| 修正前・新規3試験 | 1／2／0 | 射影13ケースのうち7件が不一致。公開スキーマの照合も失敗。条件付きスキーマの試験は修正前から成功。 |
+| 修正後・新規3試験 | 3／0／0 | 射影13ケース、条件・上限、公開経路を確認。 |
+| 関連回帰 | 35／0／1 | R04、R05（OFFSET／THROWを含む）、入出力スキーマ、API詳細、MCP、既存4DBのバインド・JSON。廃止済みの旧MCP Tool object形式の1件が従来どおりスキップ。 |
+| 関連試験の `-race` | 22／0／0 | 新規3試験と関連経路を含む。競合報告0。 |
+| 全Go試験 `go test -count=1 -json ./...` | 374／0／19 | 本体50.224秒。旧MCP 3、別管理OAuth資材5、VPS固有設定3、明示実行のSQL Server試験8。初回はサンドボックスが既存WebSocket試験のループバック待受を拒否し、58件成功後に1件失敗して中断した。同じソース・期待値のままローカル待受を許可して再実行した結果を記載。 |
+| 静的検査・ビルド | 成功 | `go vet ./...`、gofmt、`git diff --check`、`go build -trimpath`（`main.go` 指定）。本体はMach-O arm64。リンク警告は従来のGoオブジェクト13.0とリンク対象12.3の差のみ。 |
+
+4DBの公開設定・内部名・記号・スキーマ分岐・型変換・API応答の変更はない。共通バインドから取り出した名前・テスト値の判定は以前と同じで、`TestR04ExistingDialects` では4製品のSQLと引数の型・値・個数、R05・R06では分類・結果スキーマとJSONの互換性を照合した。SQL Serverの実接続、既存4製品すべての実接続回帰、配布物の総合試験は今回未実施。
 
 ## R08-04　設定の取得・利用・保護
 
