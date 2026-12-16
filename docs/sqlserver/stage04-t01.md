@@ -1,6 +1,6 @@
 # 段階04 T01　macOS ARM64配布候補の実DB試験結果と手順
 
-**T01 macOS ARM64配布候補の実DB試験成功・ChatGPTレビュー待ち。** 対象は `feature/sqlserver` のR01〜R03。段階03合格時の製品コミットは `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`。試験準備コミット `3fd7dd0ed75a4018951efb31aa22d17b8d94acdc` はChatGPTレビュー済み・受理。
+**T01はmacOS ARM64配布候補とSQL Server 17.0.5065.9 Standard Developer Edition (64-bit)、互換性レベル170の組合せで合格。** 対象は `feature/sqlserver` のR01〜R03。段階03合格時の製品コミットは `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`。試験準備コミット `3fd7dd0ed75a4018951efb31aa22d17b8d94acdc` はChatGPTレビュー済み・受理。
 
 ## 実SQL Serverでの試験結果
 
@@ -25,7 +25,7 @@
 
 **過去値との比較**　製品バージョンは両回とも `17.0.5065.9`、エディションは `Standard Developer Edition (64-bit)`、互換性レベルは `170`。各起動で取得した3項目を過去値と照合し、いずれも一致した。両回の `reference_differences` は空配列で、版差による判定への影響はない。
 
-**残件と次の判断**　今回の文書差分は本記録、[段階04試験計画](stage04-test-plan.md)のT01実績、[進捗一覧](README.md)への反映。実DB試験の再実行・権限追加は行っていない。段階03の合格を維持し、次は本結果のChatGPTレビューを待つ。
+**ChatGPTレビュー結果**　試験記録コミット `537e4877ff3cc52da3d34a148d823f65867528f9` を修正要求なしで受理した。初回起動・正常停止・再起動・再接続は合格。先行PIDを回収してから別PIDで起動したため、SPID 73の再利用は判定に影響しない。指定の専用CA、暗号化必須、証明書検証有効での接続成功を暗号化の根拠として受理した。DMV権限がなく `encrypt_option` の直接観測は未実施。T01の再実行・権限変更は不要。[段階04試験計画](stage04-test-plan.md)
 
 ## 配布候補の記録
 
