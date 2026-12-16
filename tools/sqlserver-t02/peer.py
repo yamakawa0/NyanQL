@@ -1,4 +1,4 @@
-"""T02-A専用。起動時のTDS prelogin、TLS 1.2、模擬ログインとPingだけを扱う。"""
+"""Mac内のT02予行で使うTDS prelogin、TLS 1.2と合成CA。"""
 
 import datetime as dt
 import ipaddress
@@ -77,7 +77,7 @@ def packet(data):
     return struct.pack(">BBHHBB", 4, 1, len(data) + 8, 0, 1, 0) + data
 
 
-def session(listener, context, case, trace):
+def session(listener, context, case, trace, after_tls=None):
     listener.settimeout(8)
     raw, _ = listener.accept()
     with raw:
@@ -142,6 +142,10 @@ def session(listener, context, case, trace):
         def reply(data):
             tls.write(packet(data))
             raw.sendall(outgoing.read())
+
+        if after_tls is not None:
+            after_tls(read, reply)
+            return
 
         # main_test.goのserveSQLServerTestSessionと同じLOGINACK/DONE。入力内容は保存しない。
         receive(read, 0x10)
