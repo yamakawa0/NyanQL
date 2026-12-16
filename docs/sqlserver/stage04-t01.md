@@ -1,6 +1,31 @@
-# 段階04 T01　macOS ARM64候補と実DB試験手順
+# 段階04 T01　macOS ARM64配布候補の実DB試験結果と手順
 
-**実SQL ServerでのT01は未実施。** 段階03合格時の製品コミット `efb9386a678aeb4180381e5455aa9d9f6e10e0a8` を固定し、ユーザー実行用にローカル候補と試験資材を用意した。今回追加した手順・スクリプトのコミットは製品ビルド元に含まれない。
+**T01 macOS ARM64配布候補の実DB試験成功・ChatGPTレビュー待ち。** 対象は `feature/sqlserver` のR01〜R03。段階03合格時の製品コミットは `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`。試験準備コミット `3fd7dd0ed75a4018951efb31aa22d17b8d94acdc` はChatGPTレビュー済み・受理。
+
+## 実SQL Serverでの試験結果
+
+2026年12月17日 01:44:11〜01:44:20 JST、ユーザーがMacの端末から下記の `run.sh` を1回実行した。保存先の全 `run-*/result.json` は1件。実行順1の結果は **PASS**（成功1、失敗0）。結果原本はローカルの `$HOME/NyanQL-stage04-efb9386/run-2zz7az6z/result.json`、原本のSHA-256は `938d7f8cb1ae76047790902c7a01c05895ef0e8f3e0f99d62ac412e1b3f96c49`。SQLite予行は別途「事前検証の結果」に記載した。
+
+実行環境はmacOS 26.6（Darwin arm64）。展開済み本体のGoビルド情報はGo 1.27.4、go-mssqldb v1.12.0。下表「配布候補の記録」のZIP・本体、および専用資材9点（config.json、api.json、JS 2、SQL 3、run.sh、t01.py）の計11点すべてで、受理済みコミットの[SHA-256一覧](../../tools/sqlserver-t01/bundle.sha256)、結果原本に記録された値、保管先で再計算した値が一致した。
+
+| 実測項目 | 1回目の起動 | 2回目の起動 |
+| --- | --- | --- |
+| 開始〜終了（同日、JST・秒単位） | 01:44:19〜01:44:20 | 01:44:20〜01:44:20 |
+| NyanQLのPID ／ SQL Serverの@@SPID | 31619 ／ 73 | 31620 ／ 73 |
+| MCPプロトコル ／ serverInfo.version | 2025-11-25 ／ sqlserver-test-efb9386 | 2025-11-25 ／ sqlserver-test-efb9386 |
+| SELECTの結果行 | `[{"ok":1}]` | `[{"ok":1}]` |
+| 停止 | EOF、終了コード0、強制終了なし | EOF、終了コード0、強制終了なし |
+
+| 第9章T01の合格条件・期待値 | 実測値と判定根拠 | 判定 |
+| --- | --- | --- |
+| 専用ログインでSQL認証し、接続・Ping後に起動 | 両回とも `DB_NAME()` は `nyanql_sqlserver_test`、`ORIGINAL_LOGIN()` は `nyanql_probe_login`。[製品の起動処理](../../main.go)はSQL Serverの物理接続でPingを済ませてからMCP stdioの受付に進み、両回ともinitializeが成功した。 | 成功 |
+| 正しいCAでサーバー証明書を検証し暗号化接続 | 専用設定の `DBCAFile` は `${HOME}/.config/nyanql-probe/ca.pem`、`DBTrustServerCertificate=false`。事前のCA読込が成功し、製品が指定CAをOSの信頼ルートに追加して `encrypt=true` で両回接続した。専用ログインにDMV参照権限がなく、両回の `encrypt_option` は直接観測未実施。 | 成功（設定・製品処理・接続成功による確認） |
+| 配布本体の公開経路からSELECT 1が成功 | 両回ともinitialize・initialized通知後のtools/listで `select_one` と `connection_info` を確認し、両方のtools/callが成功。JS経由のSELECTは1行1列、okは数値1。応答ID・JSON-RPCエラーの有無・isError・textとstructuredContentの一致も検査済み。 | 成功 |
+| 正常停止し、同じ候補を再起動して再接続 | 両回とも生存中の子に標準入力EOFを渡し、待機・回収後の終了コード0、最終ステップ「完了」。強制終了の記録なし。先行PIDの終了後に同じ本体・設定のハッシュを確認し、別PIDで初期化・SQL応答・接続先照合が再び成功した。@@SPIDは両回同値で、起動順はスクリプトの逐次実行と終了回収で確認した。 | 成功 |
+
+**過去値との比較**　製品バージョンは両回とも `17.0.5065.9`、エディションは `Standard Developer Edition (64-bit)`、互換性レベルは `170`。各起動で取得した3項目を過去値と照合し、いずれも一致した。両回の `reference_differences` は空配列で、版差による判定への影響はない。
+
+**残件と次の判断**　今回の文書差分は本記録、[段階04試験計画](stage04-test-plan.md)のT01実績、[進捗一覧](README.md)への反映。実DB試験の再実行・権限追加は行っていない。段階03の合格を維持し、次は本結果のChatGPTレビューを待つ。
 
 ## 配布候補の記録
 
@@ -19,7 +44,7 @@
 
 [release.yml](../../.github/workflows/release.yml) の手順で `release_package/` 以下に NyanQL、README.md、LICENSE.md、SQLSERVER-LICENSES.txt、config.json、api.json、stamps.db、javascript/、logs/、sql/、ssl/ を詰めた。ZIPのCRC、全36ファイル・11ディレクトリエントリ、展開物の実行権限を確認した。35個の同梱ファイルは固定コミットの内容とバイト単位で一致した。試験用CA、試験用設定、実行ログ、.DS_StoreはZIPに含まれない。
 
-**既存の配布内容で取扱いに注意する箇所**　`ssl/localhost.key` は追跡済みのTLS秘密鍵、`ssl/localhost.crt` は対応する証明書。`config.json` の `BasicAuth` に既定の認証値がある。実運用での使用有無は未確認。現行構成のままユーザー領域に限定して保管し、公開・タグ作成は行っていない。
+**既存の配布内容で取扱いに注意する箇所**　`ssl/localhost.key` は追跡済みのTLS秘密鍵、`ssl/localhost.crt` は対応する証明書。`config.json` の `BasicAuth` に既定の認証値がある。これらの同梱・配布時の取扱いは段階05で確認する。実運用での使用有無は未確認。現行構成のままユーザー領域に限定して保管し、公開・タグ作成は行っていない。
 
 ## Macの端末からの実行
 
@@ -54,4 +79,4 @@
 - 配布本体と試験用API・JSを使い、一時SQLiteで初期化、ツール一覧、SELECT 1、接続情報の判定、EOF終了、再起動を予行した。SQL Server固有の情報取得SQLだけはSQLite用の合成値に置換した。DMV権限あり・なしの各2起動とも期待どおりで、全4プロセスの終了コードは0。同一の合成SPIDでも成功し、過去値との差も3項目すべて検出した。
 - ハッシュ改変は起動前に検出した。SELECT値の不一致、SQL失敗、異常終了コード7、応答ID違い、不正JSON、無応答、isError、textの真偽値とstructuredContentの数値の不一致を拒否した。生存中の子だけを終了・回収し、各予行後のプロセス消滅と一時資材の削除を確認した。別途、擬似端末から同じrun.shを起動し、入力時のエコー無効・SQLiteで2回の正常終了・合成パスワードの端末出力と結果ファイルへの非記録を確認した。
 - Bash構文、Pythonコンパイル、JSON解析・専用設定値、JS構文、go vet、関連するTestSQLServerConnectionSettingsとTestR08LoadedMCPTools、Git差分の空白検査は成功した。
-- 実SQL ServerでのT01はユーザー実行待ち。上の予行値は実DBの版・暗号化の実測欄に転記しない。T02以降、他OS、既存4DBの配布回帰、顧客条件の確定は[段階04の試験計画](stage04-test-plan.md)で個別に管理する。
+- 上のSQLite予行は実SQL Serverの試験回数・実測値に含めていない。T02以降、他OS、既存4DBの配布回帰、顧客条件の確定は[段階04の試験計画](stage04-test-plan.md)で個別に管理する。
