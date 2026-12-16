@@ -1,0 +1,102 @@
+# R08　SQL Server対応の設計確認
+
+2026年12月17日。開発指示書 v1.0 第7節・R08（6ページ）を、段階01の基準 `f92cf355f44ee687e35422d23a89cde369c69414` と製品ソース `850e047c06610fc6223516d3e83ec0b936300a6e` で比較した。指示書の例は[12月3日の作成者回答](clarifications-2026-12-03.md)と[12月10日確定の入力契約](stage03-types.md#precise-input-contract)を優先する。
+
+| 要件 | 評価 | 判定を支える事実 |
+| --- | --- | --- |
+| R08-01 製品と接続方式 | B | 公開設定で製品を選び、接続方法は `connectDB` 内で選ぶ。既存4DBでは登録名を内部の製品識別にも使う。現在の1プロセス・1製品では区別できる。 |
+| R08-02 記号と解析 | A | 条件・値・配列の処理は共通で、`nextPlaceholder` がDB別の記号を返す。SQL Serverだけが展開後の件数を検査する。 |
+| R08-03 実行・変換・スキーマ | C | 実行4か所と委譲先が同じ判定・変換を使う。一方、SQL Serverの自動出力スキーマが2Wayの既定値を必須列名とする例を製品関数で再現した。 |
+| R08-04 設定と秘密情報 | A | SQL Serverの資格情報・証明書・期限・エラー保護を専用経路で扱い、既存のファイル接続とネットワーク接続の設定を維持している。 |
+
+Aは現行構造で充足、Bは充足し将来の変更時に留意、CはSQL Server対応に直接必要な修正、Dは要求の解釈について確認が必要な場合を指す。今回、新たなD項目はない。
+
+## R08-01　起動時に選ぶ製品とドライバ
+
+[main.go](../../main.go) の `Config.DatabaseType` のJSON名が `DBType`。同梱設定の値は `sqlite`。起動時に `connectDB` がこれを読み、返したプールを製品で共有する。次表は実際の登録名・選択方法である。
+
+| 製品 | 公開DBType | 内部dbType | ドライバ・接続 |
+| --- | --- | --- | --- |
+| MySQL | mysql | mysql | mysql、従来のTCP接続文字列で `sql.Open` |
+| PostgreSQL | postgres | postgres | postgres、従来のキーワード形式で `sql.Open` |
+| SQLite | sqlite | sqlite3 | sqlite3、DBNameをファイルとして `sql.Open` |
+| DuckDB | duckdb | duckdb | duckdb、DBNameをファイルとして `sql.Open` |
+| SQL Server | sqlserver | sqlserver | sqlserver系統。`openSQLServer` が専用コネクタを `sql.OpenDB` に渡す |
+
+基準コミットから、既存4DBは `driverName` を選び `dbType = driverName`、`sql.Open`、プール設定、Pingという流れ。SQLiteの設定名・内部値・登録名・処理分岐を維持した。SQL Serverは `sqlServerParams` で構造化設定を作る。`sqlServerConnector.Connect` が物理接続ごとに `mssql.NewConnectorConfig` と期限付きダイヤラを使い、ログイン後のPingを確認する。`openSQLServer` が起動時の接続をプールに戻せたとき、`connectDB` が内部値を設定する。
+
+固定版では `init` が `mssql`（SQL記号書換えあり）と `sqlserver`（書換えなし）を登録する。製品のimport別名 `mssql` はGoパッケージ参照で、登録名を指定して開く呼出しではない。`NewConnectorConfig` は内部で `driverInstanceNoProcess` を選ぶ。`@pN` は製品で生成される。指示書の `sql.Open` と期限付きPingの例に対し、本体は `sql.OpenDB` 経由で同じドライバ系統を使い、物理接続ごとの期限とPingを適用する。[固定版の生成・登録処理](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/mssql.go) ／ [接続・SQLiteとDuckDBの実接続を含む既存試験](stage03-connection.md)
+
+同じ製品に別ドライバを採用する場合、`connectDB` の登録名変更だけでは `nextPlaceholder`・`prepareSQLExecution`・`RowsToJSON` が参照する製品の識別値まで変わり得る。その時点で公開値・内部値・ドライバの対応を明示すればよい。今回のSQL Serverには固有の分岐があり、既存4DBの識別値を変更する必要はない。
+
+## R08-02　2Way SQLのどこで差が生じるか
+
+1. 各直接実行経路は `processWhereBlock`・`processConditionals` を適用する。共通の `processSQLConditionalBlocks` がIF・BEGIN・ENDとWHEREの不要な接続語を処理する。引用部分・コメントを飛ばし、除外した分岐は後段に渡さない。
+2. `prepareSQLExecution` → `prepareQueryWithParams` がSQLを先頭から走査する。`sqlQuotedEnd`、`sqlCommentEnd`、`sqlParameterCommentClose`、`findPlaceholderDefault` 等で通常の引用・コメントと対象の名前・既定値を区別する。実値は `params[paramName]` から得る。
+3. SQLごとに空の引数列から開始する。出現順に値を追加し、同名の再出現にも新しい位置を割り当てる。未指定・NULLはnilの1引数。スライスは要素順、空ならSQLは `NULL` で0引数。バイト列・RawMessageは文字列1引数として扱い、マップ等は従来のJSON表現を使う。
+4. `nextPlaceholder(len(args))` のみが位置を表記する。MySQL・SQLite・DuckDBは `?`、PostgreSQLは `$1,$2`、SQL Serverは `@p1,@p2`。正式な `IN (/*ids*/1)` は要素2件なら `IN (@p1,@p2)`、空なら `IN (NULL)`。値は別引数となる。
+5. SQL Serverだけ `sqlServerParameterLimit` と展開後の合計を比較する。超過時は必要数を数え終えて空のSQL・nil引数・エラーを返し、当該Query／Exec前に停止する。固定ドライバの通常SQLは本文・型宣言に2枠使う。実DBのQuery／Execはいずれも利用者引数2,098まで成功、2,099〜2,101で8003だった。[境界実測と経路試験](stage03-r04.md)
+6. 入力スキーマは実値取得と別に `generateSQLInputSchemaFromSources` → `collectSQLInputParameterInferences` が全SQLファイルから名前・既定値・配列の位置・条件付きパラメータを収集し、`inferSQLSchemaDefault` が形と型を推定する。作成者回答のIN記法・既存の必須判定を引き継ぐ。自動生成されたスキーマを全入口が強制する契約はない。[入力精度と検証経路](stage03-types.md)
+
+`TestSQLServerParameterConversion`、`TestSQLServerParameterBoundary`、`TestSQLServerParameterLimitAcrossRoutes`、`TestR04ExistingDialects` がバインド結果と既存4DBを検査する。将来別の記号が必要な場合の変更点は `nextPlaceholder` とそのDB固有の上限判定。配布[README](../../README.md)の2Way SQL説明には「PostgreSQLは `$1`、その他は `?`」に相当する旧4DB時点の記述が残る。現状説明の更新候補は「SQL Serverは `@p1`、PostgreSQLは `$1`、MySQL・SQLite・DuckDBは `?`」。利用者のSQL記法の変更は不要である。
+
+## R08-03　実行・応答・トランザクション
+
+次表の直接実行4か所には、いずれも上記の条件処理と `prepareSQLExecution` がある。SQL Serverはバインド後のSQLを [tsql.Analyze](../../internal/tsql/result.go) で判定する。CTEの後の主文、通常更新、直接OUTPUT（INTOの後に直接OUTPUTがある場合を含む）、OUTPUT INTO単独を区別する。既存4DBは `isSelectQuery`・`isReturningQuery`。Queryは `RowsToJSON`、Execは `RowsAffected` を使用する。委譲側がこの選択を上書きする分岐は見当たらなかった。
+
+| 入口 | 実際にSQLを実行するまで | 公開応答とTxの所有者 |
+| --- | --- | --- |
+| HTTP SQL API | `handleRequestWithSnapshot` が直接実行 | 標準SQL結果は行配列（0件 `[]`）か更新 `{}`。単一SQLは自動コミット、複数ファイルは1 Txで最後のSQL結果を返す。入力拒否・実行失敗はHTTPのエラー処理へ。 |
+| JSON-RPC SQL API | `handleJSONRPCWithSnapshot` が直接実行 | JSON-RPCのresult内にSQL結果。更新 `{}`。パラメータ不正と内部エラーを分ける。複数SQLは1 Tx。 |
+| 内部SQL API | `executeAPIWithSnapshot` → `executeAPIInExecution` → `executeSQLAPIInExecution` が直接実行 | ディスパッチがparamCheckを実行し、CheckRejectedと本文を保持する。SQL関数単独ではチェックを自動実行しない。共有中は既存Tx、それ以外は単一／複数SQLの境界に従う。 |
+| JSのnyanRunSQL | `nyanRunSQLHandlerWithExecer` が直接実行 | 行配列、0行はnull、通常更新は `{"rowsAffected":n}`。共有JSでは最初のSQLで接続・Txを取得し、例外を捕捉しても記録済みの失敗でロールバックする。 |
+| JSのnyanCallMe | `callNyanAPIInExecution` → `executeAPIInExecution` → 対象APIのSQLまたはスクリプト | 対象のチェック拒否応答と実行エラーを区別する。呼出し元の共有Txを引き継ぐ。 |
+| MCP HTTP | `handleMCPToolCall` → 入力スキーマ検証 → `executeAPIInExecution` | toolのtext・structuredContentまたはツールエラーに変換。HTTP親context・対象APIのTxを使用する。 |
+| MCP stdio | `handleMCPStdioMessage` → `executeMCPToolForStdio` → `executeAPIWithSnapshot` | 入力を検証し同じAPI結果をMCP形式にする。独立した呼出し。SQLエラー後も後続要求を処理する。 |
+| paramCheck・outCheck | `runCheckScriptInExecution`・`runOutCheckScriptInExecution` がJSにSQL関数を登録し、呼出しがあれば上記のJS／内部経路へ | 前者は却下やcheckOnly、後者は応答本文・状態の変更が可能。トップレベルのチェックと本体全体を包むTxはない。既存の共有実行を渡した場合はその境界を使う。 |
+| Push | `performPushForResponseInExecution` → `performPushContext` → `executeAPIInExecution` | 共有実行中は成功コミット後に配送。配送先は独立実行で、配送先の失敗を元Txに遡及させない。 |
+| スケジュール・OAuth | `runScheduleScriptWithSnapshot`、または `invokeMCPOAuthHook` → `oauthScriptExecution.run` → `runScriptInExecutionWithTimeout` → JSのSQL関数 | ジョブ／フックの起動と結果処理は各入口に属する。SQLを呼ぶJSの実行単位がTxを所有する。制限ランタイムでは許可された機能・SQLファイルに従う。OAuth設定・メタデータだけでSQLは発生しない。 |
+| WebSocket・ファイル応答等 | `executeWebSocketAPIMessage` → `callNyanAPIFromVMWithSnapshot`、クライアントのイベントスクリプト、公開ファイルのチェック → 上記ディスパッチ／JS | メッセージ・ファイルの応答形式を各入口が扱う。SQLに到達したときは委譲先の変換とTx境界を使う。 |
+
+[main.go](../../main.go)の `RowsToJSON` は列名と共通の行数・JSONサイズ制限（既定10,000行・4 MiB）を扱う。SQL Serverだけ、行ループ前に `sqlServerColumnTypes` を1回呼び、[sqlserverjson.Plan](../../internal/sqlserverjson/column.go) で列ごとの変換関数を用意する。メタデータ取得時のドライバpanicは局所的に保護し、0行でも未知型・必須情報不足を拒否する。失敗で部分JSONを返さない。既存4DBは先頭が `{` または `[`、あるいは全体が `null` で、有効なJSONであるバイト列をJSONとして保持する。他のバイト列は文字列にする。元からstringの値をJSONに読み替えない。[型契約・経路別試験](stage03-types.md)
+
+`sqlLifetime` はSQL Serverで親contextとSQL期限を読取り・終了まで維持する。`sqlExecution` は最初の共有失敗を保持し、所有者がRollback・接続解放を行う。Rollbackに失敗した物理接続は `sqlServerTx.Rollback` と `sqlServerConn.IsValid` により再貸出しから外れる。固定ドライバの送信時の再試行分類と、既に応答を待っていた実測を区別する。[R05の7経路・読取り異常](stage03-output.md) ／ [期限・共有Tx](stage03-timeout.md) ／ [切断点別の確定結果](stage03-disconnect.md)
+
+<a id="r08-03-schema"></a>
+### C　投影した2Wayパラメータの既定値が必須列名になる
+
+R08の共有判定とT12の「出力スキーマと実出力が一致する」に関係する。自動生成スキーマを使うSQL Server APIで、SQLに送られない文字列をクライアントが必須列名として受け取る。`resolveAPISchema` を使うAPI詳細（`handleNyanDetailWithSnapshot`）・MCPのツール定義（`buildMCPToolDefinition`）が影響を受ける。明示的なoutCheckの `nyanOutputSchema` は優先される。SQL実行・値のバインド・実行時の列名取得は別途正常な経路を通る。
+
+`850e047` の `main.go`・`internal` と固定Modulesを作業ツリー外に展開し、同一パッケージの診断から `dbType="sqlserver"`、`v="abc"` で `prepareSQLExecution` と `generateSQLOutputSchemaFromSource` を呼んだ。次は2026年12月17日のオフライン実測。第3列は実行SQLを `tsql.Analyze` した `Columns()` と、自動スキーマの `result.items` の照合である。
+
+| SQLテンプレート | 実行SQLと引数（全てQuery） | 実行SQLから識別できる列名 ／ 自動スキーマの制約 |
+| --- | --- | --- |
+| `SELECT /*v*/"sample";` | `SELECT @p1;`、`["abc"]` | 不明 ／ `sample` だけを許可・必須 |
+| `SELECT /*v*/"other";` | `SELECT @p1;`、`["abc"]` | 不明 ／ `other` だけを許可・必須 |
+| `SELECT /*v*/'sample';` | `SELECT @p1;`、`["abc"]` | 不明 ／ 列名の限定なし |
+| `SELECT /*v*/"sample" AS actual;` | `SELECT @p1 AS actual;`、`["abc"]` | `actual` ／ `actual` 必須 |
+| `SELECT "sample" FROM (SELECT 1 AS "sample") AS t;` | テンプレートどおり、引数0 | `sample` ／ `sample` 必須 |
+
+先頭2例は実行SQLも値も同一なのに、互いに両立しない必須列を公開する。実行時のJSONキーは `rows.Columns()` が返す列名で決まる。今回、この無名式を実DBで読み取った実列名の記録はない。同一結果を両スキーマが表せないことはDB接続なしで確認できる。
+
+原因は `generateSQLOutputSchemaFromSource` が元SQLを直接 `tsql.Analyze` に渡す点にある。字句解析が `/*v*/` をコメントとして飛ばし、二重引用の既定値を識別子として `Result.Columns` に渡す。`sqlResultSetOutputSchema` がその名前を `required` とし `additionalProperties:false` を設定する。一方、実行経路は2Way規則に従ってコメントと既定値を一緒に置換してから解析する。条件によって列が不明なため許容しているスキーマとは異なり、ここでは誤った列名を確定している。
+
+**最小修正案（未実装）**　SQL Serverの静的射影の判定で既存の2Wayの名前・既定値の認識を再利用し、対象部分を列名の分からない式として扱う。明確なAS別名は採用し、判定できない場合は既存の列名を限定しないスキーマに落とす。通常の引用識別子、文字列・コメント、条件・配列の構造を保存する。空のparamsで全条件を評価する方法は、実行可能な分岐を消す。製品修正はこのSQL Server分岐に限定できる。
+
+**修正後に必要な証跡**　既存の `main_test.go` で上表、引用符を含む識別子、条件分岐、直接OUTPUTの投影を比較する。API詳細とMCPの自動スキーマを代表的な実行結果に照合し、4DBの既存スキーマ・応答とR05のCTE・OUTPUT・識別子試験を回帰する。段階04のT12では候補配布物と実DBの列を照合する。既に受理されたR05のOFFSET・THROW修正の判定は維持する。
+
+## R08-04　設定の取得・利用・保護
+
+`resolveServiceFilePaths` は起動引数、パス指定用の環境変数、実行ファイルと同じディレクトリの設定ファイルの順に場所を選ぶ。`main` が既定値を用意し、設定ファイルを `Config` に読み込む。ファイル系の値は `adjustPaths`・`resolveConfigPathFromBase` で環境変数展開・設定ファイル基準の相対パス解決を行う。DBの選択・プール生成は受付前。`watchAPIFile` の更新対象はAPI定義と関連ファイルであり、配備済みDBの接続設定変更はプロセス再起動で適用する。[設定例と項目別検証結果](stage03-connection.md)
+
+| 項目・適用製品 | 既定・取得／検証・使用 | 秘密の扱いと既存4DB |
+| --- | --- | --- |
+| DBType・DBName（共通） | DBType省略は未対応値、`connectDB` で選択。SQL ServerはDB名必須、既存ネットワークDBは従来のDB名、組込み2DBはファイル名。 | 製品種別は公開可能。実DB名・実ファイル名を障害例に使わない。 |
+| DBHost・DBPort・DBUser | SQL Serverは `sqlServerParams` がTCPホスト、SQL認証ユーザーを必須とする。名前付きインスタンスへの接続にも固定TCPポートを用い、インスタンス指定構文とドメインユーザーは受け付けない。IPv6可、ポート別指定、空なら1433、1〜65535。 | 接続先・識別情報。MySQL・PostgreSQLは既存値・認証・接続文字列生成のまま、組込み2DBは使用しない。 |
+| DBPassword・DBPasswordEnv | SQL Serverは環境変数名指定ならその非空値が必須、名前省略時のみDBPassword。値の空白・特殊文字を保持。`sqlServerParams` が設定構造体に代入。 | パスワードは秘密。変数名と秘密値を区別する。既存ネットワーク2DBは従来のDBPassword、ファイル2DBは不要。 |
+| DBCAFile・DBTrustServerCertificate（SQL Server） | CA省略はOS信頼ルート。指定時は `sqlServerRootCAs` がPEMとCAを検査して追加。信頼の例外指定は既定false。常にTCP・暗号化を要求し、ホスト名を照合する。trueは隔離試験向けの明示的例外。 | CAは公開証明書だが実ファイル・内容は記録に含めない。秘密鍵不要。既存4DBのTLS設定には適用されない。 |
+| MaxOpenConnections・MaxIdleConnections・ConnMaxLifetimeSeconds（共通） | `configureDBPool` は正数のみsetterに反映。省略時は最大接続数無制限、アイドルはGo既定2（上限内）、寿命による破棄なし。 | 秘密なし。既存4DBと共通。試験の上限2は環境条件。 |
+| 物理接続期限・SQL実行期限（SQL Serverの内部定数） | `openSQLServer` の起動確認と `sqlServerConnector.Connect` は最長30秒。後者はDNS・TCPからTLS・ログイン・Pingまで通算。`sqlLifetime.start` は最初のSQL用接続取得から30秒を共有し、短い親期限・取消しを優先。 | 秘密なし。SQL予算は物理接続の各段に加算しない。取消し後のドライバ応答待ち・解放を含む厳密な応答時刻の保証はない。従来contextを持たなかった既存4DB入口の動作は `sqlServerRequestParent` で維持。 |
+| 接続・実行エラー（SQL Server） | `safeSQLServerError` が接続失敗の段階・認証・取消し等を分類。`sqlDriverError` はSQL実行エラーの種別・番号と必要な原因判定を残す。設定は `net/url` と `net.JoinHostPort` で組み立て、資格情報をURLへ入れない。 | ドライバ原文、SQL、引数、資格情報を新たな公開エラー・ログへ出さない。既存4DBのエラー処理を維持。[エラー経路試験](stage03-errors.md) |
+
+将来DBを追加する際の確認点は `main.go` の接続・記号生成・判定・スキーマ・型変換の入口と、その先の製品別解析・変換である。現行の単一DB設定にプラグイン機構や方言変換を導入する根拠は見つからなかった。[段階03判定資料](stage03-summary.md) ／ [段階04計画](stage04-test-plan.md)
