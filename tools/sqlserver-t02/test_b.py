@@ -19,6 +19,7 @@ from urllib.parse import quote_plus
 
 import b_output as check
 import live_b as b
+import rehearse_b
 import run as a
 from test_output import init_reply, logs, wire
 
@@ -212,21 +213,77 @@ class Gates(unittest.TestCase):
         for mode, level in (("", None), ("unexpected", "info"), ("approved-failure", None), ("positive", "info")):
             self.assertFalse(cases(mode, level)[0])
         for level in b.LEVELS:
-            self.assertEqual(cases("approved-failure", level, False)[0], ["B01", "authorize"])
-            self.assertEqual(cases("approved-failure", level, failure="B01")[0], ["B01"])
-            self.assertEqual(cases("approved-failure", level, failure="B03")[0], ["B01", "authorize", "B03"])
+            opts = b.arguments(["approved-failure", "--login", "nyanql_t02_login", "--level", level])
+            self.assertEqual(cases(opts.mode, opts.level, False)[0], ["B01", "authorize"])
+            self.assertEqual(cases(opts.mode, opts.level, failure="B01")[0], ["B01"])
+            self.assertEqual(cases(opts.mode, opts.level, failure="B03")[0], ["B01", "authorize", "B03"])
             for failure in ("B04", None):
-                self.assertEqual(cases("approved-failure", level, failure=failure)[0],
+                self.assertEqual(cases(opts.mode, opts.level, failure=failure)[0],
                                  ["B01", "authorize", "B03", "B04"])
         self.assertFalse(b.special_condition("abc123"))
         self.assertTrue(b.special_condition(" abc123 "))
 
+    def assert_cli_rejected(self, *args):
+        # mainの入口で確認する。誤って解析を通過しても実行準備に進ませない。
+        with patch.object(b.os, "umask", side_effect=AssertionError("引数解析を通過")), \
+                patch.object(b, "read_password") as password, patch.object(b, "product") as product, \
+                patch("builtins.input") as approval, redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+            b.main(args)
+        self.assertEqual(e.exception.code, 2)
+        password.assert_not_called()
+        product.assert_not_called()
+        approval.assert_not_called()
+
+    def test_cli_allowed_logins(self):
+        for login in ("nyanql_probe_login", "nyanql_t02_login"):
+            opts = b.arguments(["positive", "--login", login])
+            self.assertEqual((opts.mode, opts.login, opts.level), ("positive", login, None))
+        for level in b.LEVELS:
+            opts = b.arguments(["approved-failure", "--login=nyanql_t02_login", "--level", level])
+            self.assertEqual((opts.mode, opts.login, opts.level), ("approved-failure", "nyanql_t02_login", level))
+            self.assert_cli_rejected("approved-failure", "--login", "nyanql_probe_login", "--level", level)
+
     def test_cli_no_default_target_or_attempt(self):
-        for args in ([], ["approved-failure"], ["approved-failure", "--login", b.LOGINS[0]],
-                     ["positive", "--login", "sa"], ["positive", "--login", b.LOGINS[1], "--level", "info"]):
-            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-                b.arguments(args)
-        self.assertEqual(b.arguments(["positive", "--login", b.LOGINS[0]]).mode, "positive")
+        self.assert_cli_rejected()
+        self.assert_cli_rejected("positive")
+        self.assert_cli_rejected("positive", "--login")
+        self.assert_cli_rejected("positive", "--login", "nyanql_probe_login", "--level", "info")
+        self.assert_cli_rejected("approved-failure")
+        self.assert_cli_rejected("approved-failure", "--level", "info")
+        self.assert_cli_rejected("approved-failure", "--login", "nyanql_t02_login")
+        self.assert_cli_rejected("approved-failure", "--login", "nyanql_t02_login", "--level")
+        self.assert_cli_rejected("approved-failure", "--login", "nyanql_probe_login")
+        self.assert_cli_rejected("approved-failure", "--login", "nyanql_t02_login", "--level", "trace")
+        for login in ("sa", "unlisted", "NYANQL_T02_LOGIN", ""):
+            self.assert_cli_rejected("positive", "--login", login)
+            for level in b.LEVELS:
+                self.assert_cli_rejected("approved-failure", "--login", login, "--level", level)
+
+    def test_cli_duplicate_options(self):
+        for mode, level_args in (("positive", []), ("approved-failure", ["--level", "info"])):
+            for first, second in (("nyanql_t02_login", "nyanql_t02_login"),
+                                  ("nyanql_probe_login", "nyanql_t02_login"),
+                                  ("nyanql_t02_login", "nyanql_probe_login")):
+                self.assert_cli_rejected(mode, "--login", first, "--login=" + second, *level_args)
+        for first in b.LEVELS:
+            for second in b.LEVELS:
+                self.assert_cli_rejected("approved-failure", "--login=nyanql_t02_login",
+                                         "--level=" + first, "--level", second)
+        self.assert_cli_rejected("positive", "approved-failure", "--login", "nyanql_t02_login", "--level", "info")
+
+    def test_unsupported_platform_stops_runners(self):
+        for system, machine in (("Linux", "arm64"), ("Darwin", "x86_64")):
+            with self.subTest(system=system, machine=machine), \
+                    patch.object(b.platform, "system", return_value=system), \
+                    patch.object(b.platform, "machine", return_value=machine), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(sys.stderr, "isatty", return_value=True), \
+                    patch.object(b.tempfile, "mkdtemp", side_effect=AssertionError("一時資材の作成")), \
+                    patch.object(b, "verify", side_effect=AssertionError("候補の読込")):
+                with self.assertRaisesRegex(a.Failure, "^platform$"):
+                    b.main(["positive", "--login", "nyanql_probe_login"])
+                with self.assertRaisesRegex(a.Failure, "^platform$"):
+                    rehearse_b.main()
 
     def test_terminal_report_and_cleanup(self):
         # ライブ入口を模擬。CA・製品起動を両方差し替え、実ファイル・ネットワークを使用しない。
@@ -249,6 +306,8 @@ class Gates(unittest.TestCase):
                     b.exchange([sys.executable, "-c", script], env, work, False, [correct, invalid],
                                db, login, level, row)
             with tempfile.TemporaryDirectory() as directory, patch.object(b, "ROOT", Path(directory)), \
+                    patch.object(b.platform, "system", return_value="Darwin"), \
+                    patch.object(b.platform, "machine", return_value="arm64"), \
                     patch.object(b, "verify", return_value={}), patch.object(b.ssl.SSLContext, "load_verify_locations"), \
                     patch.object(b, "product", simulate), patch.object(b.getpass, "getpass", return_value=secret), \
                     patch.object(b.secrets, "token_urlsafe", return_value=wrong), redirect_stdout(captured), \

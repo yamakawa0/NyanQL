@@ -1,6 +1,6 @@
 # 段階04 T02　接続失敗・秘密情報
 
-対象は `feature/sqlserver` のR02・R03。開発指示書第9章のT02を、Mac内で完結するT02-Aと実SQL Serverで行うT02-Bに分けて管理する。**T02-AはChatGPT再レビュー合格。T02-Bは準備完了・ChatGPTレビュー待ち。** T02-Bの実認証は未承認・未実施。T02-B・T02全体は未判定。[試験計画](stage04-test-plan.md)
+対象は `feature/sqlserver` のR02・R03。開発指示書第9章のT02を、Mac内で完結するT02-Aと実SQL Serverで行うT02-Bに分けて管理する。**T02-AはChatGPT再レビュー合格。T02-B試験準備のレビュー指摘修正済み・ChatGPT再レビュー待ち。** T02-Bの実認証は未承認・未実施。T02-B・T02全体・段階04全体は未判定。[試験計画](stage04-test-plan.md)
 
 ## 対象と再現手順
 
@@ -134,7 +134,7 @@ T01と段階03は合格済み。段階04は進行中。既存配布物の `ssl/l
 | --- | --- |
 | B01 正常接続 | SQL Server認証、所定のCA、証明書検証有効。起動時接続・Ping後にinitialize（プロトコル `2025-11-25` と候補版）とtools/listが成功。T01の2ツールを呼び、SELECT 1は1行1列の整数1、DB名・元ログイン名は選定先と完全一致。SQL Server 17.0.5065.9、Standard Developer Edition (64-bit)、互換性170と照合する。差異は項目別に不一致として停止。4応答後に標準入力を閉じ、自然終了0。 |
 | B02 有効な特殊文字入りパスワード | B01の同じ起動を利用する。ASCII英数字だけでは表せない入力を対象とし、空白やエスケープの扱いで値が変わる場合も含む。メモリ内で条件を確認し、入力全体をそのまま子の環境に渡す。条件外ならB02は `unconfirmed`。値・含まれた文字種・長さ・ハッシュは保存せず、内容の申告も不要。 |
-| B03 意図した認証失敗 | 選んだ水準で直前のB01成功と個別承認が必要。誤った合成値で製品を1回起動。`starting` → `config_loaded` → `database_connect_failed` で終了し、`database_error` は「SQL Server認証に失敗しました」。debugの `error_detail` も同じ固定文。infoには詳細項目なし。stdoutは空、API読込・HTTP/MCP受付なし、製品自身の終了コード1。番号18456は既存の単体試験および今回の模擬応答の入力。実試験の公開ログで観測するのは固定分類まで。 |
+| B03 意図した認証失敗 | 実試験の対象は一時ログイン `nyanql_t02_login` のみ。選んだ水準で同ログインのB01成功と個別承認が必要。誤った合成値で製品を1回起動。`starting` → `config_loaded` → `database_connect_failed` で終了し、`database_error` は「SQL Server認証に失敗しました」。debugの `error_detail` も同じ固定文。infoには詳細項目なし。stdoutは空、API読込・HTTP/MCP受付なし、製品自身の終了コード1。番号18456は既存の単体試験および模擬応答の入力。実試験の公開ログで観測するのは固定分類まで。 |
 | B04 回復 | B03が期待どおり終了した後、同じ水準で新しい製品プロセスを起動。有効な入力でB01と同じ4応答・接続先・EOF終了0を確認。異常があればその場で停止。 |
 | B05 秘密情報 | B01〜B04それぞれのstdout、stderr、MCP全応答の検査を完了する。正・誤の値、環境変数名、接続文字列形式、ドライバ診断の断片を検出した場合は失敗。DB名・ログイン名は、成功した接続先照合ツールの `rows[0].db_name`・`login_name` が完全一致する場合だけ、structuredContentとcontent.text内の同じ位置に許容する。 |
 
@@ -142,7 +142,7 @@ T01と段階03は合格済み。段階04は進行中。既存配布物の `ssl/l
 
 結果にはモード、時刻、製品・資材の識別情報、各起動のPID、照合・終了・検査の判定だけを保存する。値が定型の結果文字列に偶然含まれる場合も出力を抑止し、実行は失敗終了する。暗号化については、設定と接続成功が根拠。T01の照合SQLで権限があれば同じセッションの `encrypt_option=TRUE` を要求する。権限がなければ `unobserved` と記録する。
 
-### Mac内での予行結果
+### 39b4992で記録したMac内の予行結果
 
 2026年12月17日、macOS 26.6 ARM64、固定候補（Go 1.27.4・go-mssqldb v1.12.0）。SSH転送、実SQL Server、実CA、実資格情報へのアクセスは行っていない。予行で返したDB版・互換性等は固定の合成応答である。下表の配布候補8起動は最終予行1回分。実装中の2回も同じ構成で各8起動が成功した（計24起動）。
 
@@ -161,9 +161,29 @@ T01と段階03は合格済み。段階04は進行中。既存配布物の `ssl/l
 "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/rehearse_b.py
 ```
 
-### 後日、レビューと管理者確認を経て行う実試験
+### 39b4992のレビュー指摘と修正後の検証
 
-**実試験は現在未承認・未実施。** 管理者はUbuntu上の対象SQL Serverで、許可する専用ログイン、ロック方針と閾値、現在状態と残り試行枠、リセット条件、他の利用への影響、回復手段を確認する。状態を読み取れない場合は未確認として扱う。ログインは既存の `nyanql_probe_login` と必要時の専用候補 `nyanql_t02_login` のうち、調査結果とレビューで許可されたものだけを指定する。プログラムに既定ログインはなく、saは指定できない。同じMac・保管先での二重実行はロックで止める。両水準のB03には水準別に1回ずつの承認が必要。枠が不足する場合は該当水準を未実施とする。ログインや権限・ポリシーの変更は別途判断事項。
+2026年12月17日、`feature/sqlserver` のHEAD・追跡先・リモートが `39b4992b95fbefb06c61534f5c4431d827cf45da` で一致し、作業ツリーがクリーンな状態から開始した。対象はR02・R03の試験資材と手順。
+
+| 指摘 | 修正前の再現 | 修正内容と結果 |
+| --- | --- | --- |
+| T02-B-01（P2）誤認証の対象 | 両モードのログイン候補が共通だった。既存ログインを指定して承認を模擬すると、info・debugともB01 → B03 → B04に到達した。ログインや水準の重複指定では後の値が採用された。 | 実試験の引数解析でモード別の許可対象を照合し、同じ値の繰り返しを含む重複指定を拒否する。正常確認は両ログイン、誤認証は一時ログインだけを受理した。既存ログインでの誤認証は両水準とも終了コード2。パスワード入力・製品起動・承認確認はいずれも0回。 |
+| T02-B-02（P3）合成試験のOS依存 | ChatGPTのLinux環境で `test_terminal_report_and_cleanup` が `run.Failure: platform` で停止した。修正前にMacでLinux/x86_64を模擬し、12件中同じ1件の停止を再現した。 | この合成試験の実行中だけOS・CPU判定をDarwin・arm64に固定した。別の試験でLinux/arm64とDarwin/x86_64を個別に模擬し、実試験用と予行用の両入口が資材作成・候補検証より前に拒否することを確認した。 |
+
+- Bの合成回帰は、既存12件を含む15件がMacで全件成功。Linux/x86_64を模擬した再実行も15件成功した。修正後のLinux実機実行は未確認。sa・許可外・未指定・不正なログイン／水準、同値・異値の重複指定を拒否した。許可された一時ログインでもB01失敗なら承認確認に進まず、承認なしならB03に進まず、B03異常ならB04に進まない。秘密情報の非記録、中断した子の回収、一時資材削除も成功した。
+- 同じmacOS 26.6 ARM64配布候補で隔離予行を1回実施。正常確認のみの2起動と、B01 → B03 → B04の両水準6起動がすべて期待どおり。正常・回復の計6起動は終了0、模擬認証失敗2起動は固定分類・空のstdout・終了1。8起動すべてで秘密情報検査成功、強制終了0、全子回収、一時資材削除済み。予行は合成ログインと自分で確保したループバックポートを使う。実試験のモード別制限は `live_b.py` の入口に置き、製品の認証仕様と予行の接続経路は変更していない。
+- T02-Aの自己検査と4群209判定が成功。Aの試験資材・共有ピアに差分はなく、Aの配布候補18起動は前節の実績。今回のBの予行でZIPと本体のSHA-256が冒頭の期待値に一致した。
+
+### 後日、再レビューと管理者承認を経て行う実試験
+
+**実試験は未承認・未実施。** 管理者がVPSで行った読み取り専用調査によると、既存ログイン `nyanql_probe_login` は `is_disabled=0`、`is_policy_checked=1`、`is_expiration_checked=0`、`is_locked=0`、`bad_password_count=0`、`is_expired=0` だった。ロック閾値、残りの許容試行回数、リセット条件は未確定。一時ログイン `nyanql_t02_login` と対応するDBユーザーの存在件数はいずれも0で、両方とも未作成。
+
+| モード | 指定できるログイン | 実施前の条件 |
+| --- | --- | --- |
+| `positive` | `nyanql_probe_login` または `nyanql_t02_login` | 選択したログインとDBユーザーが準備済みで、管理者が正常確認を承認していること。 |
+| `approved-failure` | `nyanql_t02_login` のみ | 管理者が一時ログイン・DBユーザーを別途準備し、ロック条件、試行枠、リセット条件と回復手段を確認していること。info・debugそれぞれに誤認証1回の個別承認が必要。 |
+
+既存ログインは誤認証対象から除外する。既定ログインはなく、sa・許可外のログインは全モードで拒否する。引数不備・重複は実行準備前に終了コード2で停止する。同じMac・保管先での二重実行はロックで止める。一時ログインの準備前、条件未確定、試行枠不足、または承認がない水準のB03・B04は未実施のままとする。
 
 1. レビュー受理後、Macの対話端末でリポジトリのルートに移動する。次のコマンドでブランチ・HEAD・変更の有無と、冒頭のZIP・展開済み本体の期待ハッシュを照合する。管理者が許可したトンネル（`127.0.0.1:11433`）、専用DB `nyanql_sqlserver_test`、専用CA `$HOME/.config/nyanql-probe/ca.pem`、有効な資格情報が揃ってから次へ進む。実行器のDB設定は `sqlserver`、SQL Server認証、`DBPasswordEnv`、`DBTrustServerCertificate=false`、最大・アイドル接続数ともに2。MCP stdioのみを起動する。
 
@@ -172,32 +192,32 @@ T01と段階03は合格済み。段階04は進行中。既存配布物の `ssl/l
    (cd "$HOME/NyanQL-stage04-efb9386" && shasum -a 256 NyanQL_macos-arm64.zip extracted/release_package/NyanQL)
    ```
 
-2. 同じシェルで、レビューで確定した**ログイン名だけ**を設定する。パスワードはシェルに入力せず、実行器の非表示プロンプトで入力する。親環境の値は利用せず、該当起動に必要な値だけを子に渡す。一時設定には環境変数名を記載する。
+2. 同じシェルで、**正常確認用**に承認されたログイン名だけを設定する。パスワードは実行器の非表示プロンプトで入力する。該当起動に必要な値だけを子に渡し、一時設定には環境変数名を記載する。
 
    ```bash
-   printf '承認された専用ログイン名を入力してください '; IFS= read -r T02_LOGIN
+   printf '正常確認用に承認されたログイン名を入力してください '; IFS= read -r T02_POSITIVE_LOGIN
    ```
 
 3. **正常確認のみ**を行う。info、debugの順にB01・B02・B05を検査する。B02の条件外は未確認として記録する。いずれかで異常があれば、後続の操作を止める。
 
    ```bash
-   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py positive --login "$T02_LOGIN"
+   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py positive --login "$T02_POSITIVE_LOGIN"
    ```
 
-4. **B03・B04を別途承認された場合のみ**、承認された水準の1行だけを実行する。それぞれ同じ水準でB01をやり直し、成功後、端末に示す「B03・ログイン名・水準・1回」の確認語が一致した場合にだけB03へ進む。B03成功後は新しいプロセスでB04を1回行う。例外、失敗、Ctrl-Cで停止し、別の資格情報への切替や再試行は行わない。infoの結果と残り枠を確認し、debug用の承認がある場合に限ってdebugを実施する。
+4. **一時ログインでのB03・B04を別途承認された場合のみ**、承認された水準の1行だけを実行する。下記では対象名を `nyanql_t02_login` に固定している。この一時ログインの有効なパスワードを非表示で入力する。それぞれ同じ水準でB01を実施し、成功後、端末の「B03・ログイン名・水準・1回」の確認語が一致した場合だけB03へ進む。B03成功後は新しいプロセスでB04を1回行う。例外、失敗、Ctrl-Cで停止する。再試行・他ログインへの切替は行わない。infoの結果と残り枠を確認し、debug用の承認がある場合に限ってdebugを実施する。
 
    info用のコマンド
 
    ```bash
-   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py approved-failure --login "$T02_LOGIN" --level info
+   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py approved-failure --login nyanql_t02_login --level info
    ```
 
    debug用のコマンド
 
    ```bash
-   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py approved-failure --login "$T02_LOGIN" --level debug
+   "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t02/live_b.py approved-failure --login nyanql_t02_login --level debug
    ```
 
 5. 実行ごとに端末冒頭で表示する `$HOME/NyanQL-stage04-efb9386/t02-b-live-*/result.json` のパスを、失敗分・中断分も含め実行順にCodexへ伝える。終了コード0は選択した手順の完了を表す。B02未確認、異常、証跡欠落、終了コードが0以外の場合は自動でやり直さず、どの操作で停止したかと保存先を伝える。資格情報、CA、生ログは送付不要。
 
-**次の判断**　T02-Bの準備内容をChatGPTがレビューし、管理者の読み取り専用調査を踏まえて対象ログイン、試行枠と回復可否を確定する。実SQL ServerでのB01〜B05、T02全体および段階04全体の判定は残っている。
+**次の判断**　T02-B試験準備の指摘2件についてChatGPTの再レビューを待つ。実DB試験は別途、管理者による準備と承認を要する。実SQL ServerでのB01〜B05、T02全体および段階04全体は未判定。

@@ -22,7 +22,8 @@ from b_output import PASSWORD, TOOLS, check_logs, inspect_failed_capture, requir
 
 ROOT = Path.home() / "NyanQL-stage04-efb9386"
 DB = "nyanql_sqlserver_test"
-LOGINS = ("nyanql_probe_login", "nyanql_t02_login")
+FAILURE_LOGIN = "nyanql_t02_login"
+LOGINS = ("nyanql_probe_login", FAILURE_LOGIN)
 LEVELS = ("info", "debug")
 
 
@@ -179,13 +180,21 @@ def arguments(argv):
         def error(self, message):
             self.exit(2, "モード・専用ログイン・ログ水準の指定を確認してください。\n")
 
+    class StoreOnce(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            if getattr(namespace, self.dest) is not None:
+                parser.error("duplicate option")
+            setattr(namespace, self.dest, values)
+
     parser = Parser(allow_abbrev=False)
     parser.add_argument("mode", choices=("positive", "approved-failure"))
-    parser.add_argument("--login", choices=LOGINS, required=True)
-    parser.add_argument("--level", choices=LEVELS)
+    parser.add_argument("--login", choices=LOGINS, required=True, action=StoreOnce)
+    parser.add_argument("--level", choices=LEVELS, action=StoreOnce)
     opts = parser.parse_args(argv)
     if (opts.mode == "approved-failure") != (opts.level is not None):
         parser.error("level")
+    if opts.mode == "approved-failure" and opts.login != FAILURE_LOGIN:
+        parser.error("failure login")
     return opts
 
 
