@@ -18935,23 +18935,89 @@ func r03LiveResult(body []byte, rows any) bool {
 		json.Unmarshal(envelope.Result, rows) == nil
 }
 
-func r03LiveRecovery(t *testing.T, f r03LiveFiles, controlID int) {
+func r03LiveReadHealth(ctx context.Context, f r03LiveFiles, controlID int) (string, bool) {
+	body, err := executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
+	if err != nil {
+		return fmt.Sprintf("SQL実行失敗 SQL Server番号=%d", r03LiveNumber(err)), false
+	}
+	var rows []map[string]json.RawMessage
+	if !r03LiveResult(body, &rows) {
+		return "成功応答・結果配列を取得できません", false
+	}
+	if len(rows) != 1 {
+		return fmt.Sprintf("結果行数=%d（期待1）", len(rows)), false
+	}
+	// ログに出すのは固定4列の整数か診断区分だけ。欠落・NULLを0として扱わない。
+	field := func(name string) string {
+		raw, ok := rows[0][name]
+		if !ok {
+			return "列なし"
+		}
+		if string(raw) == "null" {
+			return "NULL"
+		}
+		if _, err := strconv.ParseInt(string(raw), 10, 32); err != nil {
+			return "整数以外"
+		}
+		return string(raw)
+	}
+	id, value := field("session_id"), field("test_value")
+	depth, state := field("transaction_count"), field("transaction_state")
+	session, _ := strconv.Atoi(id)
+	return fmt.Sprintf("セッション=%s 値=%s @@TRANCOUNT=%s XACT_STATE()=%s", id, value, depth, state),
+		session > 0 && session != controlID && value == "1" && depth == "0" && state == "0"
+}
+
+func r03LiveRecovery(t *testing.T, f r03LiveFiles, controlID int, phase string) {
 	t.Helper()
-	defer r03LiveInUse(t, db, 1)
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
-	body, err := executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
-	var rows []map[string]any
-	if err != nil || !r03LiveResult(body, &rows) || len(rows) != 1 {
-		t.Fatalf("独立要求の実行失敗 SQL Server番号=%d", r03LiveNumber(err))
+	observation, ok := r03LiveReadHealth(ctx, f, controlID)
+	r03LiveInUse(t, db, 1)
+	if !ok {
+		t.Fatalf("%s 独立要求の照合失敗 %s", phase, observation)
 	}
-	row := rows[0]
-	id, ok := row["session_id"].(float64)
-	if !ok || id <= 0 || int(id) == controlID || row["test_value"] != float64(1) ||
-		row["transaction_count"] != float64(0) || row["transaction_state"] != float64(0) {
-		t.Fatal("独立要求の値・セッション・トランザクション状態が不正")
+	t.Logf("%s 独立要求 %s", phase, observation)
+}
+
+func TestR03LiveRecoveryResult(t *testing.T) {
+	f := r03LiveSQLFiles(t)
+	probe := &r06Connector{}
+	pool := sql.OpenDB(probe)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { pool.Close(); db, dbType = oldDB, oldType })
+	for _, tc := range []struct {
+		name, column, dbType string
+		index                int
+		value                driver.Value
+		want                 string
+		ok                   bool
+	}{
+		{"正常", "session_id", "INT", 1, int64(56), "セッション=56 値=1 @@TRANCOUNT=0 XACT_STATE()=0", true},
+		{"制御と同じ接続", "session_id", "INT", 1, int64(55), "セッション=55", false},
+		{"対照値不一致", "test_value", "INT", 0, int64(0), "値=0", false},
+		{"未完了Tx", "transaction_count", "INT", 2, int64(1), "@@TRANCOUNT=1", false},
+		{"Tx異常", "transaction_state", "SMALLINT", 3, int64(-1), "XACT_STATE()=-1", false},
+		{"列なし", "other", "INT", 2, int64(0), "@@TRANCOUNT=列なし", false},
+		{"NULL", "transaction_state", "SMALLINT", 3, nil, "XACT_STATE()=NULL", false},
+		{"文字列", "transaction_count", "NVARCHAR", 2, "非公開の値", "@@TRANCOUNT=整数以外", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe.columns = []string{"test_value", "session_id", "transaction_count", "transaction_state"}
+			probe.meta = []r06Meta{{name: "INT"}, {name: "INT"}, {name: "INT"}, {name: "SMALLINT"}}
+			probe.row = []driver.Value{int64(1), int64(56), int64(0), int64(0)}
+			probe.columns[tc.index], probe.meta[tc.index].name, probe.row[tc.index] = tc.column, tc.dbType, tc.value
+			calls := probe.calls
+			observation, ok := r03LiveReadHealth(t.Context(), f, 55)
+			if ok != tc.ok || !strings.Contains(observation, tc.want) || strings.Contains(observation, "非公開の値") {
+				t.Fatalf("独立要求の照合結果が不正: %s", observation)
+			}
+			if probe.calls != calls+1 || probe.query != r03LiveHealth || len(probe.args) != 0 {
+				t.Fatal("独立要求のSQL実行が不正")
+			}
+		})
 	}
-	t.Logf("独立要求 セッション=%d 値=1 @@TRANCOUNT=0 XACT_STATE()=0", int(id))
 }
 
 func r03LiveCase(t *testing.T, overall context.Context, f r03LiveFiles, params map[string]any, query, route, mode string, controlID int) {
@@ -19138,6 +19204,7 @@ WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
 	}
 	t.Logf("対照 セッション=%d 先頭2行・対象件数0を確認", prefix[0].Session)
 	r03LiveInUse(t, pool, 1)
+	r03LiveRecovery(t, f, controlID, "ロック前対照")
 
 	// BEGINの応答を失った場合も、同じ専有接続で独立した期限付きROLLBACKを試みる。
 	defer func() {
@@ -19189,7 +19256,7 @@ WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
 	for _, tc := range r03LiveCases {
 		if !t.Run(tc.route+tc.mode, func(t *testing.T) {
 			// 途中の検証失敗でも独立要求と解放を記録する。制御Txの終了は全ケースの後。
-			defer r03LiveRecovery(t, f, controlID)
+			defer r03LiveRecovery(t, f, controlID, "取消し後")
 			r03LiveCase(t, overall, f, params, query, tc.route, tc.mode, controlID)
 		}) {
 			return
