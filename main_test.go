@@ -16930,7 +16930,8 @@ type r06Meta struct {
 }
 
 type r06Connector struct {
-	panicLengthOnce bool // 2列目のメタデータ取得だけで一度失敗させる。
+	sqlitePath      string // 指定時は別接続から確定行を照合する。
+	panicLengthOnce bool   // 2列目のメタデータ取得だけで一度失敗させる。
 	closed          int
 	meta            []r06Meta
 	extra           [][]driver.Value
@@ -16945,7 +16946,11 @@ type r06Connector struct {
 
 func (c *r06Connector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
 func (c *r06Connector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.Driver().Open(":memory:")
+	path := c.sqlitePath
+	if path == "" {
+		path = ":memory:"
+	}
+	conn, err := c.Driver().Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -21390,12 +21395,10 @@ func TestR08SQLServerConditionalSchema(t *testing.T) {
 }
 
 func TestR08PublishedOutputSchema(t *testing.T) {
+	// 設定検証を省いた内部関数の試験。登録可能な構成はTestR08LoadedMCPToolsで検証する。
 	// 「計測列」はこのドライバが与える名前。SQL Serverでの無名式の列名はT12で観測する。
 	c := &r06Connector{columns: []string{"計測列"}, meta: []r06Meta{{name: "NVARCHAR"}}, row: []driver.Value{"abc"}}
-	pool := sql.OpenDB(c)
-	oldDB, oldType := db, dbType
-	db, dbType = pool, "sqlserver"
-	t.Cleanup(func() { db, dbType = oldDB, oldType; pool.Close() })
+	r08UseProbe(t, c)
 	dir := t.TempDir()
 	first, last := filepath.Join(dir, "first.sql"), filepath.Join(dir, "last.sql")
 	writeTestFile(t, first, "SELECT 1 AS first;")
@@ -21442,5 +21445,264 @@ func TestR08PublishedOutputSchema(t *testing.T) {
 	resolved, err := resolveAPISchema(api)
 	if err != nil || resolved.OutputSource != schemaSourceOutCheck || resolved.Output["title"] != "explicit" {
 		t.Fatalf("明示スキーマが優先されません: %v %v", resolved, err)
+	}
+}
+
+func r08UseProbe(t *testing.T, c *r06Connector) {
+	t.Helper()
+	pool := sql.OpenDB(c)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = oldDB, oldType; pool.Close() })
+}
+
+func TestR08LoadedSQLAPI(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api.json")
+	writeTestFile(t, filepath.Join(dir, "first.sql"), "UPDATE saved SET n=n+1;")
+	writeTestFile(t, filepath.Join(dir, "tool.js"), "({ok:true})")
+	for _, tc := range []struct{ target, reason string }{
+		{`{"sql":["first.sql"]}`, "invalid backing API"},
+		{`{"script":"tool.js","sql":["first.sql"]}`, "if script is set, sql cannot be specified"},
+		{`{"script":"missing.js"}`, "script must be a regular file"},
+	} {
+		writeTestFile(t, path, `{"op":`+tc.target+`,"local":{"type":"mcp","transport":"stdio","tools":["op"]}}`)
+		if _, err := loadAPIConfigFile(path); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Fatalf("設定 %s の拒否理由=%v", tc.target, err)
+		}
+	}
+	c := &r06Connector{meta: []r06Meta{{name: "NVARCHAR"}}, row: []driver.Value{"abc"}}
+	r08UseProbe(t, c)
+	if _, err := db.Exec("CREATE TABLE saved(n INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, path, `{"op":{"sql":["first.sql","last.sql"]}}`)
+	for _, tc := range []struct {
+		source, bound, column string
+		known                 bool
+	}{
+		{`SELECT /*v*/"sample";`, "SELECT @p1;", "計測列", false},
+		{`SELECT /*v*/"sample" AS actual;`, "SELECT @p1 AS actual;", "actual", true},
+		{`SELECT UPPER(/*v*/'x');`, "SELECT UPPER(@p1);", "計測列", false},
+	} {
+		writeTestFile(t, filepath.Join(dir, "last.sql"), tc.source)
+		c.columns = []string{tc.column}
+		loaded, err := loadAPIConfigFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detail := httptest.NewRecorder()
+		handleNyanDetailWithSnapshot(loaded.Snapshot, detail, httptest.NewRequest("GET", "/nyan/op", nil))
+		if detail.Code != 200 {
+			t.Fatal(detail.Body.String())
+		}
+		schema := decodeTestJSONObject(t, detail.Body.Bytes())["outputSchema"].(map[string]any)
+		wantSchema, err := json.Marshal(sqlResultSetOutputSchema(c.columns, tc.known))
+		if err != nil || !reflect.DeepEqual(schema, decodeTestJSONObject(t, wantSchema)) {
+			t.Fatalf("最終SQL %q の公開スキーマ=%v", tc.source, schema)
+		}
+		req := httptest.NewRequest("POST", "/op", strings.NewReader(`{"v":"abc"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		queries, execs := c.calls, c.execCalls
+		handleRequestWithSnapshot(loaded.Snapshot, rec, req)
+		body := decodeTestJSONObject(t, rec.Body.Bytes())
+		want := map[string]any{"success": true, "status": float64(200), "result": []any{map[string]any{tc.column: "abc"}}}
+		if rec.Code != 200 || !reflect.DeepEqual(body, want) || validateJSONSchemaValue(schema, body) != nil || c.calls-queries != 1 || c.execCalls-execs != 1 || c.query != tc.bound || !reflect.DeepEqual(c.args, []driver.NamedValue{{Ordinal: 1, Value: "abc"}}) {
+			t.Fatalf("%q のHTTP応答=%v Query=%d Exec=%d 最終SQL=%q 引数=%v", tc.source, body, c.calls-queries, c.execCalls-execs, c.query, c.args)
+		}
+	}
+}
+
+// 実際に読み込んだサーバーを使い、stdioは同じセッションで初期化から後続要求まで処理する。
+func r08MCPClient(t *testing.T, snapshot *APIConfigSnapshot, name string) func(string) map[string]any {
+	t.Helper()
+	server := snapshot.Definitions[name]
+	if server.Transport == "stdio" {
+		client, serverIO := net.Pipe()
+		if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			err := serveMCPStdio(serverIO, serverIO, snapshot, name, server)
+			serverIO.Close()
+			done <- err
+		}()
+		t.Cleanup(func() {
+			client.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+		decoder := json.NewDecoder(client)
+		send := func(body string) map[string]any {
+			t.Helper()
+			if _, err := fmt.Fprintln(client, body); err != nil {
+				t.Fatal(err)
+			}
+			var response map[string]any
+			if err := decoder.Decode(&response); err != nil {
+				t.Fatal(err)
+			}
+			return response["result"].(map[string]any)
+		}
+		init := send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"r08","version":"1"}}}`)
+		if init["protocolVersion"] != mcpProtocolVersion20251125 {
+			t.Fatal(init)
+		}
+		if _, err := fmt.Fprintln(client, `{"jsonrpc":"2.0","method":"notifications/initialized"}`); err != nil {
+			t.Fatal(err)
+		}
+		return send
+	}
+	return func(body string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/"+name, strings.NewReader(body))
+		req.Header.Set("Origin", "https://client.example")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion20251125)
+		rec := httptest.NewRecorder()
+		handleMCPRequestWithSnapshot(snapshot, rec, req, name, server)
+		if rec.Code != 200 {
+			t.Fatalf("MCP HTTP=%d %s", rec.Code, rec.Body.String())
+		}
+		return decodeTestJSONObject(t, rec.Body.Bytes())["result"].(map[string]any)
+	}
+}
+
+func TestR08LoadedMCPTools(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	c := &r06Connector{sqlitePath: filepath.Join(dir, "saved.db"), columns: []string{"id", "amount"}, meta: []r06Meta{{name: "BIGINT"}, {"DECIMAL", 38, 18, true}}, row: []driver.Value{int64(math.MaxInt64), []byte(r06WideDecimal)}}
+	r08UseProbe(t, c)
+	reader, err := sql.Open("sqlite3", c.sqlitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	if _, err := reader.Exec("CREATE TABLE saved(n INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for file, src := range map[string]string{
+		"api.json": `{
+			"precise":{"script":"precise.js","paramCheck":"input.js","outCheck":"output.js"},
+			"operation":{"script":"operation.js"},
+			"http_mcp":{"type":"mcp","transport":"streamable_http","allowedOrigins":["https://client.example"],"tools":["precise","operation"]},
+			"local_mcp":{"type":"mcp","transport":"stdio","tools":["precise","operation"]}}`,
+		"input.js":    `const nyanInputSchema={type:"object",properties:{id:{type:"string"},amount:{type:"string"}},required:["id","amount"],additionalProperties:false}; ({success:true,status:200});`,
+		"output.js":   `const nyanOutputSchema={type:"object",properties:{values:{type:"array",items:{type:"object",properties:{id:{type:"string"},amount:{type:"string"}},required:["id","amount"]}}},required:["values"]}; ({success:true,status:200});`,
+		"precise.js":  `const nyanAcceptedParams={legacy:0}; ({values:nyanRunSQL("./precise.sql",{id:nyanAllParams.id,amount:nyanAllParams.amount})});`,
+		"precise.sql": `SELECT CAST(/*id*/'0' AS BIGINT) AS id, CAST(/*amount*/'0' AS DECIMAL(38,18)) AS amount;`,
+		"save.sql":    `INSERT INTO saved(n) VALUES (/*n*/0);`,
+		"output.sql":  `UPDATE items SET n=1 OUTPUT inserted.id, inserted.amount;`,
+		"limit.sql":   `SELECT id, amount FROM items WHERE id IN (/*ids*/1);`,
+		"failure.sql": `INSERT INTO r08_private_missing(n) VALUES (1);`,
+		"operation.js": `const nyanAcceptedParams={op:"",n:0};
+			let value;
+			switch(nyanAllParams.op) {
+			case "save": value=nyanRunSQL("./save.sql",{n:nyanAllParams.n}); break;
+			case "output": value=nyanRunSQL("./output.sql"); break;
+			case "limit": value=nyanRunSQL("./limit.sql",{ids:Array(nyanAllParams.n).fill(1)}); break;
+			case "caught":
+				nyanRunSQL("./save.sql",{n:nyanAllParams.n});
+				try {nyanRunSQL("./failure.sql")} catch(e) {value="caught"}
+				break;
+			}
+			({value:value});`,
+	} {
+		writeTestFile(t, filepath.Join(dir, file), src)
+	}
+	loaded, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"http_mcp", "local_mcp"} {
+		t.Run(name, func(t *testing.T) {
+			send := r08MCPClient(t, loaded.Snapshot, name)
+			list := send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)["tools"].([]any)
+			if len(list) != 2 {
+				t.Fatal(list)
+			}
+			tools := map[string]map[string]any{}
+			for _, entry := range list {
+				tool := entry.(map[string]any)
+				tools[tool["name"].(string)] = tool
+			}
+			input := tools["precise"]["inputSchema"].(map[string]any)
+			args := map[string]any{"id": "9223372036854775807", "amount": r06WideDecimal}
+			legacy := tools["operation"]["inputSchema"].(map[string]any)
+			if _, present := tools["operation"]["outputSchema"]; present || validateJSONSchemaValue(input, args) != nil || validateJSONSchemaValue(input, map[string]any{"legacy": 0}) == nil || legacy["properties"].(map[string]any)["op"] == nil {
+				t.Fatalf("ツール定義=%v", list)
+			}
+			call := func(tool string, args map[string]any) map[string]any {
+				t.Helper()
+				b, err := json.Marshal(map[string]any{"name": tool, "arguments": args})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":` + string(b) + "}")
+			}
+			success := func(result map[string]any, want map[string]any) {
+				t.Helper()
+				body := result["structuredContent"]
+				txt := result["content"].([]any)[0].(map[string]any)["text"].(string)
+				if result["isError"] == true || !reflect.DeepEqual(body, want) || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(txt)), body) {
+					t.Fatalf("ツール応答=%v 期待=%v", result, want)
+				}
+			}
+			rows := []any{map[string]any{"id": args["id"], "amount": args["amount"]}}
+			precise := func() {
+				t.Helper()
+				before := c.calls
+				res := call("precise", args)
+				success(res, map[string]any{"values": rows})
+				schema := tools["precise"]["outputSchema"].(map[string]any)
+				if err := validateJSONSchemaValue(schema, res["structuredContent"]); err != nil || validateJSONSchemaValue(schema, map[string]any{"result": rows}) == nil {
+					t.Fatalf("JSの応答と出力スキーマ %v %v", schema, err)
+				}
+				if c.calls != before+1 || c.query != "SELECT CAST(@p1 AS BIGINT) AS id, CAST(@p2 AS DECIMAL(38,18)) AS amount;" || !reflect.DeepEqual(c.args, []driver.NamedValue{{Ordinal: 1, Value: args["id"]}, {Ordinal: 2, Value: args["amount"]}}) {
+					t.Fatalf("精密文字列のバインド %q %v", c.query, c.args)
+				}
+			}
+			precise()
+			key := 10*i + 1
+			op := func(op string, n int) map[string]any { return call("operation", map[string]any{"op": op, "n": n}) }
+			queries, execs := c.calls, c.execCalls
+			success(op("save", key), map[string]any{"value": map[string]any{"rowsAffected": float64(1)}})
+			success(op("output", 0), map[string]any{"value": rows})
+			if c.calls != queries+1 || c.execCalls != execs+1 || c.query != "UPDATE items SET n=1 OUTPUT inserted.id, inserted.amount;" {
+				t.Fatal("通常更新と直接OUTPUTの呼出しが不一致")
+			}
+			success(op("limit", 1), map[string]any{"value": rows})
+			if c.query != "SELECT id, amount FROM items WHERE id IN (@p1);" || len(c.args) != 1 {
+				t.Fatal("上限未満の対照SQLが不一致")
+			}
+			for _, failure := range []string{"limit", "caught"} {
+				queries, execs = c.calls, c.execCalls
+				n := key + 1
+				if failure == "limit" {
+					n = 2099
+				}
+				res := op(failure, n)
+				if res["isError"] != true || res["structuredContent"] != nil || res["content"].([]any)[0].(map[string]any)["text"] != "Tool execution failed" {
+					t.Fatalf("%s のエラー応答=%v", failure, res)
+				}
+				wantExec := 0
+				if failure == "caught" {
+					wantExec = 2
+				}
+				if c.calls != queries || c.execCalls-execs != wantExec {
+					t.Fatalf("%s Query=%d Exec=%d", failure, c.calls-queries, c.execCalls-execs)
+				}
+				precise()
+			}
+			var kept, rolledBack int
+			err := reader.QueryRow("SELECT count(CASE WHEN n=? THEN 1 END),count(CASE WHEN n=? THEN 1 END) FROM saved", key, key+1).Scan(&kept, &rolledBack)
+			if err != nil || kept != 1 || rolledBack != 0 {
+				t.Fatalf("別接続の確定行 正常=%d 例外捕捉=%d err=%v", kept, rolledBack, err)
+			}
+		})
 	}
 }

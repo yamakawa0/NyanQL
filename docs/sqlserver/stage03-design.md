@@ -2,7 +2,7 @@
 
 2026年12月17日。開発指示書 v1.0 第7節・R08（6ページ）を、段階01の基準 `f92cf355f44ee687e35422d23a89cde369c69414` と製品ソース `850e047c06610fc6223516d3e83ec0b936300a6e` で比較した。指示書の例は[12月3日の作成者回答](clarifications-2026-12-03.md)と[12月10日確定の入力契約](stage03-types.md#precise-input-contract)を優先する。
 
-**`4193774` の設計調査・文書整備はChatGPTレビュー済み・受理。** R08-01・02・04は変更不要。R08-03の評価Cを受けたP2修正は[再レビュー待ち](#r08-03-fix)。下表は発見時の評価である。
+**`4193774` の設計調査・文書整備はChatGPTレビュー済み・受理。** R08-01・02・04は変更不要。R08-03の評価Cを受けた[通常のテスト値に関する修正](#r08-03-fix)は `4c61d74` で受理された。下表は発見時の評価である。
 
 | 要件 | 評価 | 判定を支える事実 |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Aは現行構造で充足、Bは充足し将来の変更時に留意、CはSQL S
 <a id="r08-03-schema"></a>
 ### C　投影した2Wayパラメータの既定値が必須列名になる
 
-R08の共有判定とT12の「出力スキーマと実出力が一致する」に関係する。自動生成スキーマを使うSQL Server APIで、SQLに送られない文字列をクライアントが必須列名として受け取る。`resolveAPISchema` を使うAPI詳細（`handleNyanDetailWithSnapshot`）・MCPのツール定義（`buildMCPToolDefinition`）が影響を受ける。明示的なoutCheckの `nyanOutputSchema` は優先される。SQL実行・値のバインド・実行時の列名取得は別途正常な経路を通る。
+R08の共有判定とT12の「出力スキーマと実出力が一致する」に関係する。自動生成スキーマを使うSQL Server APIで、SQLに送られない文字列をクライアントが必須列名として受け取る。`resolveAPISchema` を使うAPI詳細（`handleNyanDetailWithSnapshot`）が影響を受ける。MCPのツール定義（`buildMCPToolDefinition`）にも同じ関数を使うが、SQLだけのAPIをツールに指定した設定は読込時に拒否される。明示的なoutCheckの `nyanOutputSchema` は優先される。SQL実行・値のバインド・実行時の列名取得は別途正常な経路を通る。
 
 `850e047` の `main.go`・`internal` と固定Modulesを作業ツリー外に展開し、同一パッケージの診断から `dbType="sqlserver"`、`v="abc"` で `prepareSQLExecution` と `generateSQLOutputSchemaFromSource` を呼んだ。次は2026年12月17日のオフライン実測。第3列は実行SQLを `tsql.Analyze` した `Columns()` と、自動スキーマの `result.items` の照合である。
 
@@ -90,7 +90,7 @@ R08の共有判定とT12の「出力スキーマと実出力が一致する」�
 <a id="r08-03-fix"></a>
 ### R08-03（P2）の修正と回帰結果
 
-**R08-03のP2修正完了・ChatGPT再レビュー待ち。** 2026年12月17日の修正開始時、`feature/sqlserver` のHEADと追跡先は `4193774c44e2ed4988108c720333b2538bcf9bd9` で一致し、作業ツリーはクリーンだった。[本体試験](../../main_test.go)に先に回帰試験を追加し、上記の発見時の診断を自動試験でも再現した。
+**`4c61d74` の通常の2Wayテスト値に対する修正はChatGPTレビュー済み・受理。** 2026年12月17日の修正開始時、`feature/sqlserver` のHEADと追跡先は `4193774c44e2ed4988108c720333b2538bcf9bd9` で一致し、作業ツリーはクリーンだった。[本体試験](../../main_test.go)に先に回帰試験を追加し、上記の発見時の診断を自動試験でも再現した。
 
 [main.go](../../main.go) の `sqlParameterDefaultEnd` に、バインド時のコメント名・テスト値の認識条件をそのまま取り出した。SQL Serverの静的解析では [tsql.AnalyzeTemplate](../../internal/tsql/result.go) が引用・コメント・IF／BEGIN／ENDを識別し、通常のブロックコメントにだけこの認識処理を適用する。バインド対象はテスト値の末尾まで読み飛ばし、1個の変数式として解析する。`Result.Columns` は変数式単独なら列名不明、明示AS別名があればその名前を返す。条件評価、配列展開、引数上限の検査はここでは行わない。実行時の `prepareSQLExecution` はバインド後のSQLを従来どおり `tsql.Analyze` に渡す。
 
@@ -111,7 +111,7 @@ R08の共有判定とT12の「出力スキーマと実出力が一致する」�
 
 `TestR08SQLServerConditionalSchema` では、条件付きの列は列名を限定せず、条件付きOUTPUTは `result` の形を限定せず、OUTPUT INTOのみは更新になることを確認した。さらに、条件を含めると2,099引数となるSQLでも静的な別名を公開できた。実行時は条件を含めたときだけ上限超過、除外時は1引数のQueryとなった。
 
-`TestR08PublishedOutputSchema` は2つのSQLファイルを持つAPIを使用する。API詳細とMCP `tools/list` の出力スキーマは一致。`tools/call` はQueryを2回、Execを0回呼び、最後のSQL・引数は `SELECT @p1;`・`["abc"]` だった。計測用ドライバの返却行 `{"計測列":"abc"}` は両版で応答に届いた。その応答を試験側で公開スキーマに照合すると、修正前は不適合、修正後は適合だった。`result` に文字列を置いた対照は修正後も拒否される。明示 `nyanOutputSchema` の優先も確認した。「計測列」は試験ドライバで指定した名前。無名式の実際のSQL Server列名の照合は[段階04のT12](stage04-test-plan.md)に残る。
+`TestR08PublishedOutputSchema` は2つのSQLファイルを持つAPIを `newAPIConfigSnapshot` で直接組み立てる内部関数の単体試験である。MCPの設定読込を省略している。API詳細とMCP `tools/list` の出力スキーマは一致。`tools/call` はQueryを2回、Execを0回呼び、最後のSQL・引数は `SELECT @p1;`・`["abc"]` だった。計測用ドライバの返却行 `{"計測列":"abc"}` は両版で応答に届いた。その応答を試験側で公開スキーマに照合すると、修正前は不適合、修正後は適合だった。`result` に文字列を置いた対照は修正後も拒否される。明示 `nyanOutputSchema` の優先も確認した。「計測列」は試験ドライバで指定した名前。無名式の実際のSQL Server列名の照合は[段階04のT12](stage04-test-plan.md)に残る。
 
 **射影に実配列を渡す場合の留保**　`SELECT /*v*/[1,2] AS actual;` に、上表の単一値と異なる実入力 `v=[1,2]` を渡す対照も作業ツリー外で調べた。修正前・後ともに生成SQLは `SELECT @p1,@p2 AS actual;`、引数は2件、Queryである。自動入力スキーマの `v` は `{}` で、出力は `actual` のみを許す。実行SQLの射影は2式あり、先頭の式には別名がない。これは実入力によって結果列数が変わる既存の境界で、テスト値を列名にする今回のP2とは発生条件が異なる。実DBの列名・JSONキーは未観測。射影での実配列まで保証するか、その場合に出力スキーマをどう公開するかは別途判断事項とする。現行の配列展開と明示AS別名の契約を維持した。
 
@@ -127,6 +127,46 @@ R08の共有判定とT12の「出力スキーマと実出力が一致する」�
 | 静的検査・ビルド | 成功 | `go vet ./...`、gofmt、`git diff --check`、`go build -trimpath`（`main.go` 指定）。本体はMach-O arm64。リンク警告は従来のGoオブジェクト13.0とリンク対象12.3の差のみ。 |
 
 4DBの公開設定・内部名・記号・スキーマ分岐・型変換・API応答の変更はない。共通バインドから取り出した名前・テスト値の判定は以前と同じで、`TestR04ExistingDialects` では4製品のSQLと引数の型・値・個数、R05・R06では分類・結果スキーマとJSONの互換性を照合した。SQL Serverの実接続、既存4製品すべての実接続回帰、配布物の総合試験は今回未実施。
+
+<a id="r08-loaded-tools"></a>
+### 追加指摘A　設定読込を通したSQL APIとMCP
+
+開始時のHEAD・追跡先・originの `feature/sqlserver` は `4c61d74a9cd359242389b4550fefd8c4ad38a9d7` で一致し、作業ツリーはクリーンだった。同コミットのパラメータ認識の共有、SQL Server専用 `AnalyzeTemplate`、13射影・条件と上限の試験、既存4DBの実行処理維持、配布READMEとT10の訂正はChatGPTレビュー済み・受理。`TestR08PublishedOutputSchema` の受理範囲は内部関数の単体試験である。
+
+基準 `f92cf355f44ee687e35422d23a89cde369c69414` と `4c61d74` で、`decodeAPIConfigDefinition`、`loadAPIConfigFile` とその読込処理、`validateConfiguredAPIExtensions`、`validateMCPServerConfig` は同一。通常APIには `script` と `sql` を併記できず、MCPは実在する通常ファイルの `script` を持つAPIを参照する。`resolveAPISchema`、`buildMCPToolDefinition`、`executeMCPToolForStdio` の関数本体も同一。`handleMCPToolCall` の差分はAPI実行とPushへのHTTP親contextの引継ぎである。
+
+| これまでの証跡 | MCPに関して確認した範囲 |
+| --- | --- |
+| R03 エラー・期限 | `TestR03DriverErrorRoutes`、`TestR03SQLRequestCancellation`、`TestR03SQLBackgroundDeadlines` はSQL APIを参照する手組みのツールでハンドラの固定文・親取消し・stdioでの期限を計測。接続失敗時の子プロセス終了試験は受付前の挙動。 |
+| R04 引数上限 | `TestSQLServerParameterLimitAcrossRoutes` のMCPは複数SQLの定義を直接参照する。先行書込みと上限拒否はこの内部構成での観測。独立プローブでの2,098件の実測は別の証跡。 |
+| R05 行結果・通常更新 | `TestR05Routes` の `r05Route` はSQL定義を直接参照。MCPに格納したSQL APIの更新 `{}` や0行 `[]` はこの構成での値。実際のツールではJSが `nyanRunSQL` の結果を整形できる。 |
+| R06 精密入出力・異常 | `TestR06InputPrecision`、`TestR06JSONAcrossRoutes`、`TestR06PreciseAPIExampleRoutes`、`TestR06ColumnMetadataPanicRoutes` のMCPは設定読込を省略。精密値、スキーマ拒否とチェック拒否、エラー後の再要求は各ハンドラの実績。SQLから生成した入力スキーマがJSツールに自動継承される契約はない。 |
+| R07 Tx・同時実行・通信断 | 実DB試験は複数SQLや共有JS等で確定行・回復を照合した。MCPツール登録や両トランスポートを通した実測は含まない。 |
+| R08 スキーマ | `TestR08PublishedOutputSchema` はSQLだけのAPIを直接参照。基準のMCP設定試験 `TestNyan8CompatibleMCPConfigurationAndRouting` は実ファイルを読むが、SQL Serverの計測値と両トランスポートの結果を照合する試験ではない。 |
+
+`TestR08LoadedSQLAPI` と `TestR08LoadedMCPTools` は一時 `api.json` と実ファイルを `loadAPIConfigFile` で読む。設定読込と製品ハンドラでの応答は実測し、Queryの列名・メタデータ・返却値は計測用ドライバで与えた。指摘A単独でR03〜R08・MCP・API詳細・既存DBの関連回帰は最上位68件成功、失敗0、明示実DB用8件スキップ。新設の2試験は競合検出付きでも成功した。
+
+| 設定・入口 | 確認結果 |
+| --- | --- |
+| 設定拒否 | SQLだけのAPIを参照するツール、同じAPIへのscript/sql併記、実在しないツール用scriptを各々の検証理由で拒否。 |
+| 通常SQL API | `GET /nyan/op` の自動出力スキーマを `POST /op` の応答に照合。先頭の更新をExec、最後のSELECTをQueryで実行。応答にはSELECTの結果だけが残り、最後の無別名パラメータ・`UPPER` 式では列名自由の行配列、`AS actual` では必須列 `actual`。最後のSQLの引数はすべて文字列 `abc` 1個。 |
+| 設定可能なMCP | 許可Origin付きHTTPと、`initialize` → `notifications/initialized` を通した同一stdioセッションで `tools/list`・`tools/call` を実行。精密値ツールはparamCheckの `nyanInputSchema` がJSの `nyanAcceptedParams` に優先し、outCheckの `nyanOutputSchema` が `values` を必須とする。別ツールはJSの旧入力定義を使い、出力定義は省略された。参照したSQLの自動出力スキーマはどちらにも掲載されない。 |
+| 両トランスポートでの成功応答 | JSの `nyanRunSQL` が精密文字列2個を別引数にしてQuery。固定したBIGINT最大値・DECIMAL(38,18)の文字列がJSの `values` に届き、明示スキーマに適合した。通常更新はExecで `rowsAffected:1`、直接OUTPUTはQueryで行配列。各オブジェクト応答のtextをJSONとして読み、structuredContentと比較した。 |
+| 上限・失敗・回復 | 同一SQLで1要素のINはQuery、2,099要素ではQuery・Execとも0回。共有JSの先行INSERT後に次のINSERTが失敗し、JSが例外を捕捉しても要求は失敗。別のSQLite接続から、先に正常終了したキー1件、失敗要求のキー0件を確認。両失敗は `isError:true`、textは `Tool execution failed`、structuredContentなし。各失敗直後の精密SELECTは成功。 |
+
+<a id="r08-array-projection"></a>
+### 射影に実配列を渡した場合の観測
+
+`4c61d74` の実行準備と入出力スキーマ生成をオフラインで呼び出した。Aは `SELECT /*v*/[1,2] AS actual;`、Bは `SELECT /*ids*/1 AS actual WHERE 1 IN (/*ids*/1);`。すべてQuery。列数は生成SQLのSELECT一覧に並ぶ式の数である。
+
+| 入力 | Aの生成SQL ／ 引数（順序どおり） | Bの生成SQL ／ 引数（順序どおり） | 列数 A・B |
+| --- | --- | --- | --- |
+| `[]` | `SELECT NULL AS actual;` ／ 0件 | `SELECT NULL AS actual WHERE 1 IN (NULL);` ／ 0件 | 1 |
+| `[10]` | `SELECT @p1 AS actual;` ／ `[10]` | `SELECT @p1 AS actual WHERE 1 IN (@p2);` ／ `[10,10]` | 1 |
+| `[10,20]` | `SELECT @p1,@p2 AS actual;` ／ `[10,20]` | `SELECT @p1,@p2 AS actual WHERE 1 IN (@p3,@p4);` ／ `[10,20,10,20]` | 2 |
+| `[10,20,30]` | `SELECT @p1,@p2,@p3 AS actual;` ／ `[10,20,30]` | `SELECT @p1,@p2,@p3 AS actual WHERE 1 IN (@p4,@p5,@p6);` ／ `[10,20,30,10,20,30]` | 3 |
+
+入力スキーマはいずれもobject、追加プロパティ可。Aは必須 `v` の定義が `{}`、Bは同名の単一値とIN配列の推定が競合し、必須 `ids` の定義が `{}` だった。出力スキーマは常にSQL成功応答の行配列、行は `actual` が必須で追加プロパティ不可。展開後の列数は実入力に依存し、2要素以上ではASが付くのは最後の式だけである。Bの行を観測する実DB試験では、WHEREが真になるよう配列に1を含める。通常の `IN (/*ids*/1)` は引き続き保証対象。射影の無名列の実名、同名列が行mapで上書きされる可能性と値の保持は、[T12](stage04-test-plan.md)で実結果と照合してから保証範囲を判断する。
 
 ## R08-04　設定の取得・利用・保護
 
