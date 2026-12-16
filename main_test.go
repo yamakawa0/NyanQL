@@ -19510,31 +19510,31 @@ func (s r07InsertStmt) ExecContext(ctx context.Context, args []driver.NamedValue
 	return result, err
 }
 
-// Aは製品要求が終了した後も同じ専有接続を使う。キー順の表全体で余分な行や既存値の変化も検出する。
-func r07CheckRows(t *testing.T, parent context.Context, a *sql.Conn, table, phase string, want []r07Row) {
+// 製品要求とは別の観測用接続から読む。キー順の表全体で余分な行や既存値の変化も検出する。
+func r07CheckRows(t *testing.T, parent context.Context, observer *sql.Conn, table, phase string, want []r07Row) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	rows, err := a.QueryContext(ctx, "SELECT item_key,item_value FROM "+table+" ORDER BY item_key")
+	rows, err := observer.QueryContext(ctx, "SELECT item_key,item_value FROM "+table+" ORDER BY item_key")
 	if err != nil {
-		t.Fatalf("%s AのSELECT 期待=%v 実測=取得失敗 番号=%d 期限超過=%t", phase, want, r03LiveNumber(err), ctx.Err() != nil)
+		t.Fatalf("%s 観測接続のSELECT 期待=%v 実測=取得失敗 番号=%d 期限超過=%t", phase, want, r03LiveNumber(err), ctx.Err() != nil)
 	}
 	defer rows.Close()
 	var got []r07Row
 	for rows.Next() {
 		var row r07Row
 		if err := rows.Scan(&row[0], &row[1]); err != nil {
-			t.Fatalf("%s AのScan 期待=%v 読取済み=%v 番号=%d", phase, want, got, r03LiveNumber(err))
+			t.Fatalf("%s 観測接続のScan 期待=%v 読取済み=%v 番号=%d", phase, want, got, r03LiveNumber(err))
 		}
 		got = append(got, row)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatalf("%s Aの読取終了 期待=%v 読取済み=%v 番号=%d 期限超過=%t", phase, want, got, r03LiveNumber(err), ctx.Err() != nil)
+		t.Fatalf("%s 観測接続の読取終了 期待=%v 読取済み=%v 番号=%d 期限超過=%t", phase, want, got, r03LiveNumber(err), ctx.Err() != nil)
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("%s Aの確定行（キー・値）期待=%v 実測=%v", phase, want, got)
+		t.Fatalf("%s 観測接続の確定行（キー・値）期待=%v 実測=%v", phase, want, got)
 	}
-	t.Logf("%s Aの確定行（キー・値）=%v", phase, got)
+	t.Logf("%s 観測接続の確定行（キー・値）=%v", phase, got)
 }
 
 type r07Case struct {
@@ -19777,4 +19777,705 @@ func TestR07ConstraintNumbers(t *testing.T) {
 			t.Errorf("主キー違反の識別またはJSの公開番号不一致 期待=%d,%t 実測=%d,%t,JS番号%d", tc.number, tc.wantPK, trace[0].number, trace[0].primaryKey, r07ProductNumber(jsErr))
 		}
 	}
+}
+
+// C01〜C08の観測は要求contextにだけ付ける。記録は要求のgoroutineが書き、
+// 先頭行の通知または終了通知を受けた後にだけ試験側が読む。
+type t08Key struct{}
+type t08Read struct {
+	session  int64
+	physical driver.Conn
+	query    string
+	args     []driver.NamedValue
+	row      []driver.Value
+}
+type t08Request struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
+	ready         chan int64
+	release       chan struct{}
+	done          chan struct{}
+	reads         []*t08Read
+	inserts       r07Trace
+	body          []byte
+	err           error
+	create        string
+	created       bool
+	begins        int64
+	observerReady chan struct{}
+}
+
+func (r *t08Request) observe(ctx context.Context, session int64, physical driver.Conn, query string, args []driver.NamedValue) func([]driver.Value) {
+	read := &t08Read{session: session, physical: physical, query: query, args: append([]driver.NamedValue(nil), args...)}
+	r.reads = append(r.reads, read)
+	first := len(r.reads) == 1
+	return func(row []driver.Value) {
+		// 対象SELECTの列は整数と文字列のみ。
+		read.row = append([]driver.Value(nil), row...)
+		if first && r.ready != nil {
+			r.ready <- session
+			select {
+			case <-r.release:
+			case <-ctx.Done():
+			}
+		}
+	}
+}
+
+// C04の正常要求が借りた物理接続で、実際のBeginTxの直前に試験表だけを作る。
+// 作成後は製品Txが同じ接続を保持する。試験側でTxを開始・確定しない。
+func t08SetupBeforeBegin(ctx context.Context, c driver.ConnPrepareContext) error {
+	r, _ := ctx.Value(t08Key{}).(*t08Request)
+	if r == nil || r.create == "" {
+		return nil
+	}
+	stmt, err := c.PrepareContext(ctx, r.create)
+	if err != nil {
+		return err
+	}
+	_, err = stmt.(driver.StmtExecContext).ExecContext(ctx, nil)
+	r.created = err == nil
+	return errors.Join(err, stmt.Close())
+}
+
+// 成功側の本物のCOMMITが完了した後、照合側が空いた接続を取得するまで
+// プールへの返却だけを待たせる。二つの書込みやCOMMIT/ROLLBACKの順序は拘束しない。
+type t08Committed struct {
+	driver.Tx
+	request *t08Request
+}
+
+func (tx t08Committed) Commit() error {
+	err := tx.Tx.Commit()
+	if err == nil {
+		select {
+		case <-tx.request.observerReady:
+		case <-tx.request.ctx.Done():
+		}
+	}
+	return err
+}
+func t08Begin(ctx context.Context, c interface {
+	driver.ConnPrepareContext
+	driver.ConnBeginTx
+}, opts driver.TxOptions) (driver.Tx, error) {
+	if err := t08SetupBeforeBegin(ctx, c); err != nil {
+		return nil, err
+	}
+	tx, err := c.BeginTx(ctx, opts)
+	r, _ := ctx.Value(t08Key{}).(*t08Request)
+	if err == nil && r != nil {
+		r.begins++
+		if r.observerReady != nil {
+			return t08Committed{tx, r}, nil
+		}
+	}
+	return tx, err
+}
+
+type t08Connector struct{ r03LiveConnector }
+type t08Conn struct{ r03LiveConn }
+
+func (c t08Connector) Connect(ctx context.Context) (driver.Conn, error) {
+	raw, err := c.r03LiveConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return t08Conn{raw.(r03LiveConn)}, nil
+}
+func (c t08Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return t08Begin(ctx, c.sqlServerConn, opts)
+}
+
+type t08Stmt struct {
+	*mssql.Stmt
+	conn    t08Conn
+	query   string
+	request *t08Request
+}
+
+func (c t08Conn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+	stmt, err := c.r03LiveConn.PrepareContext(ctx, q)
+	r, _ := ctx.Value(t08Key{}).(*t08Request)
+	if err != nil || r == nil {
+		return stmt, err
+	}
+	return t08Stmt{stmt.(*mssql.Stmt), c, q, r}, nil
+}
+func (s t08Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	first := s.request.observe(ctx, s.conn.session, s.conn.sqlServerConn, s.query, args)
+	rows, err := s.Stmt.QueryContext(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return &r03LiveRows{rows.(*mssql.Rows), first}, nil
+}
+func (s t08Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	res, err := s.Stmt.ExecContext(ctx, args)
+	s.request.inserts.record(s.conn.session, args, err)
+	return res, err
+}
+
+// オフラインではSQLiteの接続ごとの自動コミット状態を読み、SQL Serverの
+// システム関数と結果列メタデータのみ置き換える。確定行はファイルDBから読む。
+type t08SQLiteConnector struct {
+	r07SQLiteConnector
+	mu   sync.Mutex
+	next int64
+}
+type t08SQLiteConn struct {
+	*sqlite3.SQLiteConn
+	session int64
+}
+
+func (c *t08SQLiteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	raw, err := c.r07SQLiteConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.next++
+	return &t08SQLiteConn{raw.(r07SQLiteConn).SQLiteConn, c.next}, nil
+}
+func (c *t08SQLiteConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return t08Begin(ctx, c.SQLiteConn, opts)
+}
+
+type t08SQLiteRows struct {
+	driver.Rows
+	first func([]driver.Value)
+}
+
+func (r *t08SQLiteRows) Next(dst []driver.Value) error {
+	err := r.Rows.Next(dst)
+	if err == nil && r.first != nil {
+		r.first(dst)
+		r.first = nil
+	}
+	return err
+}
+func (r *t08SQLiteRows) ColumnTypeDatabaseTypeName(i int) string {
+	if r.Columns()[i] == "label" {
+		return "NVARCHAR"
+	}
+	return "INT"
+}
+func (c *t08SQLiteConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	state := "0"
+	if !c.AutoCommit() {
+		state = "1"
+	}
+	local := strings.NewReplacer("@@SPID", strconv.FormatInt(c.session, 10), "@@TRANCOUNT", state, "XACT_STATE()", state).Replace(q)
+	var first func([]driver.Value)
+	if r, _ := ctx.Value(t08Key{}).(*t08Request); r != nil {
+		first = r.observe(ctx, c.session, c, q, args)
+	}
+	rows, err := c.SQLiteConn.QueryContext(ctx, local, args)
+	if err != nil {
+		return nil, err
+	}
+	return &t08SQLiteRows{rows, first}, nil
+}
+func (c *t08SQLiteConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	res, err := c.SQLiteConn.ExecContext(ctx, q, args)
+	if r, _ := ctx.Value(t08Key{}).(*t08Request); r != nil {
+		var constraint sqlite3.Error
+		if errors.As(err, &constraint) && constraint.ExtendedCode == sqlite3.ErrConstraintPrimaryKey {
+			err = mssql.Error{Number: 2627}
+		}
+		r.inserts.record(c.session, args, err)
+	}
+	return res, err
+}
+
+const t08Projection = "SELECT CAST(/*id*/0 AS int) AS request_id, CAST(/*label*/'x' AS nvarchar(80)) AS label, CAST(@@SPID AS int) AS session_id, @@TRANCOUNT AS depth WHERE /*id*/0 IN (/*ids*/0)"
+
+type t08Files struct {
+	one, two, script, health string
+	snapshot                 *APIConfigSnapshot
+}
+
+func t08MakeFiles(t *testing.T) t08Files {
+	dir := t.TempDir()
+	f := t08Files{one: filepath.Join(dir, "one.sql"), two: filepath.Join(dir, "two.sql"), health: filepath.Join(dir, "health.sql")}
+	writeTestFile(t, f.one, t08Projection)
+	writeTestFile(t, f.two, strings.ReplaceAll(t08Projection, "*/", "2*/"))
+	writeTestFile(t, f.health, r03LiveHealth)
+	f.snapshot = newAPIConfigSnapshot(map[string]APIConfig{"child": {SQL: []string{f.two}}}, filepath.Join(dir, "api.json"), [32]byte{})
+	f.script = writeTestScript(t, fmt.Sprintf(`globalThis.requestLabel = nyanAllParams.label;
+const first = nyanRunSQL(%q, nyanAllParams)[0];
+const child = nyanCallMe({api:"child", id2:nyanAllParams.id2, label2:nyanAllParams.label2, ids2:nyanAllParams.ids2});
+const last = nyanRunSQL(%q, {id:nyanAllParams.id, label:globalThis.requestLabel, ids:nyanAllParams.ids})[0];
+({success:true,status:200,result:[first,child.result[0],last]})`, f.one, f.one))
+	return f
+}
+
+type t08Group struct {
+	ctx  context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+}
+
+func t08NewGroup(parent context.Context) *t08Group {
+	ctx, stop := context.WithTimeout(parent, 20*time.Second)
+	return &t08Group{ctx: ctx, stop: stop}
+}
+func (g *t08Group) close() { g.stop(); g.wg.Wait() }
+
+type t08Run func(context.Context) ([]byte, error)
+
+func (g *t08Group) start(run t08Run, hold bool, create string) *t08Request {
+	ctx, cancel := context.WithTimeout(g.ctx, 15*time.Second)
+	r := &t08Request{ctx: ctx, cancel: cancel, done: make(chan struct{}), create: create}
+	if create != "" {
+		r.observerReady = make(chan struct{})
+	}
+	if hold {
+		r.ready = make(chan int64, 1)
+		r.release = make(chan struct{})
+	}
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		defer close(r.done)
+		defer cancel()
+		r.body, r.err = run(context.WithValue(ctx, t08Key{}, r))
+	}()
+	return r
+}
+
+func (r *t08Request) first(t *testing.T) int64 {
+	t.Helper()
+	select {
+	case spid := <-r.ready:
+		return spid
+	case <-r.done:
+		t.Fatalf("先頭行の同期前に要求終了 取得行=%d SQL Server番号=%d エラー種別=%T", len(r.reads), r07ProductNumber(r.err), r.err)
+	case <-r.ctx.Done():
+		t.Fatalf("先頭行の同期期限 %v", r.ctx.Err())
+	}
+	return 0
+}
+func (r *t08Request) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(18 * time.Second):
+		t.Fatal("製品要求の終了を期限内に確認できません")
+	}
+}
+
+func t08Overlap(t *testing.T, a, b int64) {
+	t.Helper()
+	s := db.Stats()
+	t.Logf("両要求の先頭行 SPID=%d,%d InUse=%d Open=%d 上限=%d", a, b, s.InUse, s.OpenConnections, s.MaxOpenConnections)
+	if a <= 0 || b <= 0 || a == b || s.InUse != 2 || s.OpenConnections != 2 || s.MaxOpenConnections != 2 {
+		t.Fatal("2つの異なる接続で実行の重なりを確認できません")
+	}
+}
+
+// 各呼出し専用のmapと配列。2要求の配列長も変える。
+func t08Params(id int64) map[string]any {
+	label := fmt.Sprintf("要求%d・山田'O", id)
+	ids := []int64{id}
+	if id%2 == 0 {
+		ids = []int64{-1, id, -2}
+	}
+	return map[string]any{"id": id, "label": label, "ids": ids, "id2": id + 100, "label2": label + "・子", "ids2": []int64{id + 100}}
+}
+
+func (f t08Files) run(route string, id int64) t08Run {
+	return func(ctx context.Context) ([]byte, error) {
+		params := t08Params(id)
+		if route == "C02" {
+			body, err := runScriptInExecution(ctx, f.snapshot, []string{f.script}, params, APIRuntimeConfig{}, false, nil)
+			return []byte(body), err
+		}
+		files := []string{f.one}
+		if route == "C03" {
+			files = append(files, f.two)
+		}
+		return executeSQLAPIInExecution(ctx, route, files, params, nil)
+	}
+}
+
+type t08Row struct {
+	ID      int64  `json:"request_id"`
+	Label   string `json:"label"`
+	Session int64  `json:"session_id"`
+	Depth   int64  `json:"depth"`
+}
+
+func t08CheckRead(t *testing.T, call *t08Read, p map[string]any, suffix string, session, depth int64) t08Row {
+	t.Helper()
+	id, label := p["id"+suffix].(int64), p["label"+suffix].(string)
+	ids := p["ids"+suffix].([]int64)
+	values := []any{id, label, id}
+	var slots []string
+	for i, v := range ids {
+		values = append(values, v)
+		slots = append(slots, fmt.Sprintf("@p%d", 4+i))
+	}
+	wantSQL := "SELECT CAST(@p1 AS int) AS request_id, CAST(@p2 AS nvarchar(80)) AS label, CAST(@@SPID AS int) AS session_id, @@TRANCOUNT AS depth WHERE @p3 IN (" + strings.Join(slots, ",") + ")"
+	var args []driver.NamedValue
+	for i, v := range values {
+		args = append(args, driver.NamedValue{Ordinal: i + 1, Value: v})
+	}
+	wantRow := []driver.Value{id, label, session, depth}
+	if call.session != session || call.query != wantSQL || !reflect.DeepEqual(call.args, args) || !reflect.DeepEqual(call.row, wantRow) {
+		t.Errorf("要求%dの結果・別引数 期待=%v 引数=%v 実測=%v 引数=%v SPID=%d SQL一致=%t", id, wantRow, args, call.row, call.args, call.session, call.query == wantSQL)
+	}
+	t.Logf("SELECTの先頭行=%v SPID=%d 別引数%d個", call.row, call.session, len(call.args))
+	return t08Row{id, label, session, depth}
+}
+func t08CheckResult(t *testing.T, r *t08Request, route string, id, session int64) {
+	t.Helper()
+	r.wait(t)
+	p := t08Params(id) // 製品に渡したmapとは独立した期待値。
+	steps := []string{""}
+	var depth int64
+	switch route {
+	case "C02":
+		steps = []string{"", "2", ""}
+		depth = 1
+	case "C03":
+		steps = []string{"", "2"}
+		depth = 1
+	}
+	if r.begins != depth {
+		t.Errorf("要求%v BeginTx成功回数 期待%d 実測%d", p["id"], depth, r.begins)
+	}
+	if r.err != nil || len(r.reads) != len(steps) || len(r.inserts) != 0 {
+		t.Fatalf("%s 要求%v 成功・SELECT%d回を期待 実測=%d回 エラー種別=%T 番号=%d", route, p["id"], len(steps), len(r.reads), r.err, r07ProductNumber(r.err))
+	}
+	var want, got []t08Row
+	for i, suffix := range steps {
+		want = append(want, t08CheckRead(t, r.reads[i], p, suffix, session, depth))
+	}
+	if route != "C02" {
+		want = want[len(want)-1:]
+	}
+	if !r03LiveResult(r.body, &got) || !reflect.DeepEqual(got, want) {
+		t.Errorf("%s 製品の返却行 期待=%v 実測=%v", route, want, got)
+	}
+}
+
+func t08Recovery(t *testing.T, f t08Files, keep driver.Conn) {
+	t.Helper()
+	g := t08NewGroup(context.Background())
+	defer g.close()
+	run := func(ctx context.Context) ([]byte, error) {
+		return executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
+	}
+	a, b := g.start(run, true, ""), g.start(run, true, "")
+	u, v := a.first(t), b.first(t)
+	t08Overlap(t, u, v)
+	close(a.release)
+	close(b.release)
+	found := false
+	for _, r := range []*t08Request{a, b} {
+		r.wait(t)
+		if len(r.reads) != 1 {
+			t.Fatalf("回復要求のQuery回数 期待1 実測%d", len(r.reads))
+		}
+		read := r.reads[0]
+		found = found || read.physical == keep
+		detail, ok := r03LiveHealthResult(r.body, r.err, read.session, 0)
+		t.Log("独立した回復要求", detail)
+		if !ok {
+			t.Error("回復要求の値1・トランザクション数0・状態0のいずれかが不一致")
+		}
+	}
+	if keep != nil && !found {
+		t.Error("取消し対象外の物理接続を再利用できません")
+	}
+	r03LiveInUse(t, db, 0)
+}
+
+func t08Cancelled(t *testing.T, r *t08Request, reads int) {
+	t.Helper()
+	r.wait(t)
+	t.Logf("取消し応答 context.Canceled=%t 応答バイト=%d Query=%d Exec=%d", errors.Is(r.err, context.Canceled), len(r.body), len(r.reads), len(r.inserts))
+	if !errors.Is(r.err, context.Canceled) || errors.Is(r.err, context.DeadlineExceeded) || r07ProductNumber(r.err) != 0 || len(r.body) != 0 || len(r.reads) != reads || len(r.inserts) != 0 {
+		t.Fatalf("明示取消し・空本文・Query%d回・Exec0回を期待 エラー種別=%T 番号=%d", reads, r.err, r07ProductNumber(r.err))
+	}
+}
+
+// 2要求が先頭行を保有したまま、database/sqlが後続要求を待機キューに入れるまで待つ。
+func t08AwaitWaiters(t *testing.T, ctx context.Context, before sql.DBStats, waiters []*t08Request) {
+	t.Helper()
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s := db.Stats()
+		if s.OpenConnections != 2 || s.InUse != 2 {
+			t.Fatalf("接続待機中 Open/InUse 期待2/2 実測%d/%d", s.OpenConnections, s.InUse)
+		}
+		for _, r := range waiters {
+			select {
+			case <-r.done:
+				t.Fatalf("待機確認前に後続要求が終了 エラー種別=%T", r.err)
+			default:
+			}
+		}
+		n := s.WaitCount - before.WaitCount
+		if n == int64(len(waiters)) {
+			t.Logf("後続%d件が待機中 WaitCount差=%d Open=%d InUse=%d", len(waiters), n, s.OpenConnections, s.InUse)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("接続待機の期限 期待%d 実測%d", len(waiters), n)
+		case <-tick.C:
+		}
+	}
+}
+
+func t08Conflict(t *testing.T, g *t08Group, f t08Files, live bool) {
+	t.Helper()
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	name := "##nyanql_r07_" + hex.EncodeToString(nonce[:])
+	table := "[" + name + "]"
+	dir := t.TempDir()
+	files := []string{f.one}
+	for i := 1; i <= 2; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("insert%d.sql", i))
+		writeTestFile(t, path, fmt.Sprintf("INSERT INTO %s (item_key,item_value) VALUES (/*k%d*/0,/*v%d*/0)", table, i, i))
+		files = append(files, path)
+	}
+	var owner *t08Request
+	var observer *sql.Conn
+	t.Cleanup(func() {
+		// groupの終了後なので、CREATEの成否を読み、失敗時も使用可能な枠で後始末できる。
+		if owner == nil || !owner.created {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		var err error
+		drop := "DROP TABLE "
+		if observer == nil {
+			drop = "DROP TABLE IF EXISTS " // 途中失敗時は生成元セッションが既に解放された可能性がある。
+			observer, err = db.Conn(ctx)
+		}
+		if err != nil {
+			t.Errorf("C04 DROP用接続取得失敗 番号=%d", r03LiveNumber(err))
+			return
+		}
+		defer func() {
+			if err := observer.Close(); err != nil {
+				t.Errorf("照合用接続の返却失敗 番号=%d", r03LiveNumber(err))
+			}
+		}()
+		if _, err := observer.ExecContext(ctx, drop+table); err != nil {
+			t.Errorf("C04 DROP失敗 番号=%d", r03LiveNumber(err))
+			return
+		}
+		q := "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=@p1"
+		if live {
+			q = "SELECT CASE WHEN OBJECT_ID(N'tempdb..'+@p1,N'U') IS NULL THEN 0 ELSE 1 END"
+		}
+		var count int
+		err = observer.QueryRowContext(ctx, q, name).Scan(&count)
+		if err != nil || count != 0 {
+			t.Errorf("C04 DROP後の存在件数 期待0 実測%d 番号=%d", count, r03LiveNumber(err))
+			return
+		}
+		t.Log("C04 試験表の後始末成功、存在件数0")
+	})
+	writeParams := func(id int64, duplicate bool) map[string]any {
+		p := t08Params(id)
+		p["k1"], p["v1"], p["k2"], p["v2"] = id, id*10, id+1, id*10+1
+		if duplicate {
+			p["k2"] = id
+		}
+		return p
+	}
+	newWrite := func(id int64, duplicate bool) t08Run {
+		return func(ctx context.Context) ([]byte, error) {
+			return executeSQLAPIInExecution(ctx, "C04", files, writeParams(id, duplicate), nil)
+		}
+	}
+	normal := newWrite(101, false)
+	owner = g.start(normal, true, "CREATE TABLE "+table+" (item_key INT NOT NULL PRIMARY KEY, item_value INT NOT NULL)")
+	a := owner.first(t)
+	bad := newWrite(201, true)
+	failed := g.start(bad, true, "")
+	b := failed.first(t)
+	t08Overlap(t, a, b)
+	close(owner.release)
+	close(failed.release)
+	failed.wait(t)
+	checkWrites := func(r *t08Request, params map[string]any, session int64, duplicate bool) {
+		if r.begins != 1 {
+			t.Errorf("C04 SPID%d BeginTx成功回数 期待1 実測%d", session, r.begins)
+		}
+		if len(r.reads) != 1 || len(r.inserts) != 2 {
+			t.Errorf("C04 SPID%d SELECT/INSERT 期待1/2 実測%d/%d 番号=%d", session, len(r.reads), len(r.inserts), r07ProductNumber(r.err))
+			return
+		}
+		t08CheckRead(t, r.reads[0], params, "", session, 1)
+		for i, call := range r.inserts {
+			want := r07Row{params[fmt.Sprintf("k%d", i+1)].(int64), params[fmt.Sprintf("v%d", i+1)].(int64)}
+			bad := duplicate && i == 1
+			t.Logf("C04 SPID%d INSERT%d キー・値=%v 成功=%t 番号=%d", call.session, i+1, call.row, !call.failed, call.number)
+			if !call.bound || call.row != want || call.session != session || call.failed != bad || call.primaryKey != bad {
+				t.Errorf("C04 INSERT%d 期待 SPID%d キー・値%v 主キー違反%t 実測%+v", i+1, session, want, bad, call)
+			}
+		}
+		if duplicate {
+			if r.err == nil || errors.Is(r.err, context.Canceled) || errors.Is(r.err, context.DeadlineExceeded) || len(r.body) != 0 || r07ProductNumber(r.err) != r.inserts[1].number {
+				t.Errorf("C04 重複要求の代表番号 期待%d 実測%d 応答バイト%d", r.inserts[1].number, r07ProductNumber(r.err), len(r.body))
+			}
+		} else {
+			var response SQLResponse
+			if r.err != nil || json.Unmarshal(r.body, &response) != nil || !response.Success || response.Status != 200 || string(response.Result) != "{}" {
+				t.Errorf("C04 正常要求の成功応答が不一致 状態%d 番号%d", response.Status, r07ProductNumber(r.err))
+			}
+		}
+	}
+	checkWrites(failed, writeParams(201, true), b, true)
+	// Aはまだ製品処理中。空いた側だけを取り、AのCOMMIT後も生成元を再貸出ししない。
+	var err error
+	observer, err = db.Conn(g.ctx)
+	if err != nil {
+		t.Fatalf("C04 照合用接続の取得失敗 番号=%d", r03LiveNumber(err))
+	}
+	var actual int64
+	if err := observer.QueryRowContext(g.ctx, r03LiveSessionSQL).Scan(&actual); err != nil || actual <= 0 || actual == a {
+		t.Fatalf("C04 照合接続はAと別のSPIDを期待 A=%d 実測%d 番号=%d", a, actual, r03LiveNumber(err))
+	}
+	t.Logf("C04 生成元SPID=%d 照合用SPID=%d", a, actual)
+	close(owner.observerReady)
+	owner.wait(t)
+	checkWrites(owner, writeParams(101, false), a, false)
+	r07CheckRows(t, g.ctx, observer, table, "両要求終了後", []r07Row{{101, 1010}, {102, 1011}})
+}
+
+func t08Concurrency(t *testing.T, pool *sql.DB, live bool) {
+	t.Helper()
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	defer func() { db, dbType = oldDB, oldType }()
+	resetJavascriptInclude(t)
+	f := t08MakeFiles(t)
+	if live {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		var version, edition string
+		var level int
+		err := pool.QueryRowContext(ctx, `SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)),compatibility_level FROM sys.databases WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`, "nyanql_sqlserver_test", "nyanql_probe_login").Scan(&version, &edition, &level)
+		if err != nil {
+			t.Fatalf("専用DB・ログインの照合失敗 番号=%d", r03LiveNumber(err))
+		}
+		t.Logf("SQL Server %s %s 互換性=%d 接続上限=%d", version, edition, level, pool.Stats().MaxOpenConnections)
+	}
+	for _, id := range []string{"C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08"} {
+		if !t.Run(id, func(t *testing.T) {
+			var keep driver.Conn
+			// C04のDROP・照合接続返却の後。C08は全ケース終了時の独立要求。
+			t.Cleanup(func() { t08Recovery(t, f, keep) })
+			if id == "C08" {
+				return
+			}
+			g := t08NewGroup(t.Context())
+			defer g.close()
+			if id == "C04" {
+				t08Conflict(t, g, f, live)
+				return
+			}
+
+			routeA := id
+			if id == "C05" {
+				routeA = "C03" // 取消し対象は製品がTxを持つ複数SQL。
+			}
+			a, b := g.start(f.run(routeA, 1), true, ""), g.start(f.run(id, 2), true, "")
+			u, v := a.first(t), b.first(t)
+			t08Overlap(t, u, v)
+			switch id {
+			case "C05":
+				a.cancel()
+				t08Cancelled(t, a, 1)
+				if a.begins != 1 {
+					t.Fatalf("取消し対象のBeginTx成功回数 期待1 実測%d", a.begins)
+				}
+				t08CheckRead(t, a.reads[0], t08Params(1), "", u, 1)
+				// 健全な要求が接続を保持したまま、取消し側の枠でも後続読取りが成功する。
+				next := g.start(f.run(id, 3), false, "")
+				next.wait(t)
+				if len(next.reads) != 1 || next.reads[0].session == v {
+					t.Fatal("取消し側の接続枠で後続SELECTを確認できません")
+				}
+				t08CheckResult(t, next, id, 3, next.reads[0].session)
+				close(b.release)
+				t08CheckResult(t, b, id, 2, v)
+				keep = b.reads[0].physical
+			case "C06", "C07":
+				before := pool.Stats()
+				requestIDs := []int64{3}
+				if id == "C06" {
+					requestIDs = append(requestIDs, 4)
+				}
+				var waiting []*t08Request
+				for _, requestID := range requestIDs {
+					waiting = append(waiting, g.start(f.run(id, requestID), false, ""))
+				}
+				t08AwaitWaiters(t, g.ctx, before, waiting)
+				if id == "C07" {
+					waiting[0].cancel()
+					t08Cancelled(t, waiting[0], 0)
+				}
+				close(a.release)
+				close(b.release)
+				t08CheckResult(t, a, id, 1, u)
+				t08CheckResult(t, b, id, 2, v)
+				if id == "C06" {
+					for i, r := range waiting {
+						r.wait(t)
+						if len(r.reads) != 1 || (r.reads[0].session != u && r.reads[0].session != v) {
+							t.Fatalf("後続要求%dが先行接続を再利用できません エラー種別=%T", i+1, r.err)
+						}
+						t08CheckResult(t, r, id, requestIDs[i], r.reads[0].session)
+					}
+				}
+				s := pool.Stats()
+				n, d := s.WaitCount-before.WaitCount, s.WaitDuration-before.WaitDuration
+				t.Logf("待機終了 WaitCount差=%d WaitDuration差=%v Open=%d InUse=%d", n, d, s.OpenConnections, s.InUse)
+				if n != int64(len(waiting)) || d <= 0 || s.OpenConnections != 2 || s.InUse != 0 {
+					t.Error("接続待機数・待機時間・返却後のプール状態が不一致")
+				}
+			default:
+				close(a.release)
+				close(b.release)
+				t08CheckResult(t, a, id, 1, u)
+				t08CheckResult(t, b, id, 2, v)
+			}
+		}) {
+			return
+		}
+	}
+}
+func TestR07LiveConcurrency(t *testing.T) {
+	path, explicit := os.LookupEnv("NYANQL_SQLSERVER_CONCURRENCY_CONFIG")
+	if !explicit {
+		t.Skip("専用SQL Serverでの同時実行試験は端末から明示実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	p, err := sqlServerParams(cfg)
+	if err != nil {
+		t.Fatal("専用DBの接続設定が不正")
+	}
+	pool := sql.OpenDB(t08Connector{r03LiveConnector{&sqlServerConnector{p, sqlServerConnectionTimeout}}})
+	defer pool.Close()
+	configureDBPool(pool, cfg)
+	t08Concurrency(t, pool, true)
+}
+func TestR07ConcurrencyPlan(t *testing.T) {
+	pool := sql.OpenDB(&t08SQLiteConnector{r07SQLiteConnector: r07SQLiteConnector(filepath.Join(t.TempDir(), "t08.db") + "?_busy_timeout=5000")})
+	defer pool.Close()
+	pool.SetMaxOpenConns(2)
+	pool.SetMaxIdleConns(2)
+	t08Concurrency(t, pool, false)
 }

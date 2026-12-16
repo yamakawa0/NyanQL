@@ -12,14 +12,18 @@ if [[ ! -s "$HOME/.config/nyanql-probe/ca.pem" || ! -r "$HOME/.config/nyanql-pro
   exit 2
 fi
 test_timeout=90s
+scenarios=()
 case "${2:-connection}" in
   connection) test_name=TestSQLServerLiveConnection; config_env=NYANQL_SQLSERVER_LIVE_CONFIG ;;
   output) test_name=TestR05LiveOutput; config_env=NYANQL_SQLSERVER_OUTPUT_CONFIG ;;
   types) test_name=TestR06LiveTypes; config_env=NYANQL_SQLSERVER_TYPES_CONFIG ;;
   json) test_name=TestR06LiveJSON; config_env=NYANQL_SQLSERVER_JSON_CONFIG ;;
   timeout) test_name=TestR03LiveTimeout; config_env=NYANQL_SQLSERVER_TIMEOUT_CONFIG; test_timeout=180s ;;
-  transaction) test_name=TestR07LiveTransaction; config_env=NYANQL_SQLSERVER_TRANSACTION_CONFIG; test_timeout=150s ;;
-  *) printf '%s\n' '試験名はconnection、output、types、json、timeoutまたはtransactionを指定してください。' >&2; exit 2 ;;
+  transaction) test_name=TestR07LiveTransaction; config_env=NYANQL_SQLSERVER_TRANSACTION_CONFIG; test_timeout=150s
+    scenarios=(複数SQL正常 共有JS正常 複数SQL重複 共有JS重複 共有JS例外捕捉) ;;
+  concurrency) test_name=TestR07LiveConcurrency; config_env=NYANQL_SQLSERVER_CONCURRENCY_CONFIG; test_timeout=240s
+    scenarios=(C01 C02 C03 C04 C05 C06 C07 C08) ;;
+  *) printf '%s\n' '試験名はconnection、output、types、json、timeout、transactionまたはconcurrencyを指定してください。' >&2; exit 2 ;;
 esac
 if [[ "$(./nyanql.test -test.list "^$test_name$")" != "$test_name" ]]; then
   printf '%s\n' '指定した試験がバイナリに存在しません。' >&2
@@ -52,8 +56,8 @@ if [[ "$status" -eq 0 ]] && ! grep -Eq "^--- PASS: ${test_name} \\(" "$run/resul
   printf '%s\n' '対象試験の成功を確認できません（スキップまたは未実行）。' >&2
   status=1
 fi
-if [[ "$status" -eq 0 && "$test_name" == TestR07LiveTransaction ]]; then
-  for scenario in 複数SQL正常 共有JS正常 複数SQL重複 共有JS重複 共有JS例外捕捉; do
+if [[ "$status" -eq 0 && ${#scenarios[@]} -gt 0 ]]; then
+  for scenario in "${scenarios[@]}"; do
     if ! grep -Eq "^[[:space:]]+--- PASS: ${test_name}/${scenario} \\(" "$run/result.log"; then
       printf '対象ケースの成功を確認できません（%s）。\n' "$scenario" >&2
       status=1
