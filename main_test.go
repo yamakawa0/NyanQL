@@ -21706,3 +21706,54 @@ func TestR08LoadedMCPTools(t *testing.T) {
 		})
 	}
 }
+
+func TestR08ConditionalParameterBoundary(t *testing.T) {
+	old := dbType
+	dbType = "sqlserver"
+	t.Cleanup(func() { dbType = old })
+	const from = "\nFROM (SELECT 1 AS sample, 2 AS other) AS t;"
+	for _, name := range []string{"sample", "other"} {
+		source := `SELECT /*IF v != null*//*v*//*END*/"` + name + `"` + from
+		for _, tc := range []struct {
+			input  string
+			params map[string]any
+			expr   string
+			args   []any
+		}{
+			{"文字列", map[string]any{"v": "abc"}, "@p1", []any{"abc"}},
+			{"省略", map[string]any{}, `"` + name + `"`, nil},
+			{"null", map[string]any{"v": nil}, `"` + name + `"`, nil},
+		} {
+			t.Run(name+"/"+tc.input, func(t *testing.T) {
+				expanded := processConditionals(processWhereBlock(source, tc.params), tc.params)
+				query, args, rows, err := prepareSQLExecution(expanded, tc.params)
+				if query != "SELECT "+tc.expr+from || !reflect.DeepEqual(args, tc.args) || !rows || err != nil {
+					t.Fatalf("実行SQL=%q 引数=%#v Query=%t err=%v", query, args, rows, err)
+				}
+				got := generateSQLOutputSchemaFromSource(source)
+				if !reflect.DeepEqual(got, sqlResultSetOutputSchema(nil, false)) {
+					t.Errorf("元テンプレートの公開スキーマ=%v 実行SQL=%q 引数=%v", got, query, args)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ source, column string }{
+		{`SELECT /*IF v != null*//*v*//*END*/"sample" AS actual FROM t`, "actual"},
+		{`SELECT "sample" FROM t /*IF v != null*/ WHERE n=/*v*/'test' /*END*/`, "sample"},
+		{`SELECT "sample" /*IF v != null*/, /*v*/'test' AS extra /*END*/ FROM t`, ""},
+		{`SELECT /*IF v != null*//*v*//*END*/[sample] FROM t`, ""},
+		{`SELECT /*IF v != null*//*v*//*END*/sample FROM t`, "sample"},
+		{`SELECT /*v*//*IF flag != null*/-- 説明
+/*END*/"sample" FROM t`, ""},
+		{`SELECT /*IF flag != null*//*v*/-- 常にパラメータと識別子を隔てる
+/*END*/"sample" FROM t`, "sample"},
+	} {
+		var cols []string
+		if tc.column != "" {
+			cols = []string{tc.column}
+		}
+		if got := generateSQLOutputSchemaFromSource(tc.source); !reflect.DeepEqual(got, sqlResultSetOutputSchema(cols, cols != nil)) {
+			t.Errorf("列の確定範囲 %q: %v", tc.source, got)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package tsql
 
 import (
 	"errors"
+	"maps"
 	"strings"
 )
 
@@ -33,8 +34,31 @@ func tokenize(s string, parameterEnd func(string, string, int) int) ([]token, er
 	var tokens []token
 	depth, conditional, start := 0, 0, 0
 	groupConditional := false
+	// 未展開のテンプレートに限り、次のテスト値に隣接し得るコメント名を保持する。
+	// 条件を取り除いた経路は、その開始位置での候補をENDで合流させる。
+	var pending map[string]bool
+	var beforeBlock []map[string]bool
+	if parameterEnd != nil {
+		pending = make(map[string]bool)
+	}
 	for i := 0; i < len(s); {
 		at, c := i, s[i]
+		if len(pending) > 0 && !strings.ContainsRune(" \t\r\n", rune(c)) && !strings.HasPrefix(s[i:], "/*") {
+			end := -1
+			for name := range pending {
+				if end = parameterEnd(s, name, i); end > i {
+					break
+				}
+			}
+			clear(pending)
+			if end > i {
+				if depth == 0 {
+					tokens = append(tokens, token{"@P1", "@p1", conditional > 0})
+				}
+				i = end
+				continue
+			}
+		}
 		i++
 		key := ""
 		switch {
@@ -64,20 +88,22 @@ func tokenize(s string, parameterEnd func(string, string, int) int) ([]token, er
 			}
 			body := strings.TrimSpace(s[at+2 : i-2])
 			if strings.EqualFold(body, "BEGIN") || len(body) > 2 && strings.EqualFold(body[:2], "IF") && strings.ContainsRune(" \t\n\r", rune(body[2])) {
+				if parameterEnd != nil {
+					beforeBlock = append(beforeBlock, maps.Clone(pending))
+				}
 				conditional++
 				if depth > 0 {
 					groupConditional = true
 				}
 			} else if strings.EqualFold(body, "END") && conditional > 0 {
 				conditional--
-			} else if parameterEnd != nil {
-				if end := parameterEnd(s, body, i); end > i {
-					// 実行時と同じ変数式として解析する。条件・実値・引数数は評価しない。
-					if depth == 0 {
-						tokens = append(tokens, token{"@P1", "@p1", conditional > 0})
-					}
-					i = end
+				if parameterEnd != nil {
+					maps.Copy(pending, beforeBlock[conditional])
+					beforeBlock = beforeBlock[:conditional]
 				}
+			} else if parameterEnd != nil {
+				clear(pending)
+				pending[body] = true
 			}
 			continue
 		case c == '(':
@@ -283,8 +309,8 @@ func Analyze(source string) (Result, error) {
 	return AnalyzeTemplate(source, nil)
 }
 
-// AnalyzeTemplate は未展開のSQLを解析する。parameterEnd はSQL、コメント名、コメント直後の
-// 位置を受け取り、バインド対象ならテスト値の終了位置、対象外なら -1 を返す。
+// AnalyzeTemplate は未展開のSQLを解析する。parameterEnd はSQL、コメント名、テスト値候補の
+// 先頭位置を受け取り、バインド対象なら終了位置、対象外なら -1 を返す。
 func AnalyzeTemplate(source string, parameterEnd func(string, string, int) int) (Result, error) {
 	ts, err := tokenize(source, parameterEnd)
 	var s stream = ts

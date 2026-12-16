@@ -2,7 +2,9 @@
 
 **`4c61d74` の通常の2Wayテスト値に関するP2修正はChatGPTレビュー済み・受理。** `4193774` の設計調査・文書は受理済み。R08-01（B）・02（A）・04（A）の評価も受理済み。R08-03（C）は自動出力スキーマの修正とオフライン回帰を終えた。R08・段階03全体の最終判定は保留する。従来のAPI詳細とMCPの比較は内部関数の検証として受理した。実際の設定を読み込む試験の結果は[追加レビュー指摘A](stage03-design.md#r08-loaded-tools)に記録した。
 
-2026年12月17日の調査開始時、`feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は想定の `850e047c06610fc6223516d3e83ec0b936300a6e` で一致し、作業ツリーはクリーンだった。指示書 v1.0 第11章の段階03に対し、変更前の `f92cf355f44ee687e35422d23a89cde369c69414` と比較した。以下の合格・受理は各行に明記した実装・試験に限る。
+**段階03の追加レビュー指摘対応完了・ChatGPT最終レビュー待ち。** [条件展開後の認識と検証結果](stage03-design.md#r08-conditional-parameter)
+
+2026年12月17日の設計調査開始時、`feature/sqlserver` のHEADと追跡先 `origin/feature/sqlserver` は想定の `850e047c06610fc6223516d3e83ec0b936300a6e` で一致し、作業ツリーはクリーンだった。指示書 v1.0 第11章の段階03に対し、変更前の `f92cf355f44ee687e35422d23a89cde369c69414` と比較した。以下の合格・受理は各行に明記した実装・試験に限る。
 
 ## 要求別の実装・受理と残件
 
@@ -15,9 +17,9 @@
 | R05 結果行・更新件数。経路別応答を維持し、直接OUTPUTを追加 | `5691eb9`＋`18043e9`。main.goの `prepareSQLExecution`・`generateSQLOutputSchemaFromSource`、internal/tsql/result.go の `Analyze`。既存4DBのSELECT/RETURNINGを維持。 | 実DBの通常更新・直接OUTPUT・INTO、7経路の計測、OFFSET・THROWのP2修正は受理済み。[修正前後・実測](stage03-output.md) | T03・T05・T06・T12。過去の受理後に見つけた2Way射影のスキーマはR08-03でレビューする。 |
 | R06 正確な入出力。旧4DBのJSON推定を維持。12月10日共有の入力方針を適用 | `b729c45`、`699fdb8`、`4f6121c`、`b806e27`、`db0c6ac`。main.goの `RowsToJSON`・`sqlServerColumnTypes`、internal/sqlserverjson/column.goの `Plan`。精密値は十進文字列＋検証＋CAST。 | 54列の生値、13列の製品JSONを実DBで照合。CLR UDTのpanic保護、計測ドライバでの型・上限・7経路の精密文字列・検証例を含め受理済み。[型契約・入力方針](stage03-types.md) | T09〜T13。配布物・実DBで入力から最終応答まで照合。引用符なしのJSON数値は精度保証外。全入口での一律強制について新たな判断は不要。 |
 | R07 Tx・同時実行。SQLファイルと共有JSの既存の所有単位を維持 | main.goの `directSQLExecer`・`sqlExecution`・`runScriptInExecutionWithTimeout`。失敗した共有Txに先行書込みを残さない。 | `ae593bf`／`fa97367` の[Tx 5ケース](stage03-transaction.md)、`164fdff`／`52ec49c` の[同時実行8ケース](stage03-concurrency.md)、`464b781`／`850e047` の[通信断](stage03-disconnect.md)が受理済み。計測・SQLite・模擬・実DBは下表の範囲。 | T07・T08・T12。配布経路での開始・完了・独立観測を確認する。利用者再送時の重複排除・任意の障害でのexactly-onceは保証外。 |
-| R08 将来拡張時の差分箇所を明確にする。小さな分岐を許容 | `f92cf35` と `850e047` を比較。main.goの接続・記号・結果分岐、internalの2パッケージ。4DBの公開名と内部名を維持。 | R04〜R07の既存証跡と既存コードの呼出し関係を照合。`4193774` の評価B/A/C/Aは受理済み。[R08の設計確認](stage03-design.md) | R08-03の修正は再レビュー待ち。T12の配布候補・実DB照合とT13の既存DB回帰は未実施。 |
+| R08 将来拡張時の差分箇所を明確にする。小さな分岐を許容 | `f92cf35` と `850e047` を比較。main.goの接続・記号・結果分岐、internalの2パッケージ。4DBの公開名と内部名を維持。 | R04〜R07の既存証跡と既存コードの呼出し関係を照合。`4193774` の評価B/A/C/Aは受理済み。[R08の設計確認](stage03-design.md) | R08-03の追加指摘A・Bは最終レビュー待ち。T12の配布候補・実DB照合とT13の既存DB回帰は未実施。 |
 
-12月3日の回答は、INの例を誤記、更新件数と既存4DBのJSON形式を従来契約、SQL Serverの記号とOUTPUTを追加要件と区別する。指示書作成時の公開mainのリビジョンは不明で、変更前の比較には合意済みの基準を用いた。今回のP2は単一値を投影する際の誤認を対象とした。射影へ実配列を渡し列数が変わる場合の保証は[別途判断事項](stage03-design.md#r08-03-fix)である。今回の修正では、列名が不明な式と明示別名を区別し、配布READMEの記号説明を訂正した。[作成者回答](clarifications-2026-12-03.md) ／ [精密数値入力の確定方針](stage03-types.md#precise-input-contract)
+12月3日の回答は、INの例を誤記、更新件数と既存4DBのJSON形式を従来契約、SQL Serverの記号とOUTPUTを追加要件と区別する。指示書作成時の公開mainのリビジョンは不明で、変更前の比較には合意済みの基準を用いた。`4c61d74` のP2は単一値を投影する際の誤認を対象とした。射影へ実配列を渡し列数が変わる場合の保証は[別途判断事項](stage03-design.md#r08-array-projection)である。同コミットでは、列名が不明な式と明示別名を区別し、配布READMEの記号説明を訂正した。[作成者回答](clarifications-2026-12-03.md) ／ [精密数値入力の確定方針](stage03-types.md#precise-input-contract)
 
 ## 提出物と影響点検
 
@@ -50,4 +52,4 @@
 
 ## レビューに渡す判定
 
-R01〜R07の上記の受理範囲、段階02の合格を引き継ぐ。R08-03はP2を修正し、[今回の試験結果](stage03-design.md#r08-03-fix)を再レビューに提出する。R08全体、段階03全体、T07・T08およびT01〜T14全体の判定は保留する。段階04には候補ZIPの選定、対象OS・DBの利用許可、既存証跡との対応付けが必要となる。[T01〜T14の計画と環境表](stage04-test-plan.md)
+R01〜R07の上記の受理範囲、段階02の合格を引き継ぐ。R08-03の[有効なMCP構成での試験](stage03-design.md#r08-loaded-tools)と[条件境界の修正](stage03-design.md#r08-conditional-parameter)を最終レビューに提出する。R08全体、段階03全体、T07・T08およびT01〜T14全体の判定は保留する。段階04には候補ZIPの選定、対象OS・DBの利用許可、既存証跡との対応付けが必要となる。[T01〜T14の計画と環境表](stage04-test-plan.md)
