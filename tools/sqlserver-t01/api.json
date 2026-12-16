@@ -1,0 +1,5 @@
+{
+  "select_one": {"script": "select-one.js"},
+  "connection_info": {"script": "connection-info.js"},
+  "t01": {"type": "mcp", "transport": "stdio", "tools": ["select_one", "connection_info"]}
+}
