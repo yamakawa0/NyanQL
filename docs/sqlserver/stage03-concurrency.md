@@ -1,6 +1,6 @@
 # R07・T08　同時実行と接続プールの実DB試験
 
-**実SQL ServerでC01〜C08の全8ケース成功。実測記録はChatGPTレビュー待ち。** 開始時の `feature/sqlserver` と追跡先 `origin/feature/sqlserver` は `fa97367d4ec5393f96c4d7c31439c6fbbd135a2b` で一致し、作業ツリーはクリーンだった。先行するT07の5ケースは、別セッションの確定行照合と後始末を含めてChatGPTレビュー済み・受理。[T07の受理記録](stage03-transaction.md#r07-live-results)
+**実SQL ServerのC01〜C08は全8ケースがChatGPTレビュー済み・受理。対象コミットは `164fdff` と `52ec49c`。** 開始時の `feature/sqlserver` と追跡先 `origin/feature/sqlserver` は `fa97367d4ec5393f96c4d7c31439c6fbbd135a2b` で一致し、作業ツリーはクリーンだった。先行するT07の5ケースは、別セッションの確定行照合と後始末を含めてChatGPTレビュー済み・受理。[T07の受理記録](stage03-transaction.md#r07-live-results)
 
 ## 製品経路の事前調査
 
@@ -75,4 +75,4 @@ Macの端末で既存SSH転送、専用DB・ログイン、CAによる証明書�
 | C07 | 3件目の接続待機でWaitCountは1増加、累計WaitDurationは2.122833ms増加。待機中の取消しは `context.Canceled`、本文0バイト、Query・Execともに0回。先行2件と解放後の独立要求は成功した。 |
 | C08 | C01〜C07の各終了後と最終C08で両接続に独立要求を実行した。全8回ともSPID 60・81のそれぞれが値1、`@@TRANCOUNT=0`、`XACT_STATE()=0` を返し、返却後に `InUse=0` となった。 |
 
-同期時のプール統計はすべて `OpenConnections=2`、`InUse=2`、設定上限2だった。上表が今回確認した範囲で、実測記録のレビューと段階全体の最終判定は別途行う。
+同期時のプール統計はすべて `OpenConnections=2`、`InUse=2`、設定上限2だった。上表の実測を受理した。R03・R07・段階03、T07・T08およびT01〜T14全体の最終判定は保留する。

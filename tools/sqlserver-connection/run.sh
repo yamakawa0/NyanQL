@@ -23,7 +23,9 @@ case "${2:-connection}" in
     scenarios=(複数SQL正常 共有JS正常 複数SQL重複 共有JS重複 共有JS例外捕捉) ;;
   concurrency) test_name=TestR07LiveConcurrency; config_env=NYANQL_SQLSERVER_CONCURRENCY_CONFIG; test_timeout=240s
     scenarios=(C01 C02 C03 C04 C05 C06 C07 C08) ;;
-  *) printf '%s\n' '試験名はconnection、output、types、json、timeout、transactionまたはconcurrencyを指定してください。' >&2; exit 2 ;;
+  disconnect) test_name=TestR03LiveDisconnect; config_env=NYANQL_SQLSERVER_DISCONNECT_CONFIG; test_timeout=240s
+    scenarios=(D01 D02 D02/複数SQL D02/共有JS D03 D04 D05 D06) ;;
+  *) printf '%s\n' '試験名はconnection、output、types、json、timeout、transaction、concurrencyまたはdisconnectを指定してください。' >&2; exit 2 ;;
 esac
 if [[ "$(./nyanql.test -test.list "^$test_name$")" != "$test_name" ]]; then
   printf '%s\n' '指定した試験がバイナリに存在しません。' >&2

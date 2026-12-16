@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18586,6 +18587,39 @@ type r03WireEvent struct {
 	op   string
 }
 
+func sqlServerTestTxReply(id int, data []byte) (string, []byte, error) {
+	var op string
+	if len(data) < 4 {
+		return "", nil, errors.New("Txヘッダーなし")
+	}
+	off := int(binary.LittleEndian.Uint32(data[:4]))
+	if off < 4 || off > len(data)-2 {
+		return "", nil, errors.New("Txヘッダー長が不正")
+	}
+	var change byte
+	switch binary.LittleEndian.Uint16(data[off:]) {
+	case 5:
+		op, change = "Begin", 8
+	case 7:
+		op, change = "Commit", 9
+	case 8:
+		op, change = "Rollback", 10
+	default:
+		return "", nil, errors.New("対象外のTx操作")
+	}
+	// ENVCHANGEの新値・旧値。トランザクション中は非ゼロの8バイト識別子。
+	env := []byte{0xe3, 11, 0, change}
+	desc := []byte{8, byte(id), 0, 0, 0, 0, 0, 0, 0}
+	if op == "Begin" {
+		env = append(env, desc...)
+		env = append(env, 0)
+	} else {
+		env = append(env, 0)
+		env = append(env, desc...)
+	}
+	return op, env, nil
+}
+
 func r03ServeTransactionPeer(conn net.Conn, id int, events chan<- r03WireEvent, allowRollback <-chan struct{}) error {
 	active := false
 	for {
@@ -18598,34 +18632,11 @@ func r03ServeTransactionPeer(conn net.Conn, id int, events chan<- r03WireEvent, 
 		switch kind {
 		case 1: // SQL batch（Pingを含む）
 		case 14: // Transaction Manager
-			if len(data) < 4 {
-				return errors.New("Txヘッダーなし")
+			op, env, err = sqlServerTestTxReply(id, data)
+			if err != nil {
+				return err
 			}
-			off := int(binary.LittleEndian.Uint32(data[:4]))
-			if off < 4 || off > len(data)-2 {
-				return errors.New("Txヘッダー長が不正")
-			}
-			var change byte
-			switch binary.LittleEndian.Uint16(data[off:]) {
-			case 5:
-				op, change, active = "Begin", 8, true
-			case 7:
-				op, change, active = "Commit", 9, false
-			case 8:
-				op, change, active = "Rollback", 10, false
-			default:
-				return errors.New("対象外のTx操作")
-			}
-			// ENVCHANGEの新値・旧値。トランザクション中は非ゼロの8バイト識別子。
-			env = []byte{0xe3, 11, 0, change}
-			desc := []byte{8, byte(id), 0, 0, 0, 0, 0, 0, 0}
-			if active {
-				env = append(env, desc...)
-				env = append(env, 0)
-			} else {
-				env = append(env, 0)
-				env = append(env, desc...)
-			}
+			active = op == "Begin"
 		default:
 			return errors.New("対象外のTDS要求")
 		}
@@ -18808,12 +18819,13 @@ func TestR03PhysicalTransactionReuse(t *testing.T) {
 
 // 最初の2行でTDSパケットを満たし、同じSELECTがロック待ちに入る前の行を観測できるようにする。
 // 第3行は専用の主キーを読み取れて初めて返る。通常時は件数0なので3になる。
-const r03LiveSelect = `SELECT n AS marker, CAST(@@SPID AS int) AS session_id,
+const r03LiveSelectPrefix = `SELECT n AS marker, CAST(@@SPID AS int) AS session_id,
     REPLICATE(CAST('x' AS varchar(max)), 32768) AS padding
 FROM (VALUES (1),(2)) AS prefix(n)
 UNION ALL
 SELECT 3 + COUNT(*), CAST(@@SPID AS int), CAST('' AS varchar(max))
-FROM dbo.nyanql_probe WITH (READCOMMITTEDLOCK)
+FROM `
+const r03LiveSelect = r03LiveSelectPrefix + `dbo.nyanql_probe WITH (READCOMMITTEDLOCK)
 WHERE run_id = CAST(/*run_id*/'0' AS char(32))
 OPTION (MAXDOP 1)`
 
@@ -19361,6 +19373,28 @@ func TestR03LiveTimeoutPlan(t *testing.T) {
 	})
 }
 
+// 模擬ピアで使うSQLと列名はASCIIに限る。
+func sqlServerTestWide(s string) []byte {
+	var b []byte
+	for _, ch := range s {
+		b = binary.LittleEndian.AppendUint16(b, uint16(ch))
+	}
+	return b
+}
+
+func sqlServerTestIntRow(names []string, values ...uint32) []byte {
+	reply := binary.LittleEndian.AppendUint16([]byte{0x81}, uint16(len(names)))
+	for _, name := range names {
+		reply = append(reply, 0, 0, 0, 0, 0, 0, 0x38, byte(len(name))) // INT4
+		reply = append(reply, sqlServerTestWide(name)...)
+	}
+	reply = append(reply, 0xd1)
+	for _, v := range values {
+		reply = binary.LittleEndian.AppendUint32(reply, v)
+	}
+	return reply
+}
+
 // 模擬TDS応答で物理接続の識別、先頭行の観測、同じ接続の再貸出し後の状態照合を検査する。
 func TestR03LiveTimeoutRowObservation(t *testing.T) {
 	l, cfg := startSQLServerTestListener(t)
@@ -19383,32 +19417,16 @@ func TestR03LiveTimeoutRowObservation(t *testing.T) {
 				if err := writeSQLServerTestPacket(c, 4, done); err != nil {
 					return err
 				}
-				// この試験のSQLと列名はすべてASCII。TDSではUTF-16LEで送受信する。
-				wide := func(s string) []byte {
-					var b []byte
-					for _, ch := range s {
-						b = binary.LittleEndian.AppendUint16(b, uint16(ch))
-					}
-					return b
-				}
 				batch := func(sql string) bool {
 					kind, data, err := readSQLServerTestPacket(c)
 					if err != nil || kind != 1 || len(data) < 4 {
 						return false
 					}
 					start := int(binary.LittleEndian.Uint32(data))
-					return start >= 4 && start <= len(data) && bytes.Equal(data[start:], wide(sql))
+					return start >= 4 && start <= len(data) && bytes.Equal(data[start:], sqlServerTestWide(sql))
 				}
 				oneRow := func(names []string, values ...uint32) error {
-					reply := binary.LittleEndian.AppendUint16([]byte{0x81}, uint16(len(names)))
-					for _, name := range names {
-						reply = append(reply, 0, 0, 0, 0, 0, 0, 0x38, byte(len(name))) // INT4
-						reply = append(reply, wide(name)...)
-					}
-					reply = append(reply, 0xd1)
-					for _, v := range values {
-						reply = binary.LittleEndian.AppendUint32(reply, v)
-					}
+					reply := sqlServerTestIntRow(names, values...)
 					return writeSQLServerTestPacket(c, 4, append(reply, done...))
 				}
 				if !batch(r03LiveSessionSQL) {
@@ -20478,4 +20496,819 @@ func TestR07ConcurrencyPlan(t *testing.T) {
 	pool.SetMaxOpenConns(2)
 	pool.SetMaxIdleConns(2)
 	t08Concurrency(t, pool, false)
+}
+
+// TLSの下の試験用ソケット。内容を検査・複製せず、指定したドライバ操作の
+// 最初のReadだけをDB照合まで保留する。切断後も実ソケットのエラーを返す。
+type disconnectSocket struct {
+	net.Conn
+	readGate atomic.Pointer[disconnectRun]
+	cut      atomic.Bool
+}
+
+func (s *disconnectSocket) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	if gate := s.readGate.Load(); gate != nil && n > 0 && err == nil {
+		gate.sent.Store(true)
+	}
+	return n, err
+}
+func (s *disconnectSocket) Read(p []byte) (int, error) {
+	if gate := s.readGate.Swap(nil); gate != nil {
+		gate.disconnect(s, true)
+	}
+	return s.Conn.Read(p)
+}
+
+type disconnectDialer struct {
+	*sqlServerDialer
+	addr   string
+	socket *disconnectSocket
+}
+
+func (d *disconnectDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.socket != nil || addr != d.addr {
+		return nil, errors.New("試験対象外のダイヤル")
+	}
+	conn, err := d.sqlServerDialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	d.socket = &disconnectSocket{Conn: conn}
+	return d.socket, nil
+}
+
+type disconnectConnector struct {
+	r03LiveConnector
+	attempts, opened atomic.Int64
+}
+type disconnectConn struct {
+	r03LiveConn
+	socket        *disconnectSocket
+	generation    int64
+	closed        atomic.Bool
+	resetAfterCut atomic.Int32
+}
+
+func (c *disconnectConnector) Connect(parent context.Context) (driver.Conn, error) {
+	gen := c.attempts.Add(1)
+	if gen == 1 { // 最初に専有するAには切断機構を付けない。
+		conn, err := c.r03LiveConnector.Connect(parent)
+		if err == nil {
+			c.opened.Add(1)
+		}
+		return conn, err
+	}
+	ctx, cancel := context.WithTimeout(parent, c.timeout)
+	defer cancel()
+	d := &disconnectDialer{sqlServerDialer: &sqlServerDialer{ctx: ctx, host: c.params.Host}, addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(int(c.params.Port)))}
+	m := mssql.NewConnectorConfig(c.params)
+	m.Dialer = d
+	raw, err := m.Connect(ctx)
+	loggedIn := err == nil
+	var physical *sqlServerConn
+	var spid int64
+	if loggedIn {
+		err = raw.(driver.Pinger).Ping(ctx)
+	}
+	if err == nil {
+		physical = &sqlServerConn{Conn: raw.(*mssql.Conn)}
+		spid, err = r03LiveSessionID(ctx, physical)
+	}
+	for _, s := range d.sockets {
+		s.stop()
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		for _, s := range d.sockets {
+			s.Close()
+		}
+		if loggedIn {
+			raw.Close()
+		}
+		return nil, safeSQLServerError(err)
+	}
+	c.opened.Add(1)
+	return &disconnectConn{r03LiveConn: r03LiveConn{physical, spid}, socket: d.socket, generation: gen}, nil
+}
+func (c *disconnectConn) Close() error { c.closed.Store(true); return c.sqlServerConn.Close() }
+func (c *disconnectConn) ResetSession(ctx context.Context) error {
+	if c.socket.cut.Load() {
+		c.resetAfterCut.Add(1)
+	}
+	return c.sqlServerConn.ResetSession(ctx)
+}
+
+type disconnectKey struct{}
+type disconnectHealthKey struct{}
+type disconnectCase struct {
+	name string
+	id   int64
+	js   bool
+}
+
+var disconnectCases = []disconnectCase{
+	{"D01", 101, false}, {"D02", 201, false}, {"D02", 202, true},
+	{"D03", 301, false}, {"D04", 401, false}, {"D05", 501, false},
+}
+
+func (c disconnectCase) expected() []int64 {
+	switch c.name {
+	case "D03", "D04":
+		return []int64{11}
+	case "D05":
+		return []int64{11, 22}
+	default:
+		return nil
+	}
+}
+
+type disconnectCall struct {
+	op        string
+	gen       int64
+	args      []driver.NamedValue
+	ok        bool
+	retryable bool
+}
+type disconnectRun struct {
+	disconnectCase
+	ctx                    context.Context
+	rows                   func(context.Context, int64) ([]int64, error)
+	target                 *disconnectConn
+	armed, sent            atomic.Bool
+	mu                     sync.Mutex
+	calls                  []disconnectCall
+	hit, closed, confirmed bool
+	atCut                  []int64
+	proofErr               error
+	first                  bool
+}
+
+func (r *disconnectRun) record(op string, c *disconnectConn, args []driver.NamedValue, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, disconnectCall{op, c.generation, append([]driver.NamedValue(nil), args...), err == nil, errors.Is(err, driver.ErrBadConn)})
+}
+func (r *disconnectRun) arm(c *disconnectConn) {
+	if c == r.target && r.armed.CompareAndSwap(false, true) {
+		c.socket.readGate.Store(r)
+	}
+}
+
+// Aのロック付きREAD COMMITTEDで、実際に要求が確定するまで有限期限で照合。
+// 空なら送信直後の未確定状態かもしれない。余分な値・重複は期待に一致しない。
+func (r *disconnectRun) disconnect(s *disconnectSocket, checkCommitted bool) {
+	if s != r.target.socket || !s.cut.CompareAndSwap(false, true) {
+		return
+	}
+	var got []int64
+	var err error
+	if checkCommitted {
+		ctx, stop := context.WithTimeout(r.ctx, 5*time.Second)
+		defer stop()
+		want := r.expected()
+		for {
+			got, err = r.rows(ctx, r.id)
+			if err != nil || len(got) >= len(want) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+			if err != nil {
+				break
+			}
+		}
+	}
+	closeErr := s.Conn.Close()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hit, r.closed = true, closeErr == nil
+	r.confirmed = checkCommitted && r.sent.Load() && err == nil && reflect.DeepEqual(got, r.expected())
+	r.atCut, r.proofErr = got, err
+}
+
+type disconnectStmt struct {
+	*mssql.Stmt
+	c *disconnectConn
+	r *disconnectRun
+}
+
+func (c *disconnectConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+	if use, _ := ctx.Value(disconnectHealthKey{}).(**disconnectConn); use != nil {
+		*use = c
+	}
+	stmt, err := c.r03LiveConn.PrepareContext(ctx, q)
+	r, _ := ctx.Value(disconnectKey{}).(*disconnectRun)
+	if err != nil || r == nil {
+		return stmt, err
+	}
+	return disconnectStmt{stmt.(*mssql.Stmt), c, r}, nil
+}
+func (s disconnectStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if s.r.name == "D03" {
+		s.r.arm(s.c)
+	}
+	res, err := s.Stmt.ExecContext(ctx, args)
+	s.r.record("Exec", s.c, args, err)
+	return res, err
+}
+func (s disconnectStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	r := s.r
+	if r.name == "D04" {
+		r.arm(s.c)
+	}
+	rows, err := s.Stmt.QueryContext(ctx, args)
+	r.record("Query", s.c, args, err)
+	if err != nil || s.c != r.target || (r.name != "D01" && r.name != "D02") {
+		return rows, err
+	}
+	return &r03LiveRows{rows.(*mssql.Rows), func(v []driver.Value) {
+		switch r.name {
+		case "D01":
+			r.first = len(v) >= 2 && (v[0] == int64(1) || v[0] == int64(2)) && v[1] == s.c.session
+		case "D02":
+			r.first = reflect.DeepEqual(v, []driver.Value{int64(11), int64(1)})
+		}
+		if r.first {
+			r.disconnect(s.c.socket, false)
+		}
+	}}, nil
+}
+
+type disconnectTx struct {
+	driver.Tx
+	c *disconnectConn
+	r *disconnectRun
+}
+
+func (c *disconnectConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.sqlServerConn.BeginTx(ctx, opts)
+	r, _ := ctx.Value(disconnectKey{}).(*disconnectRun)
+	if r == nil {
+		return tx, err
+	}
+	r.record("Begin", c, nil, err)
+	if err != nil {
+		return nil, err
+	}
+	return disconnectTx{tx, c, r}, nil
+}
+func (tx disconnectTx) Commit() error {
+	if tx.r.name == "D05" {
+		tx.r.arm(tx.c)
+	}
+	err := tx.Tx.Commit()
+	tx.r.record("Commit", tx.c, nil, err)
+	return err
+}
+func (tx disconnectTx) Rollback() error {
+	err := tx.Tx.Rollback()
+	tx.r.record("Rollback", tx.c, nil, err)
+	return err
+}
+
+type disconnectFiles struct{ stream, nowait, one, two, own, output, js, health string }
+
+func disconnectSQLFiles(t *testing.T, table string) disconnectFiles {
+	dir := t.TempDir()
+	file := func(name, sql string) string {
+		p := filepath.Join(dir, name+".sql")
+		writeTestFile(t, p, sql)
+		return p
+	}
+	stream := r03LiveSelectPrefix + table
+	const tail = " WHERE request_id = /*id*/0 OPTION (MAXDOP 1)"
+	insert := "INSERT INTO " + table + " (request_id,item_value) "
+	values := "VALUES (/*id*/0,/*v1*/0)"
+	f := disconnectFiles{
+		stream: file("stream", stream+" WITH (READCOMMITTEDLOCK)"+tail),
+		nowait: file("nowait", stream+" WITH (READCOMMITTEDLOCK, NOWAIT)"+tail),
+		one:    file("first", insert+values),
+		two:    file("second", insert+"VALUES (/*id*/0,/*v2*/0)"),
+		own:    file("own", "SELECT item_value, @@TRANCOUNT AS depth FROM "+table+" WHERE request_id=/*id*/0"),
+		output: file("output", insert+"OUTPUT INSERTED.item_value "+values),
+		health: file("health", r03LiveHealth),
+	}
+	f.js = writeTestScript(t, fmt.Sprintf("nyanRunSQL(%q,nyanAllParams); nyanRunSQL(%q,nyanAllParams); nyanRunSQL(%q,nyanAllParams);", f.one, f.own, f.two))
+	return f
+}
+func (f disconnectFiles) run(ctx context.Context, tc disconnectCase) ([]byte, error) {
+	params := map[string]any{"id": tc.id, "v1": int64(11), "v2": int64(22)}
+	if tc.js {
+		result, err := runScriptInExecution(ctx, newAPIConfigSnapshot(nil, "", [32]byte{}), []string{f.js}, params, APIRuntimeConfig{}, false, nil)
+		return []byte(result), err
+	}
+	var files []string
+	switch tc.name {
+	case "D01":
+		files = []string{f.stream}
+	case "D02":
+		files = []string{f.one, f.own, f.two}
+	case "D03":
+		files = []string{f.one}
+	case "D04":
+		files = []string{f.output}
+	case "D05":
+		files = []string{f.one, f.two}
+	}
+	return executeSQLAPIInExecution(ctx, "disconnect", files, params, nil)
+}
+func disconnectHealth(t *testing.T, f disconnectFiles, observer int64) *disconnectConn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var use *disconnectConn
+	body, err := executeSQLAPIInExecution(context.WithValue(ctx, disconnectHealthKey{}, &use), "recovery", []string{f.health}, nil, nil)
+	if use == nil {
+		t.Fatalf("D06 Bの接続取得・文準備に失敗 番号=%d エラー種別=%T", r03LiveNumber(err), err)
+	}
+	detail, ok := r03LiveHealthResult(body, err, use.session, int(observer))
+	t.Logf("D06 B物理世代=%d %s", use.generation, detail)
+	if !ok {
+		t.Fatal("D06 値1・トランザクション数0・状態0の照合失敗")
+	}
+	r03LiveInUse(t, db, 1)
+	return use
+}
+
+func (r *disconnectRun) check(t *testing.T, body []byte, err error, table string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ops []string
+	for _, call := range r.calls {
+		ops = append(ops, call.op)
+		if call.gen != r.target.generation {
+			t.Errorf("要求を別の物理接続で試行 世代=%d 期待=%d", call.gen, r.target.generation)
+		}
+	}
+	var expected []string
+	switch r.name {
+	case "D01", "D04":
+		expected = []string{"Query"}
+	case "D02":
+		expected = []string{"Begin", "Exec", "Query"}
+		if len(ops) == 5 {
+			expected = append(expected, "Exec")
+		}
+		expected = append(expected, "Rollback")
+	case "D03":
+		expected = []string{"Exec"}
+	case "D05":
+		expected = []string{"Begin", "Exec", "Exec", "Commit"}
+	}
+	t.Logf("%s JS=%t 論理要求ID=%d B世代=%d SPID=%d 操作順=%v 切断=%t 先頭行=%t 応答待ちの送信=%t 切断前確定=%v 照合エラー種別=%T", r.name, r.js, r.id, r.target.generation, r.target.session, ops, r.closed, r.first, r.sent.Load(), r.atCut, r.proofErr)
+	if !reflect.DeepEqual(ops, expected) {
+		t.Errorf("操作順・試行回数 期待=%v 実測=%v", expected, ops)
+	}
+	for i, call := range r.calls {
+		t.Logf("操作%d %s 世代=%d 成功=%t ErrBadConn=%t", i+1, call.op, call.gen, call.ok, call.retryable)
+		var want []driver.NamedValue
+		switch call.op {
+		case "Exec", "Query":
+			want = []driver.NamedValue{{Ordinal: 1, Value: r.id}}
+			if call.op == "Exec" || r.name == "D04" {
+				value := int64(11)
+				if (r.name == "D05" && i == 2) || (r.name == "D02" && i == 3) {
+					value = 22
+				}
+				want = append(want, driver.NamedValue{Ordinal: 2, Value: value})
+			}
+		}
+		if !reflect.DeepEqual(call.args, want) {
+			t.Errorf("操作%d %sの別引数が不一致 期待=%v", i+1, call.op, want)
+		}
+		// D01はRows.Nextで失敗。D02は先行Execと自分の未確定行を読むQueryが成功。
+		ok := call.op == "Begin" || r.name == "D01" || (r.name == "D02" && (i == 1 || i == 2)) || (r.name == "D05" && call.op == "Exec")
+		if call.op != "Rollback" && call.ok != ok {
+			t.Errorf("操作%d %s 期待成功=%t 実測成功=%t", i+1, call.op, ok, call.ok)
+		}
+	}
+	readLoss := r.name == "D01" || r.name == "D02"
+	if !r.hit || !r.closed || (readLoss && !r.first) || (!readLoss && !r.confirmed) {
+		t.Error("切断段階を確定できません。送信前または確定不明を応答喪失として計上しません")
+	}
+	t.Logf("製品要求 失敗=%t 本文バイト=%d 公開番号=%d", err != nil, len(body), r07ProductNumber(err))
+	if err == nil || len(body) != 0 || r.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r07ProductNumber(err) != 0 {
+		t.Error("期待する通信断エラー・空本文が得られません")
+		return
+	}
+	public := err.Error()
+	var network *net.OpError
+	if !strings.Contains(public, "SQL ServerのSQL実行に失敗しました") || errors.As(err, &network) {
+		t.Error("製品の保護された実行エラーを確認できません")
+	}
+	for _, private := range []string{table, "##nyanql_", "INSERT INTO", "SELECT ", "127.0.0.1", "nyanql_probe_login", "nyanql_sqlserver_test", "sqlserver://", "closed network connection", "broken pipe", "connection reset by peer"} {
+		if strings.Contains(public, private) {
+			t.Error("公開エラーにSQL・接続情報またはソケットの原文が含まれます")
+			break
+		}
+	}
+}
+
+type disconnectLab struct {
+	connector *disconnectConnector
+	files     disconnectFiles
+	table     string
+	observer  int64
+	values    func(context.Context, int64) ([]int64, error)
+	lock      func(*testing.T, context.Context, int64) func()
+	active    *disconnectConn
+}
+
+func (l *disconnectLab) exercise(t *testing.T, tc disconnectCase) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 18*time.Second)
+	defer stop()
+	old := l.active
+	attempts, opens := l.connector.attempts.Load(), l.connector.opened.Load()
+	r := &disconnectRun{disconnectCase: tc, ctx: ctx, target: old, rows: l.values}
+	initial, err := l.values(ctx, tc.id)
+	if err != nil || len(initial) != 0 {
+		t.Fatalf("開始時の確定行 期待0件 実測=%v 番号=%d", initial, r03LiveNumber(err))
+	}
+	unlock := func() {}
+	if tc.name == "D01" && l.lock != nil {
+		unlock = l.lock(t, ctx, tc.id)
+		defer unlock()
+	}
+	// 製品の期限・切断段階の成立と区別する最終打切り。ハング時にもBだけを解放する。
+	finished := make(chan struct{})
+	timer := context.AfterFunc(ctx, func() { defer close(finished); old.socket.Conn.Close() })
+	defer func() {
+		if !timer() {
+			<-finished
+		}
+	}()
+	body, err := l.files.run(context.WithValue(ctx, disconnectKey{}, r), tc)
+	r.check(t, body, err, l.table)
+	unlock()
+	if l.connector.attempts.Load() != attempts || l.connector.opened.Load() != opens {
+		t.Error("論理要求の実行中に物理接続の再取得を検出")
+	}
+	verify, end := context.WithTimeout(context.Background(), 8*time.Second)
+	got, readErr := l.values(verify, tc.id)
+	end()
+	if readErr != nil || !reflect.DeepEqual(got, tc.expected()) {
+		t.Errorf("通信断後の確定行 期待=%v 実測=%v 読取成功=%t 番号=%d", tc.expected(), got, readErr == nil, r03LiveNumber(readErr))
+	}
+	t.Logf("通信断後の確定件数=%d 値=%v 期待=%v", len(got), got, tc.expected())
+
+	l.active = disconnectHealth(t, l.files, l.observer)
+	dials, newConns := l.connector.attempts.Load()-attempts, l.connector.opened.Load()-opens
+	t.Logf("D06 物理接続試行差=%d 生成差=%d 旧世代=%d 新世代=%d 旧接続解放=%t 切断後の再貸出し=%d", dials, newConns, old.generation, l.active.generation, old.closed.Load(), old.resetAfterCut.Load())
+	if dials != 1 || newConns != 1 || l.active.generation <= old.generation || !old.closed.Load() || old.resetAfterCut.Load() != 0 {
+		t.Error("破損したBの破棄と後続要求での新規物理接続を確認できません")
+	}
+}
+func (l *disconnectLab) cases(t *testing.T) {
+	t.Helper()
+	l.active = disconnectHealth(t, l.files, l.observer)
+	for _, id := range []string{"D01", "D02", "D03", "D04", "D05", "D06"} {
+		if !t.Run(id, func(t *testing.T) {
+			if id == "D06" {
+				use := disconnectHealth(t, l.files, l.observer)
+				if use != l.active {
+					t.Error("最終の独立要求が回復済みの接続を使用できません")
+				}
+				return
+			}
+			for _, tc := range disconnectCases {
+				if tc.name != id {
+					continue
+				}
+				if id == "D02" {
+					route := "複数SQL"
+					if tc.js {
+						route = "共有JS"
+					}
+					if !t.Run(route, func(t *testing.T) { l.exercise(t, tc) }) {
+						return
+					}
+				} else {
+					l.exercise(t, tc)
+				}
+			}
+		}) {
+			return
+		}
+	}
+}
+
+// 値の重複も1行ずつ読む。読取りエラーの途中結果を確定状態に使用しない。
+func disconnectValues(ctx context.Context, a *sql.Conn, table string, id int64) ([]int64, error) {
+	rows, err := a.QueryContext(ctx, "SELECT item_value FROM "+table+" WITH (READCOMMITTEDLOCK) WHERE request_id=@p1 ORDER BY row_id", id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var values []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		values = append(values, v)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+func disconnectLock(t *testing.T, ctx context.Context, a *sql.Conn, l *disconnectLab, id int64) func() {
+	t.Helper()
+	// 生成元Aのトランザクションは製品要求から独立。WAITの根拠をNOWAITでも検査する。
+	tx, err := a.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("D01 制御Tx開始失敗 番号=%d", r03LiveNumber(err))
+	}
+	unlock := sync.OnceFunc(func() {
+		if err := tx.Rollback(); err != nil {
+			t.Errorf("D01 制御行のROLLBACK失敗 番号=%d", r03LiveNumber(err))
+		}
+	})
+	t.Cleanup(unlock)
+	if _, err := tx.ExecContext(ctx, "INSERT INTO "+l.table+" WITH (ROWLOCK,XLOCK) (request_id,item_value) VALUES (@p1,@p2)", id, 99); err != nil {
+		t.Fatalf("D01 ロック用行の作成失敗 番号=%d", r03LiveNumber(err))
+	}
+	checkLock := func() {
+		var depth, state, count int
+		err := tx.QueryRowContext(ctx, "SELECT @@TRANCOUNT, XACT_STATE(), (SELECT COUNT(*) FROM "+l.table+" WHERE request_id=@p1)", id).Scan(&depth, &state, &count)
+		if err != nil || depth != 1 || state != 1 || count != 1 {
+			t.Errorf("D01 制御Tx・状態・行数 期待1/1/1 実測%d/%d/%d 番号=%d", depth, state, count, r03LiveNumber(err))
+		}
+	}
+	checkLock()
+	body, err := executeSQLAPIInExecution(ctx, "nowait", []string{l.files.nowait}, map[string]any{"id": id}, nil)
+	if len(body) != 0 || r03LiveNumber(err) != 1222 {
+		t.Fatalf("D01 末尾SELECTのNOWAIT対照 期待1222/本文0 実測%d/%d", r03LiveNumber(err), len(body))
+	}
+	t.Log("D01 Aの未確定行1件、末尾SELECTはNOWAITでロック競合1222")
+	return sync.OnceFunc(func() { checkLock(); unlock() })
+}
+
+func disconnectPool(t *testing.T, cfg Config) (*disconnectConnector, *sql.DB) {
+	t.Helper()
+	p, err := sqlServerParams(cfg)
+	if err != nil || p.Host != "127.0.0.1" || p.TLSConfig == nil || p.TLSConfig.InsecureSkipVerify || p.DisableRetry {
+		t.Fatal("試験用TCP・証明書検証・固定ドライバの再試行設定が不正")
+	}
+	c := &disconnectConnector{r03LiveConnector: r03LiveConnector{&sqlServerConnector{p, 8 * time.Second}}}
+	pool := sql.OpenDB(c)
+	configureDBPool(pool, cfg)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { pool.Close(); db, dbType = oldDB, oldType })
+	resetJavascriptInclude(t)
+	return c, pool
+}
+func TestR03LiveDisconnect(t *testing.T) {
+	path, explicit := os.LookupEnv("NYANQL_SQLSERVER_DISCONNECT_CONFIG")
+	if !explicit {
+		t.Skip("専用SQL Serverの通信断試験は端末から明示実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	c, pool := disconnectPool(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+	defer cancel()
+	a, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Aの取得失敗 %v", safeSQLServerError(err))
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			t.Error("Aの返却失敗")
+		}
+		r03LiveInUse(t, pool, 0)
+	}()
+	var observer int64
+	var version, edition string
+	var level int
+	const identity = `SELECT @@SPID, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)),compatibility_level FROM sys.databases WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
+	if err := a.QueryRowContext(ctx, identity, cfg.DBName, cfg.DBUsername).Scan(&observer, &version, &edition, &level); err != nil || observer <= 0 {
+		t.Fatalf("専用DB・ログインの照合失敗 番号=%d", r03LiveNumber(err))
+	}
+	t.Logf("AのSPID=%d SQL Server %s %s 互換性=%d 最大接続=%d", observer, version, edition, level, pool.Stats().MaxOpenConnections)
+	if _, err := a.ExecContext(ctx, "SET IMPLICIT_TRANSACTIONS OFF; SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		t.Fatal("Aの自動コミットと分離レベルの設定失敗")
+	}
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	name := "##nyanql_disconnect_" + hex.EncodeToString(nonce[:])
+	table := "[" + name + "]"
+	if _, err := a.ExecContext(ctx, "CREATE TABLE "+table+" (row_id INT IDENTITY PRIMARY KEY, request_id INT NOT NULL, item_value INT NOT NULL)"); err != nil {
+		t.Fatalf("今回の一時表のCREATE失敗 番号=%d", r03LiveNumber(err))
+	}
+	defer func() {
+		clean, end := context.WithTimeout(context.Background(), 8*time.Second)
+		defer end()
+		if _, err := a.ExecContext(clean, "DROP TABLE "+table); err != nil {
+			t.Errorf("今回の一時表のDROP失敗 番号=%d", r03LiveNumber(err))
+			return
+		}
+		var n int
+		if err := a.QueryRowContext(clean, "SELECT CASE WHEN OBJECT_ID(N'tempdb..'+@p1,N'U') IS NULL THEN 0 ELSE 1 END", name).Scan(&n); err != nil || n != 0 {
+			t.Errorf("一時表のDROP後 期待0 実測%d 番号=%d", n, r03LiveNumber(err))
+			return
+		}
+		t.Log("今回作成した一時表のDROP成功、存在件数0")
+	}()
+	l := disconnectLab{connector: c, files: disconnectSQLFiles(t, table), table: table, observer: observer}
+	l.values = func(ctx context.Context, id int64) ([]int64, error) { return disconnectValues(ctx, a, table, id) }
+	l.lock = func(t *testing.T, ctx context.Context, id int64) func() { return disconnectLock(t, ctx, a, &l, id) }
+	l.cases(t)
+}
+
+// 固定ドライバのTLS・TDS補助試験。合成SQLに限って受け、サーバー側で受けた
+// INSERTをTx別に保留する。実DBの確定状態とは分けて検証する。
+type disconnectPeer struct {
+	mu        sync.Mutex
+	committed map[int64][]int64
+}
+
+func (p *disconnectPeer) save(rows []r07Row) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, row := range rows {
+		p.committed[row[0]] = append(p.committed[row[0]], row[1])
+	}
+}
+func (p *disconnectPeer) values(_ context.Context, id int64) ([]int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]int64(nil), p.committed[id]...), nil
+}
+
+// 試験RPCのBIGINT引数に固定した型・長さを照合する。受信内容は保存しない。
+func disconnectPeerInt(data []byte, name string) (int64, bool) {
+	field := append([]byte{byte(len(name))}, sqlServerTestWide(name)...)
+	field = append(field, 0, 0x26, 8, 8)
+	i := bytes.LastIndex(data, field)
+	if i < 0 || len(data)-i-len(field) < 8 {
+		return 0, false
+	}
+	return int64(binary.LittleEndian.Uint64(data[i+len(field):])), true
+}
+func (p *disconnectPeer) serve(c net.Conn, gen int) error {
+	var pending []r07Row
+	active := false
+	for {
+		kind, data, err := readSQLServerTestPacket(c)
+		if err != nil {
+			return err
+		}
+		done := make([]byte, 13)
+		done[0] = 0xfd
+		var reply []byte
+		switch kind {
+		case 1:
+			switch {
+			case bytes.Contains(data, sqlServerTestWide(r03LiveSessionSQL)):
+				reply = sqlServerTestIntRow([]string{"spid"}, uint32(50+gen))
+			case bytes.Contains(data, sqlServerTestWide(r03LiveHealth)):
+				reply = sqlServerTestIntRow([]string{"test_value", "transaction_count", "transaction_state"}, 1, 0, 0)
+			case bytes.Contains(data, sqlServerTestWide("select 1;")): // 固定ドライバのPing
+			default:
+				return errors.New("補助試験で想定外のSQLバッチ")
+			}
+		case 14:
+			op, env, err := sqlServerTestTxReply(gen, data)
+			if err != nil {
+				return err
+			}
+			if op == "Commit" {
+				p.save(pending)
+			}
+			pending = nil
+			active = op == "Begin"
+			reply = env
+		case 3:
+			id, ok := disconnectPeerInt(data, "@p1")
+			if !ok {
+				return errors.New("模擬RPCの論理IDが不正")
+			}
+			switch {
+			case bytes.Contains(data, sqlServerTestWide("UNION ALL")):
+				reply = sqlServerTestIntRow([]string{"marker", "session_id"}, 1, uint32(50+gen))
+				// メッセージ終端を付けず、残りの行とDONEを保持したまま切断を待つ。
+				h := []byte{4, 0, 0, 0, 0, 0, 1, 0}
+				binary.BigEndian.PutUint16(h[2:], uint16(8+len(reply)))
+				if _, err := c.Write(append(h, reply...)); err != nil {
+					return err
+				}
+				continue
+			case bytes.Contains(data, sqlServerTestWide("SELECT item_value, @@TRANCOUNT")):
+				if !active || len(pending) != 1 || pending[0][0] != id {
+					return errors.New("模擬Txの未確定行が不一致")
+				}
+				reply = sqlServerTestIntRow([]string{"item_value", "depth"}, uint32(pending[0][1]), 1)
+			case bytes.Contains(data, sqlServerTestWide("INSERT INTO")):
+				v, ok := disconnectPeerInt(data, "@p2")
+				if !ok {
+					return errors.New("模擬RPCの値が不正")
+				}
+				row := r07Row{id, v}
+				if active {
+					pending = append(pending, row)
+				} else {
+					p.save([]r07Row{row})
+				}
+				if bytes.Contains(data, sqlServerTestWide("OUTPUT INSERTED.item_value")) {
+					reply = sqlServerTestIntRow([]string{"item_value"}, uint32(v))
+				}
+				done[1] = 0x10
+				done[5] = 1
+			default:
+				return errors.New("補助試験で想定外のRPC")
+			}
+		default:
+			return errors.New("補助試験で想定外の要求")
+		}
+		if active {
+			done[1] |= 4
+		}
+		if err := writeSQLServerTestPacket(c, 4, append(reply, done...)); err != nil {
+			return err
+		}
+	}
+}
+func TestR03DisconnectFixedDriver(t *testing.T) {
+	listener, cfg := startSQLServerTestListener(t)
+	cert, ca := sqlServerTestCertificates(t, false)
+	cfg.DBCAFile = ca
+	cfg.MaxOpenConnections, cfg.MaxIdleConnections = 2, 2
+	peer := &disconnectPeer{committed: make(map[int64][]int64)}
+	var workers sync.WaitGroup
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for gen := 1; ; gen++ {
+			raw, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				err := serveSQLServerTestSession(raw, cert, "", nil, func(c net.Conn) error { return peer.serve(c, gen) })
+				var network net.Error
+				if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !(errors.As(err, &network) && !network.Timeout()) {
+					t.Errorf("模擬TLSセッション%dの処理失敗 種別=%T", gen, err)
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() { listener.Close(); <-acceptDone; workers.Wait() })
+	c, pool := disconnectPool(t, cfg)
+	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	a, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("模擬Aの取得失敗 %v", safeSQLServerError(err))
+	}
+	defer func() { a.Close(); r03LiveInUse(t, pool, 0) }()
+	table := "[##nyanql_disconnect_fixture]"
+	l := disconnectLab{connector: c, files: disconnectSQLFiles(t, table), table: table, observer: 51, values: peer.values}
+	l.cases(t)
+	if t.Failed() {
+		return
+	}
+	t.Run("送信前の再取得", func(t *testing.T) {
+		// アイドル中にローカルソケットを閉じ、最初のExecの送信が確実に失敗する対照。
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		old := l.active
+		if err := old.socket.Conn.Close(); err != nil {
+			t.Fatal("送信前にBを閉じられません")
+		}
+		before := c.opened.Load()
+		r := &disconnectRun{ctx: ctx, target: old}
+		params := map[string]any{"id": int64(701), "v1": int64(11)}
+		body, err := executeSQLAPIInExecution(context.WithValue(ctx, disconnectKey{}, r), "retry", []string{l.files.one}, params, nil)
+		var result map[string]any
+		got, _ := peer.values(ctx, 701)
+		if err != nil || !r03LiveResult(body, &result) || result == nil || len(result) != 0 || !reflect.DeepEqual(got, []int64{11}) {
+			t.Fatalf("送信前の再取得後の更新応答、保存値を照合できません 値=%v エラー種別=%T", got, err)
+		}
+		calls := r.calls
+		if len(calls) != 2 || calls[0].op != "Exec" || !calls[0].retryable || calls[0].ok || calls[0].gen != old.generation ||
+			calls[1].op != "Exec" || !calls[1].ok || calls[1].gen <= old.generation || c.opened.Load() != before+1 {
+			t.Fatalf("送信前の失敗から1回の再取得・再試行を期待 Exec等の試行数=%d 新規接続数=%d", len(calls), c.opened.Load()-before)
+		}
+		r03LiveInUse(t, pool, 1)
+	})
+	t.Run("Bの接続前取消し", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		before := c.opened.Load()
+		conn, err := c.Connect(ctx)
+		if conn != nil || err == nil || c.opened.Load() != before {
+			t.Fatal("取消し済みの接続取得を失敗として記録できません")
+		}
+	})
 }
