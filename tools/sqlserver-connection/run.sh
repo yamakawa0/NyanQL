@@ -18,7 +18,8 @@ case "${2:-connection}" in
   types) test_name=TestR06LiveTypes; config_env=NYANQL_SQLSERVER_TYPES_CONFIG ;;
   json) test_name=TestR06LiveJSON; config_env=NYANQL_SQLSERVER_JSON_CONFIG ;;
   timeout) test_name=TestR03LiveTimeout; config_env=NYANQL_SQLSERVER_TIMEOUT_CONFIG; test_timeout=180s ;;
-  *) printf '%s\n' '試験名はconnection、output、types、jsonまたはtimeoutを指定してください。' >&2; exit 2 ;;
+  transaction) test_name=TestR07LiveTransaction; config_env=NYANQL_SQLSERVER_TRANSACTION_CONFIG; test_timeout=150s ;;
+  *) printf '%s\n' '試験名はconnection、output、types、json、timeoutまたはtransactionを指定してください。' >&2; exit 2 ;;
 esac
 if [[ "$(./nyanql.test -test.list "^$test_name$")" != "$test_name" ]]; then
   printf '%s\n' '指定した試験がバイナリに存在しません。' >&2
@@ -50,6 +51,14 @@ unset secret
 if [[ "$status" -eq 0 ]] && ! grep -Eq "^--- PASS: ${test_name} \\(" "$run/result.log"; then
   printf '%s\n' '対象試験の成功を確認できません（スキップまたは未実行）。' >&2
   status=1
+fi
+if [[ "$status" -eq 0 && "$test_name" == TestR07LiveTransaction ]]; then
+  for scenario in 複数SQL正常 共有JS正常 複数SQL重複 共有JS重複 共有JS例外捕捉; do
+    if ! grep -Eq "^[[:space:]]+--- PASS: ${test_name}/${scenario} \\(" "$run/result.log"; then
+      printf '対象ケースの成功を確認できません（%s）。\n' "$scenario" >&2
+      status=1
+    fi
+  done
 fi
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$run/ended-utc.txt"
 printf '%d\n' "$status" >"$run/exit-code.txt"

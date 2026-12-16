@@ -129,7 +129,7 @@ Go 1.27.4、Xcode 13.3、macOS arm64、CGO有効、Go Modules読み取り専用�
 <a id="r03-live-timeout"></a>
 ## 実SQL Serverでのキャンセル・接続回復試験
 
-**4回目の実DB試験で、正常対照、取消し・接続回復の全4ケース、制御行の後始末が成功した。** 2026年12月16日の準備開始時、`feature/sqlserver` と追跡先 `origin/feature/sqlserver` は `e7b95a1a25b2957909f3d42221fc17d99f784d1f` で一致し、作業ツリーはクリーンだった。[4回目の実測結果](#r03-live-fourth-run) ／ [初回](#r03-live-first-run) ／ [2回目](#r03-live-second-run) ／ [3回目](#r03-live-third-run)
+**R03-02の実DB取消し・接続回復4ケースはChatGPTレビュー済み・受理。** 4回目の実行（`6b3d642`）で正常対照、全4ケース、制御行の後始末が成功し、`1042852` で実測を記録した。 2026年12月16日の準備開始時、`feature/sqlserver` と追跡先 `origin/feature/sqlserver` は `e7b95a1a25b2957909f3d42221fc17d99f784d1f` で一致し、作業ツリーはクリーンだった。[4回目の実測結果](#r03-live-fourth-run) ／ [初回](#r03-live-first-run) ／ [2回目](#r03-live-second-run) ／ [3回目](#r03-live-third-run)
 
 ### 試験条件と合否
 
@@ -248,4 +248,4 @@ SELECT 1 AS test_value, @@TRANCOUNT AS transaction_count, XACT_STATE() AS transa
 
 各時間は試験側での製品呼出し開始からの経過時間。全4ケースでセッション71から先頭行を読み取った後に取消しを観測し、返却本文は空だった。各回とも制御接続のロックを保持したまま直後の独立要求が成功し、SPIDは71、値1、`@@TRANCOUNT=0`、`XACT_STATE()=0`、要求終了後のInUseは1だった。SPIDの一致だけでは物理接続の継続利用を特定できない。
 
-最後にセッション61をROLLBACKし、トランザクション数・状態がともに0に戻った。別セッション71から今回の試験行の残存0件を確認し、制御接続も返却するとInUseは0になった。製品経路Bは読取り専用のため、先行書込みのROLLBACKおよび通信断時の確定結果・回復は後続試験の対象とする。R03-02の製品実装・自動試験は受理済み。今回の実測記録はChatGPTレビュー待ち。
+最後にセッション61をROLLBACKし、トランザクション数・状態がともに0に戻った。別セッション71から今回の試験行の残存0件を確認し、制御接続も返却するとInUseは0になった。R03-02の製品実装・自動試験と、この4ケースの実測記録はいずれもChatGPTレビュー済み・受理。製品経路Bは読取り専用だった。先行書込みのROLLBACKは[R07・T07の実DB試験](stage03-transaction.md)で確認する。通信断時の確定結果・回復も後続試験に残る。

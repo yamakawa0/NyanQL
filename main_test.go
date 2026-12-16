@@ -18919,6 +18919,9 @@ func r03LiveSessionID(ctx context.Context, conn *sqlServerConn) (int64, error) {
 
 func (c r03LiveConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	stmt, err := c.sqlServerConn.PrepareContext(ctx, query)
+	if trace, ok := ctx.Value(r07TraceKey{}).(*r07Trace); ok && err == nil {
+		return r07InsertStmt{stmt.(*mssql.Stmt), c.session, trace}, nil
+	}
 	if id, ok := ctx.Value(r03LiveSessionKey{}).(*int64); ok && err == nil {
 		*id = c.session
 	}
@@ -19460,5 +19463,318 @@ func TestR03LiveTimeoutRowObservation(t *testing.T) {
 	observation, ok := r03LiveReadHealth(ctx, r03LiveSQLFiles(t), 77)
 	if !ok || !strings.Contains(observation, "セッション=78 ") {
 		t.Fatalf("同じ物理接続での状態照合に失敗 %s", observation)
+	}
+}
+
+// R07の製品要求だけで、実際のExecの接続・別引数・結果番号を記録する。
+// ドライバの結果とエラーは製品へそのまま返し、本文やSQLは記録しない。
+type r07Row [2]int64 // キー、値
+type r07TraceKey struct{}
+type r07Insert struct {
+	session                   int64
+	row                       r07Row
+	bound, failed, primaryKey bool
+	number                    int32
+}
+type r07Trace []r07Insert
+
+func (trace *r07Trace) record(session int64, args []driver.NamedValue, err error) {
+	call := r07Insert{session: session, failed: err != nil, number: r03LiveNumber(err)}
+	if len(args) == 2 {
+		var keyOK, valueOK bool
+		call.row[0], keyOK = args[0].Value.(int64)
+		call.row[1], valueOK = args[1].Value.(int64)
+		call.bound = keyOK && valueOK
+	}
+	call.primaryKey = call.number == 2627
+	var server mssql.Error
+	if call.number == 3621 && errors.As(err, &server) {
+		for _, detail := range server.All {
+			if detail.Number == 2627 {
+				call.primaryKey = true
+			}
+		}
+	}
+	*trace = append(*trace, call)
+}
+
+type r07InsertStmt struct {
+	*mssql.Stmt
+	session int64
+	trace   *r07Trace
+}
+
+func (s r07InsertStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	result, err := s.Stmt.ExecContext(ctx, args)
+	s.trace.record(s.session, args, err)
+	return result, err
+}
+
+// Aは製品要求が終了した後も同じ専有接続を使う。キー順の表全体で余分な行や既存値の変化も検出する。
+func r07CheckRows(t *testing.T, parent context.Context, a *sql.Conn, table, phase string, want []r07Row) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	rows, err := a.QueryContext(ctx, "SELECT item_key,item_value FROM "+table+" ORDER BY item_key")
+	if err != nil {
+		t.Fatalf("%s AのSELECT 期待=%v 実測=取得失敗 番号=%d 期限超過=%t", phase, want, r03LiveNumber(err), ctx.Err() != nil)
+	}
+	defer rows.Close()
+	var got []r07Row
+	for rows.Next() {
+		var row r07Row
+		if err := rows.Scan(&row[0], &row[1]); err != nil {
+			t.Fatalf("%s AのScan 期待=%v 読取済み=%v 番号=%d", phase, want, got, r03LiveNumber(err))
+		}
+		got = append(got, row)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatalf("%s Aの読取終了 期待=%v 読取済み=%v 番号=%d 期限超過=%t", phase, want, got, r03LiveNumber(err), ctx.Err() != nil)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s Aの確定行（キー・値）期待=%v 実測=%v", phase, want, got)
+	}
+	t.Logf("%s Aの確定行（キー・値）=%v", phase, got)
+}
+
+type r07Case struct {
+	name          string
+	js, caught    bool
+	first, second r07Row
+}
+
+// 未捕捉のJS例外ではGoの型付きエラーが文字列になる。公開形式の番号だけを読む。
+func r07ProductNumber(err error) int32 {
+	if n := r03LiveNumber(err); n != 0 || err == nil {
+		return n
+	}
+	_, tail, ok := strings.Cut(err.Error(), "SQL ServerのSQL実行に失敗しました（エラー番号")
+	if !ok {
+		return 0
+	}
+	digits, _, closed := strings.Cut(tail, "）")
+	n, parseErr := strconv.ParseInt(digits, 10, 32)
+	if !closed || parseErr != nil {
+		return 0
+	}
+	return int32(n)
+}
+
+func r07CheckRequest(t *testing.T, parent context.Context, tc r07Case, files []string, script string, observer int64) {
+	t.Helper()
+	var trace r07Trace
+	ctx, cancel := context.WithTimeout(context.WithValue(parent, r07TraceKey{}, &trace), 10*time.Second)
+	defer cancel()
+	params := map[string]any{"k1": tc.first[0], "v1": tc.first[1], "k2": tc.second[0], "v2": tc.second[1]}
+	var body []byte
+	var err error
+	if tc.js {
+		var result string
+		result, err = runScriptInExecution(ctx, newAPIConfigSnapshot(nil, "", [32]byte{}), []string{script}, params, APIRuntimeConfig{}, false, nil)
+		body = []byte(result)
+	} else {
+		body, err = executeSQLAPIInExecution(ctx, "r07", files, params, nil)
+	}
+	duplicate := tc.first[0] == tc.second[0]
+	if len(trace) != 2 {
+		t.Errorf("製品INSERTの呼出し数 期待=2 実測=%d", len(trace))
+	}
+	for i, call := range trace {
+		want := tc.first
+		if i == 1 {
+			want = tc.second
+		}
+		wantFailure := duplicate && i == 1
+		t.Logf("INSERT%d 接続=%d 別引数=%t キー・値=%v 失敗=%t 代表番号=%d 主キー違反2627=%t", i+1, call.session, call.bound, call.row, call.failed, call.number, call.primaryKey)
+		if i > 1 || !call.bound || call.row != want || call.session <= 0 || call.session == observer || call.session != trace[0].session ||
+			call.failed != wantFailure || call.primaryKey != wantFailure {
+			t.Errorf("INSERT%d 期待=別接続Bで別引数%v 失敗=%t 主キー違反=%t 実測は上記（A=%d）", i+1, want, wantFailure, wantFailure, observer)
+		}
+	}
+
+	caught, _ := params["caught"].(bool)
+	var response SQLResponse
+	validResponse := json.Unmarshal(body, &response) == nil && response.Success && response.Status == 200 && string(response.Result) == "{}"
+	number := r07ProductNumber(err)
+	t.Logf("製品要求 失敗=%t 応答バイト数=%d 成功応答=%t 代表番号=%d JS捕捉=%t", err != nil, len(body), validResponse, number, caught)
+	if caught != tc.caught || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("製品要求 期待=期限内・JS捕捉%t 実測=要求context %v・JS捕捉%t", tc.caught, ctx.Err(), caught)
+	}
+	if duplicate {
+		if err == nil || len(body) != 0 || len(trace) != 2 || number == 0 || number != trace[1].number {
+			t.Error("製品要求は2件目の主キー違反と同じ代表番号で失敗し、空の本文を返す必要があります")
+		}
+	} else if err != nil || !validResponse {
+		t.Errorf("製品要求 期待=成功・状態200・結果{} 実測=状態%d・エラー種別%T", response.Status, err)
+	}
+}
+
+// 実DB・オフライン共通の5ケース。表名のみ内部生成し、全データ値は2Way SQLの別引数とする。
+func r07Transactions(t *testing.T, pool *sql.DB, live bool) {
+	t.Helper()
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	defer func() { db, dbType = oldDB, oldType }()
+	resetJavascriptInclude(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	a, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Aの接続取得 期待=成功 実測=%v 番号=%d 一時表作成前", safeSQLServerError(err), r03LiveNumber(err))
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("Aの返却失敗 番号=%d", r03LiveNumber(err))
+		}
+		r03LiveInUse(t, pool, 0)
+	}()
+	var observer int64 = 1 // オフラインでは2接続を試験用の番号で区別する。
+	existence := "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=@p1"
+	if live {
+		var version, edition string
+		var level int
+		if _, err := a.ExecContext(ctx, "SET IMPLICIT_TRANSACTIONS OFF; SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			t.Fatalf("Aの自動コミット・READ COMMITTED設定失敗 番号=%d 一時表作成前", r03LiveNumber(err))
+		}
+		const identity = `SELECT @@SPID, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), compatibility_level
+FROM sys.databases WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
+		err := a.QueryRowContext(ctx, identity, "nyanql_sqlserver_test", "nyanql_probe_login").Scan(&observer, &version, &edition, &level)
+		if err != nil || observer <= 0 {
+			t.Fatalf("Aの専用DB・ログイン照合 期待=正のSPID 実測=%d 番号=%d 一時表作成前", observer, r03LiveNumber(err))
+		}
+		t.Logf("AのSPID=%d SQL Server %s %s 互換性=%d", observer, version, edition, level)
+		var depth, state int
+		if err := a.QueryRowContext(ctx, "SELECT @@TRANCOUNT, XACT_STATE()").Scan(&depth, &state); err != nil || depth != 0 || state != 0 {
+			t.Fatalf("Aの初期状態 期待=0,0 実測=%d,%d 読取成功=%t 番号=%d 一時表作成前", depth, state, err == nil, r03LiveNumber(err))
+		}
+		existence = "SELECT CASE WHEN OBJECT_ID(N'tempdb..'+@p1,N'U') IS NULL THEN 0 ELSE 1 END"
+	}
+
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	name := "##nyanql_r07_" + hex.EncodeToString(nonce[:])
+	table := "[" + name + "]"
+	t.Logf("今回の一時表名=%s", name)
+	if _, err := a.ExecContext(ctx, "CREATE TABLE "+table+" (item_key INT NOT NULL PRIMARY KEY, item_value INT NOT NULL)"); err != nil {
+		t.Fatalf("一時表CREATE 期待=成功 実測=失敗 番号=%d 作成成功を確認できずDROP対象外", r03LiveNumber(err))
+	}
+	defer func() {
+		clean, end := context.WithTimeout(context.Background(), 8*time.Second)
+		defer end()
+		if _, err := a.ExecContext(clean, "DROP TABLE "+table); err != nil {
+			t.Errorf("後始末DROP 期待=成功 実測=失敗 番号=%d", r03LiveNumber(err))
+			return
+		}
+		var count int
+		if err := a.QueryRowContext(clean, existence, name).Scan(&count); err != nil || count != 0 {
+			t.Errorf("DROP後の表の存在 期待=0 実測=%d 読取成功=%t 番号=%d", count, err == nil, r03LiveNumber(err))
+		} else {
+			t.Log("作成した一時表のDROP成功、存在件数=0")
+		}
+	}()
+	dir := t.TempDir()
+	var files []string
+	for i := 1; i <= 2; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("insert%d.sql", i))
+		writeTestFile(t, path, fmt.Sprintf("INSERT INTO %s (item_key,item_value) VALUES (/*k%d*/0,/*v%d*/0)", table, i, i))
+		files = append(files, path)
+	}
+	first := fmt.Sprintf("nyanRunSQL(%q, nyanAllParams);\n", files[0])
+	second := fmt.Sprintf("nyanRunSQL(%q, nyanAllParams);\n", files[1])
+	const success = "\n({success:true,status:200,result:{}})"
+	script := writeTestScript(t, first+second+success)
+	catchScript := writeTestScript(t, first+"try {"+second+"} catch (e) { nyanAllParams.caught = true; }"+success)
+	var committed []r07Row
+	for _, tc := range []r07Case{
+		{"複数SQL正常", false, false, r07Row{11, 101}, r07Row{12, 102}},
+		{"共有JS正常", true, false, r07Row{21, 201}, r07Row{22, 202}},
+		{"複数SQL重複", false, false, r07Row{31, 301}, r07Row{31, 302}},
+		{"共有JS重複", true, false, r07Row{41, 401}, r07Row{41, 402}},
+		{"共有JS例外捕捉", true, true, r07Row{51, 501}, r07Row{51, 502}},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			r07CheckRows(t, ctx, a, table, "要求前", committed)
+			js := script
+			if tc.caught {
+				js = catchScript
+			}
+			r07CheckRequest(t, ctx, tc, files, js, observer)
+			if tc.first[0] != tc.second[0] {
+				committed = append(committed, tc.first, tc.second)
+			}
+			r07CheckRows(t, ctx, a, table, "要求後", committed)
+			r03LiveInUse(t, pool, 1)
+		}) {
+			return
+		}
+	}
+}
+
+func TestR07LiveTransaction(t *testing.T) {
+	path, explicit := os.LookupEnv("NYANQL_SQLSERVER_TRANSACTION_CONFIG")
+	if !explicit {
+		t.Skip("専用SQL Serverでのトランザクション試験は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	p, err := sqlServerParams(cfg)
+	if err != nil {
+		t.Fatal("専用DBの接続設定が不正")
+	}
+	pool := sql.OpenDB(r03LiveConnector{&sqlServerConnector{p, sqlServerConnectionTimeout}})
+	defer pool.Close()
+	configureDBPool(pool, cfg)
+	r07Transactions(t, pool, true)
+}
+
+// SQLiteのファイルDBで本当に書込み・確定・取消しを行う。実際の主キー違反だけを模擬番号に置き換える。
+type r07SQLiteConnector string
+
+func (c r07SQLiteConnector) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (c r07SQLiteConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(string(c))
+	if err != nil {
+		return nil, err
+	}
+	return r07SQLiteConn{conn.(*sqlite3.SQLiteConn)}, nil
+}
+
+type r07SQLiteConn struct{ *sqlite3.SQLiteConn }
+
+func (c r07SQLiteConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	res, err := c.SQLiteConn.ExecContext(ctx, q, args)
+	if trace, ok := ctx.Value(r07TraceKey{}).(*r07Trace); ok {
+		var constraint sqlite3.Error
+		if errors.As(err, &constraint) && constraint.ExtendedCode == sqlite3.ErrConstraintPrimaryKey {
+			err = mssql.Error{Number: 2627}
+		}
+		trace.record(2, args, err)
+	}
+	return res, err
+}
+func TestR07TransactionPlan(t *testing.T) {
+	pool := sql.OpenDB(r07SQLiteConnector(filepath.Join(t.TempDir(), "r07.db")))
+	defer pool.Close()
+	pool.SetMaxOpenConns(2)
+	pool.SetMaxIdleConns(2)
+	r07Transactions(t, pool, false)
+}
+
+func TestR07ConstraintNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		number int32
+		all    []mssql.Error
+		wantPK bool
+	}{
+		{2627, nil, true},
+		{3621, []mssql.Error{{Number: 2627}, {Number: 3621}}, true},
+		{3621, nil, false},
+		{1205, []mssql.Error{{Number: 2627}, {Number: 1205}}, false},
+	} {
+		var trace r07Trace
+		trace.record(2, nil, mssql.Error{Number: tc.number, All: tc.all})
+		jsErr := fmt.Errorf("script execution error: %s", (&sqlServerExecutionError{number: tc.number}).Error())
+		if trace[0].primaryKey != tc.wantPK || trace[0].number != tc.number || r07ProductNumber(jsErr) != tc.number {
+			t.Errorf("主キー違反の識別またはJSの公開番号不一致 期待=%d,%t 実測=%d,%t,JS番号%d", tc.number, tc.wantPK, trace[0].number, trace[0].primaryKey, r07ProductNumber(jsErr))
+		}
 	}
 }
