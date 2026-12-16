@@ -18817,8 +18817,9 @@ FROM dbo.nyanql_probe WITH (READCOMMITTEDLOCK)
 WHERE run_id = CAST(/*run_id*/'0' AS char(32))
 OPTION (MAXDOP 1)`
 
-const r03LiveHealth = `SELECT 1 AS test_value, CAST(@@SPID AS int) AS session_id,
-    @@TRANCOUNT AS transaction_count, XACT_STATE() AS transaction_state`
+// @@SPIDを同じSELECTに置くと、ロック前でもXACT_STATE()が1になる環境がある。
+const r03LiveHealth = `SELECT 1 AS test_value, @@TRANCOUNT AS transaction_count, XACT_STATE() AS transaction_state`
+const r03LiveSessionSQL = `SELECT CAST(@@SPID AS int)`
 
 var r03LiveCases = [...]struct{ route, mode string }{
 	{"複数SQL", "明示取消し"}, {"共有JS", "明示取消し"}, {"単一SQL", "親期限"}, {"単一SQL", "製品期限"},
@@ -18855,7 +18856,11 @@ func (f r03LiveFiles) run(ctx context.Context, route string, params map[string]a
 // 接続、Tx、SQL送信、取消し、行・列情報は製品と固定ドライバに委譲する。
 // 指定の要求・準備済みSELECTに限り、実際に読めた先頭行を試験へ通知する。
 type r03LiveConnector struct{ *sqlServerConnector }
-type r03LiveConn struct{ *sqlServerConn }
+type r03LiveConn struct {
+	*sqlServerConn
+	session int64
+}
+type r03LiveSessionKey struct{}
 type r03LiveStmt struct {
 	*mssql.Stmt
 	watch *r03LiveWatch
@@ -18871,15 +18876,52 @@ type r03LiveWatch struct {
 }
 
 func (c r03LiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	conn, err := c.sqlServerConnector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return r03LiveConn{conn.(*sqlServerConn)}, nil
+	physical := conn.(*sqlServerConn)
+	session, err := r03LiveSessionID(ctx, physical)
+	if err != nil {
+		physical.Close()
+		return nil, errors.New("新規物理接続のセッションIDを取得できません")
+	}
+	return r03LiveConn{physical, session}, nil
+}
+
+// ログインした物理接続ごとに一度だけ実行する。再貸出し時には照合用のSQLを挟まない。
+func r03LiveSessionID(ctx context.Context, conn *sqlServerConn) (int64, error) {
+	stmt, err := conn.PrepareContext(ctx, r03LiveSessionSQL)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.(driver.StmtQueryContext).QueryContext(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	values := make([]driver.Value, len(rows.Columns()))
+	if len(values) != 1 || rows.Next(values) != nil {
+		return 0, errors.New("セッションIDの結果行が不正")
+	}
+	id, ok := values[0].(int64)
+	if !ok || id <= 0 {
+		return 0, errors.New("セッションIDが不正")
+	}
+	if rows.Next(values) != io.EOF {
+		return 0, errors.New("セッションIDの結果終了を確認できません")
+	}
+	return id, nil
 }
 
 func (c r03LiveConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	stmt, err := c.sqlServerConn.PrepareContext(ctx, query)
+	if id, ok := ctx.Value(r03LiveSessionKey{}).(*int64); ok && err == nil {
+		*id = c.session
+	}
 	watch, _ := ctx.Value(r03LiveWatchKey{}).(*r03LiveWatch)
 	if err != nil || watch == nil || query != watch.query {
 		return stmt, err
@@ -18935,8 +18977,7 @@ func r03LiveResult(body []byte, rows any) bool {
 		json.Unmarshal(envelope.Result, rows) == nil
 }
 
-func r03LiveReadHealth(ctx context.Context, f r03LiveFiles, controlID int) (string, bool) {
-	body, err := executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
+func r03LiveHealthResult(body []byte, err error, session int64, controlID int) (string, bool) {
 	if err != nil {
 		return fmt.Sprintf("SQL実行失敗 SQL Server番号=%d", r03LiveNumber(err)), false
 	}
@@ -18947,7 +18988,7 @@ func r03LiveReadHealth(ctx context.Context, f r03LiveFiles, controlID int) (stri
 	if len(rows) != 1 {
 		return fmt.Sprintf("結果行数=%d（期待1）", len(rows)), false
 	}
-	// ログに出すのは固定4列の整数か診断区分だけ。欠落・NULLを0として扱わない。
+	// ログに出すのは照合用の整数か診断区分だけ。欠落・NULLを0として扱わない。
 	field := func(name string) string {
 		raw, ok := rows[0][name]
 		if !ok {
@@ -18961,11 +19002,17 @@ func r03LiveReadHealth(ctx context.Context, f r03LiveFiles, controlID int) (stri
 		}
 		return string(raw)
 	}
-	id, value := field("session_id"), field("test_value")
+	value := field("test_value")
 	depth, state := field("transaction_count"), field("transaction_state")
-	session, _ := strconv.Atoi(id)
-	return fmt.Sprintf("セッション=%s 値=%s @@TRANCOUNT=%s XACT_STATE()=%s", id, value, depth, state),
-		session > 0 && session != controlID && value == "1" && depth == "0" && state == "0"
+	return fmt.Sprintf("セッション=%d 値=%s @@TRANCOUNT=%s XACT_STATE()=%s", session, value, depth, state),
+		session > 0 && session != int64(controlID) && value == "1" && depth == "0" && state == "0"
+}
+
+func r03LiveReadHealth(ctx context.Context, f r03LiveFiles, controlID int) (string, bool) {
+	var session int64
+	ctx = context.WithValue(ctx, r03LiveSessionKey{}, &session)
+	body, err := executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
+	return r03LiveHealthResult(body, err, session, controlID)
 }
 
 func r03LiveRecovery(t *testing.T, f r03LiveFiles, controlID int, phase string) {
@@ -18991,29 +19038,33 @@ func TestR03LiveRecoveryResult(t *testing.T) {
 		name, column, dbType string
 		index                int
 		value                driver.Value
+		session              int64
 		want                 string
 		ok                   bool
 	}{
-		{"正常", "session_id", "INT", 1, int64(56), "セッション=56 値=1 @@TRANCOUNT=0 XACT_STATE()=0", true},
-		{"制御と同じ接続", "session_id", "INT", 1, int64(55), "セッション=55", false},
-		{"対照値不一致", "test_value", "INT", 0, int64(0), "値=0", false},
-		{"未完了Tx", "transaction_count", "INT", 2, int64(1), "@@TRANCOUNT=1", false},
-		{"Tx異常", "transaction_state", "SMALLINT", 3, int64(-1), "XACT_STATE()=-1", false},
-		{"列なし", "other", "INT", 2, int64(0), "@@TRANCOUNT=列なし", false},
-		{"NULL", "transaction_state", "SMALLINT", 3, nil, "XACT_STATE()=NULL", false},
-		{"文字列", "transaction_count", "NVARCHAR", 2, "非公開の値", "@@TRANCOUNT=整数以外", false},
+		{"正常", "test_value", "INT", 0, int64(1), 56, "セッション=56 値=1 @@TRANCOUNT=0 XACT_STATE()=0", true},
+		{"制御と同じ接続", "test_value", "INT", 0, int64(1), 55, "セッション=55", false},
+		{"接続未観測", "test_value", "INT", 0, int64(1), 0, "セッション=0", false},
+		{"対照値不一致", "test_value", "INT", 0, int64(0), 56, "値=0", false},
+		{"未完了Tx", "transaction_count", "INT", 1, int64(1), 56, "@@TRANCOUNT=1", false},
+		{"状態1", "transaction_state", "SMALLINT", 2, int64(1), 56, "@@TRANCOUNT=0 XACT_STATE()=1", false},
+		{"Tx異常", "transaction_state", "SMALLINT", 2, int64(-1), 56, "XACT_STATE()=-1", false},
+		{"列なし", "other", "INT", 1, int64(0), 56, "@@TRANCOUNT=列なし", false},
+		{"NULL", "transaction_state", "SMALLINT", 2, nil, 56, "XACT_STATE()=NULL", false},
+		{"文字列", "transaction_count", "NVARCHAR", 1, "非公開の値", 56, "@@TRANCOUNT=整数以外", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe.columns = []string{"test_value", "session_id", "transaction_count", "transaction_state"}
-			probe.meta = []r06Meta{{name: "INT"}, {name: "INT"}, {name: "INT"}, {name: "SMALLINT"}}
-			probe.row = []driver.Value{int64(1), int64(56), int64(0), int64(0)}
+			probe.columns = []string{"test_value", "transaction_count", "transaction_state"}
+			probe.meta = []r06Meta{{name: "INT"}, {name: "INT"}, {name: "SMALLINT"}}
+			probe.row = []driver.Value{int64(1), int64(0), int64(0)}
 			probe.columns[tc.index], probe.meta[tc.index].name, probe.row[tc.index] = tc.column, tc.dbType, tc.value
 			calls := probe.calls
-			observation, ok := r03LiveReadHealth(t.Context(), f, 55)
+			body, err := executeSQLAPIInExecution(t.Context(), "recovery", []string{f.health}, nil, nil)
+			observation, ok := r03LiveHealthResult(body, err, tc.session, 55)
 			if ok != tc.ok || !strings.Contains(observation, tc.want) || strings.Contains(observation, "非公開の値") {
 				t.Fatalf("独立要求の照合結果が不正: %s", observation)
 			}
-			if probe.calls != calls+1 || probe.query != r03LiveHealth || len(probe.args) != 0 {
+			if probe.calls != calls+1 || probe.query != r03LiveHealth || strings.Contains(strings.ToUpper(probe.query), "@@SPID") || len(probe.args) != 0 {
 				t.Fatal("独立要求のSQL実行が不正")
 			}
 		})
@@ -19307,7 +19358,7 @@ func TestR03LiveTimeoutPlan(t *testing.T) {
 	})
 }
 
-// 正常な2行のTDS応答で、観測用の接続・文・Rowsを固定ドライバと組み合わせて検査する。
+// 模擬TDS応答で物理接続の識別、先頭行の観測、同じ接続の再貸出し後の状態照合を検査する。
 func TestR03LiveTimeoutRowObservation(t *testing.T) {
 	l, cfg := startSQLServerTestListener(t)
 	cert, ca := sqlServerTestCertificates(t, false)
@@ -19329,13 +19380,53 @@ func TestR03LiveTimeoutRowObservation(t *testing.T) {
 				if err := writeSQLServerTestPacket(c, 4, done); err != nil {
 					return err
 				}
+				// この試験のSQLと列名はすべてASCII。TDSではUTF-16LEで送受信する。
+				wide := func(s string) []byte {
+					var b []byte
+					for _, ch := range s {
+						b = binary.LittleEndian.AppendUint16(b, uint16(ch))
+					}
+					return b
+				}
+				batch := func(sql string) bool {
+					kind, data, err := readSQLServerTestPacket(c)
+					if err != nil || kind != 1 || len(data) < 4 {
+						return false
+					}
+					start := int(binary.LittleEndian.Uint32(data))
+					return start >= 4 && start <= len(data) && bytes.Equal(data[start:], wide(sql))
+				}
+				oneRow := func(names []string, values ...uint32) error {
+					reply := binary.LittleEndian.AppendUint16([]byte{0x81}, uint16(len(names)))
+					for _, name := range names {
+						reply = append(reply, 0, 0, 0, 0, 0, 0, 0x38, byte(len(name))) // INT4
+						reply = append(reply, wide(name)...)
+					}
+					reply = append(reply, 0xd1)
+					for _, v := range values {
+						reply = binary.LittleEndian.AppendUint32(reply, v)
+					}
+					return writeSQLServerTestPacket(c, 4, append(reply, done...))
+				}
+				if !batch(r03LiveSessionSQL) {
+					return errors.New("ログイン後のSPID取得SQLが不正")
+				}
+				if err := oneRow([]string{"id"}, 78); err != nil {
+					return err
+				}
 				if kind, _, err := readSQLServerTestPacket(c); err != nil || kind != 3 {
 					return errors.New("引数付きQueryがありません")
 				}
 				// COLMETADATA（列n、INT4）と2件のROW。
 				reply := []byte{0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, 'n', 0,
 					0xd1, 1, 0, 0, 0, 0xd1, 2, 0, 0, 0}
-				return writeSQLServerTestPacket(c, 4, append(reply, done...))
+				if err := writeSQLServerTestPacket(c, 4, append(reply, done...)); err != nil {
+					return err
+				}
+				if !batch(r03LiveHealth) {
+					return errors.New("再貸出し後の最初のSQLが状態照合ではありません")
+				}
+				return oneRow([]string{"test_value", "transaction_count", "transaction_state"}, 1, 0, 0)
 			})
 		}
 		finished <- err
@@ -19365,5 +19456,9 @@ func TestR03LiveTimeoutRowObservation(t *testing.T) {
 	var rows []map[string]int
 	if err != nil || calls != 1 || !r03LiveResult(body, &rows) || !reflect.DeepEqual(rows, []map[string]int{{"n": 1}, {"n": 2}}) {
 		t.Fatal("固定ドライバからの行通知または製品の結果変換に失敗")
+	}
+	observation, ok := r03LiveReadHealth(ctx, r03LiveSQLFiles(t), 77)
+	if !ok || !strings.Contains(observation, "セッション=78 ") {
+		t.Fatalf("同じ物理接続での状態照合に失敗 %s", observation)
 	}
 }
