@@ -19021,6 +19021,61 @@ func r03LiveCase(t *testing.T, overall context.Context, f r03LiveFiles, params m
 	}
 }
 
+// DMLに入る前に専有セッションの状態を判定し、INSERT直後の件数を結果行で取得する。
+func r03LiveInsertControlRow(ctx context.Context, conn *sql.Conn, id string) error {
+	const batch = `DECLARE @depth int = @@TRANCOUNT, @state int = XACT_STATE(), @written int = 0;
+IF @depth = 1 AND @state = 1
+BEGIN
+    INSERT INTO dbo.nyanql_probe WITH (ROWLOCK, XLOCK)
+        (run_id, min_id, max_id, amount, occurred_at, guid_value, payload)
+    VALUES (@p1, 0, 1, 0, CAST('2026-01-01T00:00:00+00:00' AS datetimeoffset(7)),
+        CAST('00000000-0000-0000-0000-000000000001' AS uniqueidentifier), 0x000001);
+    SET @written = @@ROWCOUNT;
+END;
+SELECT @depth, @state, @written;`
+	var depth, state, written int
+	if err := conn.QueryRowContext(ctx, batch, id).Scan(&depth, &state, &written); err != nil {
+		return fmt.Errorf("制御行の作成・結果取得に失敗 SQL Server番号=%d", r03LiveNumber(err))
+	}
+	if depth != 1 || state != 1 || written != 1 {
+		return fmt.Errorf("制御行の条件不一致 INSERT前@@TRANCOUNT=%d XACT_STATE()=%d INSERT件数=%d", depth, state, written)
+	}
+	return nil
+}
+
+func TestR03LiveControlInsertResult(t *testing.T) {
+	probe := &r06Connector{columns: []string{"depth", "state", "written"}}
+	pool := sql.OpenDB(probe)
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	const id = "87d2c0483c9e4dbfa44455e5da337622"
+	for _, tc := range []struct {
+		name   string
+		row    []driver.Value
+		wantOK bool
+	}{
+		{"未確定の1件", []driver.Value{int64(1), int64(1), int64(1)}, true},
+		{"Txなし", []driver.Value{int64(0), int64(0), int64(0)}, false},
+		{"Tx異常", []driver.Value{int64(1), int64(-1), int64(0)}, false},
+		{"書込み0件", []driver.Value{int64(1), int64(1), int64(0)}, false},
+		{"結果行なし", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe.row = tc.row
+			err := r03LiveInsertControlRow(ctx, conn, id)
+			if (err == nil) != tc.wantOK || len(probe.args) != 1 || probe.args[0].Value != id || strings.Contains(probe.query, id) {
+				t.Fatal("制御行の結果判定またはバインドが不正")
+			}
+		})
+	}
+}
+
 func TestR03LiveTimeout(t *testing.T) {
 	path, explicit := os.LookupEnv("NYANQL_SQLSERVER_TIMEOUT_CONFIG")
 	if !explicit {
@@ -19109,24 +19164,18 @@ WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
 	if _, err = control.ExecContext(overall, "BEGIN TRANSACTION"); err != nil {
 		t.Fatal("制御トランザクションの開始に失敗")
 	}
-	const insert = `INSERT INTO dbo.nyanql_probe WITH (ROWLOCK, XLOCK)
-(run_id, min_id, max_id, amount, occurred_at, guid_value, payload)
-SELECT @p1, 0, 1, 0, CAST('2026-01-01T00:00:00+00:00' AS datetimeoffset(7)),
-CAST('00000000-0000-0000-0000-000000000001' AS uniqueidentifier), 0x000001
-WHERE @@TRANCOUNT=1 AND XACT_STATE()=1`
-	res, err := control.ExecContext(overall, insert, id)
-	if err != nil {
-		t.Fatalf("制御行のINSERTに失敗 番号=%d", r03LiveNumber(err))
+	if err := r03LiveInsertControlRow(overall, control, id); err != nil {
+		t.Fatal(err)
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		t.Fatal("制御行のINSERT件数が不正")
-	}
+	t.Log("制御セッションでINSERT前@@TRANCOUNT=1 XACT_STATE()=1 INSERT件数=1")
 	checkLock := func() {
 		t.Helper()
 		var depth, state, count int
-		if control.QueryRowContext(overall, "SELECT @@TRANCOUNT, XACT_STATE(), COUNT(*) FROM dbo.nyanql_probe WHERE run_id=CAST(@p1 AS char(32))", id).Scan(&depth, &state, &count) != nil ||
-			depth != 1 || state != 1 || count != 1 {
-			t.Fatal("制御Txの継続と未確定行を確認できません")
+		if err := control.QueryRowContext(overall, "SELECT @@TRANCOUNT, XACT_STATE(), (SELECT COUNT(*) FROM dbo.nyanql_probe WHERE run_id=CAST(@p1 AS char(32)))", id).Scan(&depth, &state, &count); err != nil {
+			t.Fatalf("制御行の照合に失敗 SQL Server番号=%d", r03LiveNumber(err))
+		}
+		if depth != 1 || state != 1 || count != 1 {
+			t.Fatalf("制御行の照合不一致 @@TRANCOUNT=%d XACT_STATE()=%d 未確定行=%d", depth, state, count)
 		}
 	}
 	checkLock()
