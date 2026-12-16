@@ -1,6 +1,6 @@
 # 段階04 T02　接続失敗・秘密情報
 
-開発指示書第9章T02（R02・R03）の記録。対象ブランチは `feature/sqlserver`。T02-AはChatGPT再レビュー合格。**T02-Bの試験準備はChatGPTレビュー済み・受理。実DBでB01・B02・正常接続時のB05がinfo・debugともに成功し、この結果はChatGPTレビュー待ち。** B03・B04は未実施。T02-B全体・T02全体・段階04全体は未判定。[試験計画](stage04-test-plan.md)
+開発指示書第9章T02（R02・R03）の記録。対象ブランチは `feature/sqlserver`。T02-AはChatGPT再レビュー合格。**T02-Bの試験準備はChatGPTレビュー済み・受理。実DBでのB01・B02・正常接続時のB05はinfo・debugともにChatGPTレビュー済み・受理。** B03・B04と失敗時・回復時のB05は実施条件確認待ち（未承認・未実施）。T02-B全体・T02全体・段階04全体は未判定。[試験計画](stage04-test-plan.md)
 
 ## 対象と再現手順
 
@@ -186,7 +186,7 @@ ChatGPTは `eda336cf4a8849d4b913cf47c724f0b0fbe6d42a` のT02-B-01（P2、誤認�
 
 ChatGPTによるMac配布候補の実行・実SQL Serverへの接続は行われていない。受理対象はT02-Bの試験準備まで。
 
-### ユーザー実施の正常接続試験（実DB・ChatGPTレビュー待ち）
+### ユーザー実施の正常接続試験（実DB・ChatGPTレビュー済み）
 
 2026年12月17日 03:26:37.652〜03:26:55.024 JST。ユーザーがmacOS 26.6 ARM64で `positive --login nyanql_probe_login` を1回実行した。原本は `$HOME/NyanQL-stage04-efb9386/t02-b-live-9zfmzt_1/result.json`（SHA-256 `e0b72eb3367f74efab6edec0fe295a5af9d7157804539373c245bb84a8a0f0d0`）。保管先の `t02-b-live-*` はこの1件で、失敗・中断を示す保存結果は0件。`scope=live`、`mode=positive`、`status=completed` は、事前確認と非表示入力後に端末へ戻り、終了コード0、再実行なしというユーザー報告と整合する。
 
@@ -215,16 +215,43 @@ ChatGPTによるMac配布候補の実行・実SQL Serverへの接続は行われ
 
 今回の判定はB01・B02・正常接続時のB05の成功まで。Codexは保存結果、試験資材、固定製品のソースを照合した。実DB試験の再実行は行っていない。
 
+### f1f4971のChatGPTレビュー結果
+
+ChatGPTは `f1f4971a447f8f83b89fbda9859209843c305180` の正常接続試験結果を修正要求なしで受理した。対象はinfo・debug両水準のB01、B02、正常接続時のB05、EOFによる正常停止と子プロセス回収。暗号化必須・証明書検証有効での接続成功が根拠であり、`encrypt_option` は引き続き直接観測未実施。
+
+ChatGPTは実行器・判定器のSHA-256を再計算し、両ファイルが `eda336c` と完全一致すること、候補ZIP・本体の記録値がT01のハッシュ一覧と一致すること、T01から参照する資材7件のSHA-256を確認した。固定製品での接続 → Ping → MCP受付開始の順序、info・debugのログ設定処理、判定プログラムと記録の整合性も確認した。Mac上の結果原本を照合したのはCodex、配布候補を実DBに対して実行したのはユーザー。ChatGPTはMacの原本の直接確認、配布候補の実行、実DBでの再試験を行っていない。
+
+### 管理者による一時ログインの準備と権限確認
+
+ユーザーがVPS上のSQL Server 17.0.5065.9 Standard Developer Edition (64-bit) に一時ログイン `nyanql_t02_login` と、試験DB `nyanql_sqlserver_test` の対応ユーザー `nyanql_t02_user` を作成した。既存の `nyanql_probe_login` は変更していない。以下はユーザー提供の観測値で、実行時刻は報告されていない。
+
+| 管理操作・検査 | 確認結果 |
+| --- | --- |
+| 作成直後の存在・対応 | `login_exists=1`、`user_exists=1`、`sid_match=1` |
+| 作成直後の状態 | `is_disabled=0`、`is_policy_checked=1`、`is_expiration_checked=1`、`is_locked=0`、`bad_password_count=0` |
+| VPS上の管理用sqlcmdで正常接続 | `ok=1`、`login_ok=1`、`db_ok=1`、`user_ok=1`、`sqlcmd_exit=0` |
+| DATABASEの実効権限 | `CONNECT`、`VIEW ANY COLUMN ENCRYPTION KEY DEFINITION`、`VIEW ANY COLUMN MASTER KEY DEFINITION` |
+| SERVERの実効権限 | `CONNECT SQL`、`VIEW ANY DATABASE` |
+| 調査対象のユーザーテーブル | `visible_tables_with_access=0`。テーブル単位のSELECT・INSERT・UPDATE・DELETEの実効権限は検出されなかった。列単位の個別権限等を含む網羅監査は未実施。 |
+
+ChatGPTはログイン・DB・DBユーザーの一致とsqlcmdの正常接続を確認し、実測権限はSQL Serverの既定権限と整合し、権限変更は不要として準備と今回の権限確認を受理した。NyanQL配布候補での認証失敗・回復は未実施。
+
+### 認証失敗・回復を保留する理由
+
+VPSの `mssql-conf` で確認できた項目は `passwordpolicy.passwordhistorylength`、`passwordpolicy.passwordmaximumage`、`passwordpolicy.passwordminimumage`、`passwordpolicy.passwordminimumlength` の4件。証明書SANの確認結果は `dns_localhost=True`、`ip_loopback=True`。Linux版SQL Server 2025のロック閾値、残りの許容試行回数、リセット条件は未確定。設定項目の検出結果や作成直後の失敗回数0から、ロック無効または許容回数を推定できない。回復手段は公式仕様で確認済みとの報告があるが、この環境での回復操作は未検証。
+
+B03、B04、失敗時・回復時のB05は未承認・未実施。実施条件の確認とログ水準別の個別承認が必要。一時ログインとDBユーザーは、試験終了または実施見送りの判断後に管理者が後始末する。T02-B全体・T02全体は未判定。
+
 ### 実試験の手順と残る承認条件
 
-**既存ログインでの正常接続は実施済み。B03・B04は未承認・未実施。** 管理者がVPSで行った読み取り専用調査によると、既存ログイン `nyanql_probe_login` は `is_disabled=0`、`is_policy_checked=1`、`is_expiration_checked=0`、`is_locked=0`、`bad_password_count=0`、`is_expired=0` だった。ロック閾値、残りの許容試行回数、リセット条件は未確定。調査時点で一時ログイン `nyanql_t02_login` と対応するDBユーザーの存在件数はいずれも0。
+**既存ログインでの正常接続は実施済み。B03・B04は未承認・未実施。** 管理者がVPSで行った読み取り専用調査によると、既存ログイン `nyanql_probe_login` は `is_disabled=0`、`is_policy_checked=1`、`is_expiration_checked=0`、`is_locked=0`、`bad_password_count=0`、`is_expired=0` だった。ロック閾値、残りの許容試行回数、リセット条件は未確定。作成前の調査時点で一時ログイン `nyanql_t02_login` と対応するDBユーザーの存在件数はいずれも0。
 
 | モード | 指定できるログイン | 実施前の条件 |
 | --- | --- | --- |
 | `positive` | `nyanql_probe_login` または `nyanql_t02_login` | 選択したログインとDBユーザーが準備済みで、管理者が正常確認を承認していること。 |
-| `approved-failure` | `nyanql_t02_login` のみ | 管理者が一時ログイン・DBユーザーを別途準備し、ロック条件、試行枠、リセット条件と回復手段を確認していること。info・debugそれぞれに誤認証1回の個別承認が必要。 |
+| `approved-failure` | `nyanql_t02_login` のみ | 準備済みの一時ログインについて、管理者がロック条件、試行枠、リセット条件と回復手段を確認していること。info・debugそれぞれに誤認証1回の個別承認が必要。 |
 
-既存ログインは誤認証対象から除外する。既定ログインはなく、sa・許可外のログインは全モードで拒否する。引数不備・重複は実行準備前に終了コード2で停止する。同じMac・保管先での二重実行はロックで止める。一時ログインの準備前、条件未確定、試行枠不足、または承認がない水準のB03・B04は未実施のままとする。
+既存ログインは誤認証対象から除外する。既定ログインはなく、sa・許可外のログインは全モードで拒否する。引数不備・重複は実行準備前に終了コード2で停止する。同じMac・保管先での二重実行はロックで止める。条件未確定、試行枠不足、または承認がない水準のB03・B04は未実施のままとする。
 
 以下は実施手順の記録。今回の `positive` は完了し、再実行は不要。
 
@@ -263,4 +290,4 @@ ChatGPTによるMac配布候補の実行・実SQL Serverへの接続は行われ
 
 5. 実行ごとに端末冒頭で表示する `$HOME/NyanQL-stage04-efb9386/t02-b-live-*/result.json` のパスを、失敗分・中断分も含め実行順にCodexへ伝える。終了コード0は選択した手順の完了を表す。B02未確認、異常、証跡欠落、終了コードが0以外の場合は自動でやり直さず、どの操作で停止したかと保存先を伝える。資格情報、CA、生ログは送付不要。
 
-**次の判断**　今回の正常接続試験結果についてChatGPTレビューを待つ。B03・B04とその際のB05には、別途、一時ログインとDBユーザーの準備、試行枠・回復手段の確認、水準別の管理者承認が必要。T02-B全体・T02全体・段階04全体は未判定。
+**次の判断**　B03・B04とその際のB05は上記の条件確認まで保留する。段階04の独立項目として[T03の試験準備](stage04-t03.md)を進めた。T02-B全体・T02全体・段階04全体は未判定。

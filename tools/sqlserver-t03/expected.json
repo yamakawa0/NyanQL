@@ -1,0 +1,21 @@
+{
+  "t03_01": [
+    {"customer_id": 1, "customer_name": "山田", "note_code": null},
+    {"customer_id": 2, "customer_name": "佐藤", "note_code": null},
+    {"customer_id": 3, "customer_name": "鈴木", "note_code": null}
+  ],
+  "t03_02": [
+    {"order_id": 101, "customer_name": "山田", "amount": 10},
+    {"order_id": 102, "customer_name": "山田", "amount": 20},
+    {"order_id": 103, "customer_name": "佐藤", "amount": 20}
+  ],
+  "t03_03": [
+    {"customer_name": "山田", "total_amount": 30},
+    {"customer_name": "佐藤", "total_amount": 20}
+  ],
+  "t03_04": [{"customer_id": 3, "customer_name": "鈴木"}],
+  "t03_05": [{"customer_id": 1, "order_count": 2}],
+  "t03_06": [{"order_id": 102, "amount": 20}, {"order_id": 103, "amount": 20}],
+  "t03_07_control": [{"order_id": 102, "amount": 20}, {"order_id": 103, "amount": 20}],
+  "t03_07": []
+}
