@@ -18805,3 +18805,449 @@ func TestR03PhysicalTransactionReuse(t *testing.T) {
 		}
 	}
 }
+
+// 最初の2行でTDSパケットを満たし、同じSELECTがロック待ちに入る前の行を観測できるようにする。
+// 第3行は専用の主キーを読み取れて初めて返る。通常時は件数0なので3になる。
+const r03LiveSelect = `SELECT n AS marker, CAST(@@SPID AS int) AS session_id,
+    REPLICATE(CAST('x' AS varchar(max)), 32768) AS padding
+FROM (VALUES (1),(2)) AS prefix(n)
+UNION ALL
+SELECT 3 + COUNT(*), CAST(@@SPID AS int), CAST('' AS varchar(max))
+FROM dbo.nyanql_probe WITH (READCOMMITTEDLOCK)
+WHERE run_id = CAST(/*run_id*/'0' AS char(32))
+OPTION (MAXDOP 1)`
+
+const r03LiveHealth = `SELECT 1 AS test_value, CAST(@@SPID AS int) AS session_id,
+    @@TRANCOUNT AS transaction_count, XACT_STATE() AS transaction_state`
+
+var r03LiveCases = [...]struct{ route, mode string }{
+	{"複数SQL", "明示取消し"}, {"共有JS", "明示取消し"}, {"単一SQL", "親期限"}, {"単一SQL", "製品期限"},
+}
+
+type r03LiveFiles struct{ target, health, nowait, script string }
+
+func r03LiveSQLFiles(t *testing.T) r03LiveFiles {
+	t.Helper()
+	dir := t.TempDir()
+	f := r03LiveFiles{filepath.Join(dir, "target.sql"), filepath.Join(dir, "health.sql"),
+		filepath.Join(dir, "nowait.sql"), filepath.Join(dir, "shared.js")}
+	writeTestFile(t, f.target, r03LiveSelect)
+	writeTestFile(t, f.health, r03LiveHealth)
+	writeTestFile(t, f.nowait, strings.Replace(r03LiveSelect, "(READCOMMITTEDLOCK)", "(READCOMMITTEDLOCK, NOWAIT)", 1))
+	writeTestFile(t, f.script, fmt.Sprintf("nyanRunSQL(%q); nyanRunSQL(%q, nyanAllParams)", f.health, f.target))
+	return f
+}
+
+func (f r03LiveFiles) run(ctx context.Context, route string, params map[string]any) ([]byte, error) {
+	switch route {
+	case "共有JS":
+		s, err := runScriptInExecution(ctx, newAPIConfigSnapshot(nil, "", [32]byte{}), []string{f.script}, params, APIRuntimeConfig{}, false, nil)
+		return []byte(s), err
+	case "複数SQL":
+		return executeSQLAPIInExecution(ctx, "timeout", []string{f.health, f.target}, params, nil)
+	case "単一SQL":
+		return executeSQLAPIInExecution(ctx, "timeout", []string{f.target}, params, nil)
+	default:
+		return nil, errors.New("試験経路が不正")
+	}
+}
+
+// 接続、Tx、SQL送信、取消し、行・列情報は製品と固定ドライバに委譲する。
+// 指定の要求・準備済みSELECTに限り、実際に読めた先頭行を試験へ通知する。
+type r03LiveConnector struct{ *sqlServerConnector }
+type r03LiveConn struct{ *sqlServerConn }
+type r03LiveStmt struct {
+	*mssql.Stmt
+	watch *r03LiveWatch
+}
+type r03LiveRows struct {
+	*mssql.Rows
+	first func([]driver.Value)
+}
+type r03LiveWatchKey struct{}
+type r03LiveWatch struct {
+	query string
+	first func(context.Context, []driver.Value)
+}
+
+func (c r03LiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.sqlServerConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r03LiveConn{conn.(*sqlServerConn)}, nil
+}
+
+func (c r03LiveConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	stmt, err := c.sqlServerConn.PrepareContext(ctx, query)
+	watch, _ := ctx.Value(r03LiveWatchKey{}).(*r03LiveWatch)
+	if err != nil || watch == nil || query != watch.query {
+		return stmt, err
+	}
+	return r03LiveStmt{stmt.(*mssql.Stmt), watch}, nil
+}
+
+func (s r03LiveStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	rows, err := s.Stmt.QueryContext(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return &r03LiveRows{rows.(*mssql.Rows), func(values []driver.Value) { s.watch.first(ctx, values) }}, nil
+}
+
+func (r *r03LiveRows) Next(values []driver.Value) error {
+	err := r.Rows.Next(values)
+	if err == nil && r.first != nil {
+		r.first(values)
+		r.first = nil
+	}
+	return err
+}
+
+func r03LiveInUse(t *testing.T, pool *sql.DB, want int) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for pool.Stats().InUse != want && time.Now().Before(until) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := pool.Stats().InUse; n != want {
+		t.Errorf("接続解放の期限超過 InUse=%d 期待=%d", n, want)
+	} else {
+		t.Logf("InUse=%d", want)
+	}
+}
+
+func r03LiveNumber(err error) int32 {
+	var safe *sqlServerExecutionError
+	if errors.As(err, &safe) {
+		return safe.number
+	}
+	var server mssql.Error
+	if errors.As(err, &server) {
+		return server.Number
+	}
+	return 0
+}
+
+func r03LiveResult(body []byte, rows any) bool {
+	var envelope SQLResponse
+	return json.Unmarshal(body, &envelope) == nil && envelope.Success && envelope.Status == 200 &&
+		json.Unmarshal(envelope.Result, rows) == nil
+}
+
+func r03LiveRecovery(t *testing.T, f r03LiveFiles, controlID int) {
+	t.Helper()
+	defer r03LiveInUse(t, db, 1)
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	body, err := executeSQLAPIInExecution(ctx, "recovery", []string{f.health}, nil, nil)
+	var rows []map[string]any
+	if err != nil || !r03LiveResult(body, &rows) || len(rows) != 1 {
+		t.Fatalf("独立要求の実行失敗 SQL Server番号=%d", r03LiveNumber(err))
+	}
+	row := rows[0]
+	id, ok := row["session_id"].(float64)
+	if !ok || id <= 0 || int(id) == controlID || row["test_value"] != float64(1) ||
+		row["transaction_count"] != float64(0) || row["transaction_state"] != float64(0) {
+		t.Fatal("独立要求の値・セッション・トランザクション状態が不正")
+	}
+	t.Logf("独立要求 セッション=%d 値=1 @@TRANCOUNT=0 XACT_STATE()=0", int(id))
+}
+
+func r03LiveCase(t *testing.T, overall context.Context, f r03LiveFiles, params map[string]any, query, route, mode string, controlID int) {
+	t.Helper()
+	budget := 12 * time.Second
+	want := context.Canceled
+	switch mode {
+	case "親期限":
+		budget, want = 4*time.Second, context.DeadlineExceeded
+	case "製品期限":
+		budget, want = 65*time.Second, context.DeadlineExceeded
+	}
+	parent, stop := context.WithTimeout(overall, budget)
+	defer stop()
+	var sqlCtx context.Context
+	var firstAt time.Time
+	var session int64
+	var trigger *time.Timer
+	noticed := make(chan time.Time, 1)
+	watch := &r03LiveWatch{query: query, first: func(ctx context.Context, values []driver.Value) {
+		if len(values) != 3 || (values[0] != int64(1) && values[0] != int64(2)) {
+			return
+		}
+		session, _ = values[1].(int64)
+		sqlCtx, firstAt = ctx, time.Now()
+		context.AfterFunc(ctx, func() { noticed <- time.Now() })
+		if mode == "明示取消し" {
+			trigger = time.AfterFunc(250*time.Millisecond, stop)
+		}
+	}}
+	start := time.Now()
+	body, err := f.run(context.WithValue(parent, r03LiveWatchKey{}, watch), route, params)
+	end := time.Now()
+	if trigger != nil {
+		trigger.Stop()
+	}
+	if sqlCtx == nil || session <= 0 || int(session) == controlID {
+		t.Fatalf("対象SELECTの先頭行を確認できず判定不能 SQL Server番号=%d", r03LiveNumber(err))
+	}
+	if len(body) != 0 || !errors.Is(err, want) || sqlCtx.Err() != want || r03LiveNumber(err) != 0 {
+		t.Fatalf("取消し原因または部分結果の判定失敗 期待=%v SQL Server番号=%d 本文あり=%t", want, r03LiveNumber(err), len(body) != 0)
+	}
+	deadline, ok := sqlCtx.Deadline()
+	parentEnd, _ := parent.Deadline()
+	switch mode {
+	case "親期限":
+		if !ok || !deadline.Equal(parentEnd) || parent.Err() != want || !firstAt.Before(deadline) {
+			t.Fatal("親期限を識別できません")
+		}
+	case "製品期限":
+		// 起算は呼出し開始と先頭行取得の間。実際の30秒を一度だけ待つ。
+		if sqlServerExecutionTimeout != 30*time.Second || !ok || parent.Err() != nil || !firstAt.Before(deadline) || !deadline.Before(parentEnd) || end.Before(deadline) ||
+			deadline.Before(start.Add(30*time.Second)) || deadline.After(firstAt.Add(30*time.Second)) {
+			t.Fatal("製品の30秒期限を識別できません")
+		}
+	default:
+		if parent.Err() != context.Canceled || trigger == nil {
+			t.Fatal("明示取消しを識別できません")
+		}
+	}
+	select {
+	case at := <-noticed:
+		t.Logf("%s/%s セッション=%d 開始から先頭行=%v SQL期限設定=%v context終了観測=%v 製品処理終了=%v 原因=%v",
+			route, mode, session, firstAt.Sub(start), deadline.Sub(start), at.Sub(start), end.Sub(start), want)
+	case <-time.After(time.Second):
+		t.Fatal("context終了通知を観測できません")
+	}
+}
+
+func TestR03LiveTimeout(t *testing.T) {
+	path, explicit := os.LookupEnv("NYANQL_SQLSERVER_TIMEOUT_CONFIG")
+	if !explicit {
+		t.Skip("専用SQL Serverのロック待ち試験は端末から明示的に実行")
+	}
+	cfg := loadSQLServerTestConfig(t, path)
+	p, err := sqlServerParams(cfg)
+	if err != nil {
+		t.Fatal("専用DBの接続設定が不正")
+	}
+	pool := sql.OpenDB(r03LiveConnector{&sqlServerConnector{p, sqlServerConnectionTimeout}})
+	configureDBPool(pool, cfg)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	defer func() { pool.Close(); db, dbType = oldDB, oldType }()
+	resetJavascriptInclude(t)
+	f := r03LiveSQLFiles(t)
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	id := hex.EncodeToString(nonce[:])
+	params := map[string]any{"run_id": id}
+	query, args, rows, err := prepareSQLExecution(r03LiveSelect, params)
+	if err != nil || !rows || !reflect.DeepEqual(args, []any{id}) {
+		t.Fatal("対象SELECTの分類・別引数への展開に失敗")
+	}
+	overall, stop := context.WithTimeout(context.Background(), 115*time.Second)
+	defer stop()
+	control, err := pool.Conn(overall)
+	if err != nil {
+		t.Fatalf("制御接続の取得に失敗 %v", safeSQLServerError(err))
+	}
+	defer func() { control.Close(); r03LiveInUse(t, pool, 0) }()
+	var controlID, compatibility int
+	var version, edition string
+	const identity = `SELECT @@SPID, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)),
+CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), compatibility_level FROM sys.databases
+WHERE name=DB_NAME() AND name=@p1 AND ORIGINAL_LOGIN()=@p2`
+	if control.QueryRowContext(overall, identity, cfg.DBName, cfg.DBUsername).Scan(&controlID, &version, &edition, &compatibility) != nil || controlID <= 0 {
+		t.Fatal("専用DB・ログインの照合に失敗")
+	}
+	t.Logf("制御セッション=%d SQL Server %s %s 互換性=%d", controlID, version, edition, compatibility)
+
+	body, err := f.run(overall, "単一SQL", params)
+	var prefix []struct {
+		Marker  int
+		Session int `json:"session_id"`
+		Padding string
+	}
+	if err != nil || !r03LiveResult(body, &prefix) || len(prefix) != 3 {
+		t.Fatalf("ロックなしの対象SELECTに失敗 番号=%d", r03LiveNumber(err))
+	}
+	seen := make(map[int]bool)
+	for _, row := range prefix {
+		if row.Session <= 0 || row.Session == controlID || row.Session != prefix[0].Session || seen[row.Marker] ||
+			row.Marker < 1 || row.Marker > 3 || (row.Marker == 3 && row.Padding != "") ||
+			(row.Marker < 3 && row.Padding != strings.Repeat("x", 32768)) {
+			t.Fatal("ロックなし対照の結果が不一致")
+		}
+		seen[row.Marker] = true
+	}
+	t.Logf("対照 セッション=%d 先頭2行・対象件数0を確認", prefix[0].Session)
+	r03LiveInUse(t, pool, 1)
+
+	// BEGINの応答を失った場合も、同じ専有接続で独立した期限付きROLLBACKを試みる。
+	defer func() {
+		clean, end := context.WithTimeout(context.Background(), 10*time.Second)
+		defer end()
+		var depth, state int
+		_, rb := control.ExecContext(clean, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+		if rb != nil || control.QueryRowContext(clean, "SELECT @@TRANCOUNT, XACT_STATE()").Scan(&depth, &state) != nil || depth != 0 || state != 0 {
+			t.Error("制御トランザクションのROLLBACKを確認できません")
+			_ = control.Raw(func(any) error { return driver.ErrBadConn })
+		} else {
+			t.Logf("制御セッション=%d ROLLBACK後 @@TRANCOUNT=0 XACT_STATE()=0", controlID)
+		}
+		verify, finish := context.WithTimeout(context.Background(), 10*time.Second)
+		defer finish()
+		var other, count int
+		if pool.QueryRowContext(verify, "SELECT @@SPID, COUNT(*) FROM dbo.nyanql_probe WHERE run_id=CAST(@p1 AS char(32))", id).Scan(&other, &count) != nil ||
+			other <= 0 || other == controlID || count != 0 {
+			t.Error("別接続で後始末後の残存0件を確認できません")
+		} else {
+			t.Logf("後始末確認 セッション=%d 残存=0", other)
+		}
+	}()
+	if _, err = control.ExecContext(overall, "BEGIN TRANSACTION"); err != nil {
+		t.Fatal("制御トランザクションの開始に失敗")
+	}
+	const insert = `INSERT INTO dbo.nyanql_probe WITH (ROWLOCK, XLOCK)
+(run_id, min_id, max_id, amount, occurred_at, guid_value, payload)
+SELECT @p1, 0, 1, 0, CAST('2026-01-01T00:00:00+00:00' AS datetimeoffset(7)),
+CAST('00000000-0000-0000-0000-000000000001' AS uniqueidentifier), 0x000001
+WHERE @@TRANCOUNT=1 AND XACT_STATE()=1`
+	res, err := control.ExecContext(overall, insert, id)
+	if err != nil {
+		t.Fatalf("制御行のINSERTに失敗 番号=%d", r03LiveNumber(err))
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatal("制御行のINSERT件数が不正")
+	}
+	checkLock := func() {
+		t.Helper()
+		var depth, state, count int
+		if control.QueryRowContext(overall, "SELECT @@TRANCOUNT, XACT_STATE(), COUNT(*) FROM dbo.nyanql_probe WHERE run_id=CAST(@p1 AS char(32))", id).Scan(&depth, &state, &count) != nil ||
+			depth != 1 || state != 1 || count != 1 {
+			t.Fatal("制御Txの継続と未確定行を確認できません")
+		}
+	}
+	checkLock()
+	comp, cancel := context.WithTimeout(overall, 6*time.Second)
+	body, err = executeSQLAPIInExecution(comp, "nowait", []string{f.nowait}, params, nil)
+	cancel()
+	if len(body) != 0 || r03LiveNumber(err) != 1222 || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("NOWAITの対照でロック競合を確認できません 番号=%d", r03LiveNumber(err))
+	}
+	t.Log("ロックあり対照 SQL Server番号1222")
+	for _, tc := range r03LiveCases {
+		if !t.Run(tc.route+tc.mode, func(t *testing.T) {
+			// 途中の検証失敗でも独立要求と解放を記録する。制御Txの終了は全ケースの後。
+			defer r03LiveRecovery(t, f, controlID)
+			r03LiveCase(t, overall, f, params, query, tc.route, tc.mode, controlID)
+		}) {
+			return
+		}
+		checkLock()
+	}
+}
+
+// 実DB用と同じSQL・JS・取消し判定を仮想時計で通す。行の通知と待機だけを計測用ドライバで代用する。
+func TestR03LiveTimeoutPlan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := setupR05DB(t)
+		f := r03LiveSQLFiles(t)
+		params := map[string]any{"run_id": "00000000000000000000000000000001"}
+		q, args, rows, err := prepareSQLExecution(r03LiveSelect, params)
+		if err != nil || !rows || !reflect.DeepEqual(args, []any{params["run_id"]}) || !strings.Contains(q, "CAST(@p1 AS char(32))") {
+			t.Fatal("実DB試験SQLの分類・バインド失敗")
+		}
+		c.observe = func(ctx context.Context, stage, src string) error {
+			if stage != "Query" {
+				return nil
+			}
+			if strings.Contains(src, "(READCOMMITTEDLOCK, NOWAIT)") {
+				return mssql.Error{Number: 1222}
+			}
+			if src == q {
+				watch, ok := ctx.Value(r03LiveWatchKey{}).(*r03LiveWatch)
+				if !ok || watch.query != src {
+					return errors.New("対象SQLの観測条件が不正")
+				}
+				watch.first(ctx, []driver.Value{int64(1), int64(52), "x"})
+				return waitForR03SQL(ctx)
+			}
+			if src != r03LiveHealth {
+				return errors.New("未定義の試験SQL")
+			}
+			return nil
+		}
+		body, err := executeSQLAPIInExecution(context.Background(), "nowait", []string{f.nowait}, params, nil)
+		if len(body) != 0 || r03LiveNumber(err) != 1222 || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("番号1222の対照が不正")
+		}
+		for _, tc := range r03LiveCases {
+			r03LiveCase(t, context.Background(), f, params, q, tc.route, tc.mode, 51)
+			synctest.Wait()
+			r03LiveInUse(t, db, 0)
+		}
+	})
+}
+
+// 正常な2行のTDS応答で、観測用の接続・文・Rowsを固定ドライバと組み合わせて検査する。
+func TestR03LiveTimeoutRowObservation(t *testing.T) {
+	l, cfg := startSQLServerTestListener(t)
+	cert, ca := sqlServerTestCertificates(t, false)
+	cfg.DBCAFile = ca
+	params, err := sqlServerParams(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() {
+		raw, err := l.Accept()
+		if err == nil {
+			err = serveSQLServerTestSession(raw, cert, "", nil, func(c net.Conn) error {
+				done := make([]byte, 13)
+				done[0] = 0xfd
+				if kind, _, err := readSQLServerTestPacket(c); err != nil || kind != 1 {
+					return errors.New("試験Pingがありません")
+				}
+				if err := writeSQLServerTestPacket(c, 4, done); err != nil {
+					return err
+				}
+				if kind, _, err := readSQLServerTestPacket(c); err != nil || kind != 3 {
+					return errors.New("引数付きQueryがありません")
+				}
+				// COLMETADATA（列n、INT4）と2件のROW。
+				reply := []byte{0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, 'n', 0,
+					0xd1, 1, 0, 0, 0, 0xd1, 2, 0, 0, 0}
+				return writeSQLServerTestPacket(c, 4, append(reply, done...))
+			})
+		}
+		finished <- err
+	}()
+	defer func() {
+		l.Close()
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	pool := sql.OpenDB(r03LiveConnector{&sqlServerConnector{params, 3 * time.Second}})
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	defer func() { pool.Close(); db, dbType = oldDB, oldType }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	calls := 0
+	watch := &r03LiveWatch{query: "SELECT @p1 AS n", first: func(sqlCtx context.Context, v []driver.Value) {
+		calls++
+		if _, ok := sqlCtx.Deadline(); !ok || !reflect.DeepEqual(v, []driver.Value{int64(1)}) {
+			t.Error("先頭行またはSQLの期限が不正")
+		}
+	}}
+	file := filepath.Join(t.TempDir(), "one.sql")
+	writeTestFile(t, file, "SELECT /*n*/1 AS n")
+	body, err := executeSQLAPIInExecution(context.WithValue(ctx, r03LiveWatchKey{}, watch), "probe", []string{file}, map[string]any{"n": 1}, nil)
+	var rows []map[string]int
+	if err != nil || calls != 1 || !r03LiveResult(body, &rows) || !reflect.DeepEqual(rows, []map[string]int{{"n": 1}, {"n": 2}}) {
+		t.Fatal("固定ドライバからの行通知または製品の結果変換に失敗")
+	}
+}
