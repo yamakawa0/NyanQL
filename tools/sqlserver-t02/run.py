@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote, unquote_plus
+from urllib.parse import quote, unquote, unquote_plus
 
 from peer import certificate_files, session
 
@@ -57,15 +57,77 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+MAX_STREAM_BYTES = 1024 * 1024
+MAX_JSON_DEPTH = 32
+MAX_EMBEDDED_BYTES = 64 * 1024
+MAX_EMBEDDED_LEVELS = 3
+
+
 def inspect_private(data, markers):
-    # ランダムな英数字部分も個別に検査し、特殊文字の個別エスケープをまたいで検出する。
-    text = data.decode("utf-8", errors="strict")
-    needles = (*markers, "sqlserver://", "TLS Handshake failed", "x509:", "dial tcp",
-               "context deadline exceeded", "connection refused", "login failed for user")
-    for _ in range(3):
-        require(not any(word.casefold() in text.casefold() for word in needles), "privacy")
-        text = unquote_plus(text).replace(r"\/", "/")
-    return True
+    # 入力そのもの、通常URL、フォームURLをすべて検査する。リテラルの+も保持する。
+    try:
+        text = data.decode("utf-8") if isinstance(data, bytes) else data
+    except UnicodeError:
+        raise Failure("invalid UTF-8") from None
+    needles = [word.casefold() for word in (*markers, "sqlserver://", "TLS Handshake failed", "x509:",
+                                            "dial tcp", "context deadline exceeded", "connection refused",
+                                            "login failed for user")]
+    pending = {text}
+    seen = set()
+    for _ in range(4):  # 生の値と、最大3段のURL復号
+        next_forms = set()
+        for value in pending:
+            folded = value.casefold()
+            require(not any(word in folded for word in needles), "privacy")
+            for _ in range(2):  # 従来のJSONスラッシュ復号も維持する。
+                folded = folded.replace(r"\/", "/")
+                require(not any(word in folded for word in needles), "privacy")
+            seen.add(value)
+            next_forms.update((unquote(value), unquote_plus(value)))
+        pending = next_forms - seen
+        if not pending:
+            return True
+    raise Failure("URL nesting limit")
+
+
+def read_json(text):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(_):
+        raise Failure("invalid JSON")
+
+    try:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8")
+        return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        raise Failure("invalid JSON") from None
+
+
+def inspect_json(value, markers, depth=0, embedded=0, expect_json_text=False):
+    require(depth <= MAX_JSON_DEPTH, "JSON depth limit")
+    require(not expect_json_text or isinstance(value, str), "invalid MCP text")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            inspect_private(key, markers)
+            # NyanQLの成功したMCPテキストブロックにはJSON本文が入る。
+            json_text = key == "text" and value.get("type") == "text"
+            inspect_json(item, markers, depth + 1, embedded, json_text)
+    elif isinstance(value, list):
+        for item in value:
+            inspect_json(item, markers, depth + 1, embedded)
+    elif isinstance(value, str):
+        inspect_private(value, markers)
+        if expect_json_text or value.lstrip().startswith(("{", "[", '"')):
+            require(embedded < MAX_EMBEDDED_LEVELS, "embedded JSON depth limit")
+            require(len(value.encode("utf-8", errors="surrogatepass")) <= MAX_EMBEDDED_BYTES,
+                    "embedded JSON size limit")
+            inspect_json(read_json(value), markers, depth + 1, embedded + 1)
 
 
 def execute(args, env, directory, timeout, result):
@@ -90,10 +152,17 @@ def execute(args, env, directory, timeout, result):
 def check_output(case, level, out, err, markers, result):
     result["privacy"] = "FAIL"
     for data in (out, err):
+        require(len(data) <= MAX_STREAM_BYTES, "stream size limit")
         inspect_private(data, markers)
-    logs = [json.loads(line) for line in err.splitlines()]
-    # JSON文字列中のUnicode・引用符エスケープを復号してもう一度検査。
-    inspect_private(json.dumps(logs, ensure_ascii=False).encode(), markers)
+    logs = [read_json(line) for line in err.splitlines()]
+    for log in logs:
+        inspect_json(log, markers)
+        require(isinstance(log, dict) and isinstance(log.get("msg"), str), "invalid log event")
+    reply = None
+    if out:
+        require(len(out.splitlines()) == 1, "MCP framing")
+        reply = read_json(out)
+        inspect_json(reply, markers)
     require(bool(logs), "missing stderr")
     events = [log["msg"] for log in logs]
     result["stdout_empty"] = not out
@@ -104,9 +173,13 @@ def check_output(case, level, out, err, markers, result):
     if case == "control":
         require(events[2:] == ["api_config_loaded", "mcp_stdio_starting", "mcp_stdio_stopped"],
                 "control startup")
-        reply = json.loads(out)
-        require(reply.get("id") == 1 and "error" not in reply and
-                reply["result"]["serverInfo"]["version"] == VERSION, "control initialize")
+        require(isinstance(reply, dict) and reply.get("jsonrpc") == "2.0"
+                and type(reply.get("id")) is int and reply["id"] == INIT["id"]
+                and "error" not in reply, "control envelope")
+        body = reply.get("result")
+        require(isinstance(body, dict) and body.get("protocolVersion") == INIT["params"]["protocolVersion"]
+                and isinstance(body.get("serverInfo"), dict) and body["serverInfo"].get("version") == VERSION,
+                "control initialize")
     else:
         require(events[2:] == ["database_connect_failed"] and not out, "startup boundary")
         error = logs[-1]
@@ -130,7 +203,8 @@ def self_check(directory):
                  'TLS Handshake failed'):
         try:
             inspect_private(data.encode(), [marker])
-        except Failure:
+        except Failure as error:
+            require(str(error) == "privacy", "privacy self-check")
             continue
         raise Failure("privacy self-check")
     require(inspect_private(b"ordinary log", [marker]), "clean log self-check")
