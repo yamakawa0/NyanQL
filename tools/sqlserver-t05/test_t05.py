@@ -98,7 +98,7 @@ class Checks(unittest.TestCase):
         s.request.side_effect = [
             {"protocolVersion": t.output.PROTOCOL, "serverInfo": {"name": "t05", "version": t.a.VERSION},
              "capabilities": {"tools": {}}},
-            {"tools": [{"name": "mutation"}, {"name": t.t03.IDENTITY}]},
+            {"tools": [{"name": "mutation", "inputSchema": {"type": "object"}}, {"name": t.t03.IDENTITY, "inputSchema": {"type": "object"}}]},
             tool({"rows": [{"session_id": 41}]})]
         s.logs.return_value = [{"msg": "starting", "go_version": "go1.27.4", "binary_version": t.a.VERSION},
                                *({"msg": n} for n in ("config_loaded", "api_config_loaded", "mcp_stdio_starting"))]
@@ -113,10 +113,10 @@ class Checks(unittest.TestCase):
         s.request.side_effect = [
             {"protocolVersion": t.output.PROTOCOL, "serverInfo": {"name": "t05", "version": t.a.VERSION},
              "capabilities": {"tools": {}}},
-            {"tools": [{"name": "mutation"}]},
-            *[tool({"success": True, "status": 200, "result": {}}) for _ in range(3)],
-            t.ERROR]
-        s.request_limit.return_value = t.ERROR
+            {"tools": [{"name": "mutation", "inputSchema": {"type": "object"}}]},
+        ]
+        s.request_limit.side_effect = [*[tool({"success": True, "status": 200, "result": {}}) for _ in range(3)],
+                                       t.ERROR, t.ERROR]
         start = [{"msg": "starting", "go_version": "go1.27.4", "binary_version": t.a.VERSION},
                  *({"msg": n} for n in ("config_loaded", "api_config_loaded", "mcp_stdio_starting"))]
         work = Path("/fixture")
@@ -135,7 +135,7 @@ class Checks(unittest.TestCase):
             t.drive(s, obs, False, ["mutation"], cases, work, [], report)
         self.assertEqual([r["id"] for r in report["runs"]], ["a/" + c["step"] for c in cases[:5]])
         self.assertEqual(report["runs"][-1]["status"], "FAIL")
-        self.assertEqual(s.request_limit.call_count, 1)
+        self.assertEqual(s.request_limit.call_count, 5)
 
     def test_cleanup_failure_report(self):
         with tempfile.TemporaryDirectory() as tmp:

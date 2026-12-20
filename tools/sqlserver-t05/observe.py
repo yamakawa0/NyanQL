@@ -10,6 +10,18 @@ import subprocess
 import time
 
 
+class OwnershipError(ValueError):
+    """所有を確認できない表は読み書きしない。"""
+
+
+class LostSync(ValueError):
+    """応答の対応が不明な観測器には次のコマンドを送らない。"""
+
+
+class Rejected(ValueError):
+    """観測器は失敗後、後始末だけを受け付ける。"""
+
+
 def table(token, route, live):
     if not re.fullmatch(r"[0-9a-f]{32}", token) or route not in ("a", "b"):
         raise ValueError("一時表識別子")
@@ -34,21 +46,38 @@ class Local:
 
     def rows(self, route):
         name = table(self.token, route, False)
-        if self.object_id(name) != self.owned[route]:
-            raise ValueError("所有確認")
-        return [list(r) for r in self.conn.execute(f"SELECT id,label FROM [{name}] ORDER BY id LIMIT 4")]
+        # 3秒のロック待ち上限に加え、読取り自体にも操作ごとの独立した期限を置く。
+        deadline = time.monotonic() + 8
+        self.conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 256)
+        try:
+            self.conn.execute("BEGIN")
+            try:
+                identity = self.owned.get(route)
+                if identity is None or self.object_id(name) != identity:
+                    raise OwnershipError
+                return [list(r) for r in self.conn.execute(f"SELECT id,label FROM [{name}] ORDER BY id LIMIT 4")]
+            finally:
+                self.conn.rollback()
+        finally:
+            self.conn.set_progress_handler(None, 0)
 
     def close(self):
+        complete = True
         try:
             for route, identity in self.owned.items():
                 name = table(self.token, route, False)
-                if identity is None or self.object_id(name) != identity:
-                    raise ValueError("所有確認")
-                self.conn.execute(f"DROP TABLE [{name}]")
-                if self.object_id(name) is not None:
-                    raise ValueError("削除確認")
+                try:
+                    if identity is None or self.object_id(name) != identity:
+                        raise OwnershipError
+                    self.conn.execute(f"DROP TABLE [{name}]")
+                    if self.object_id(name) is not None:
+                        complete = False
+                except (OwnershipError, sqlite3.Error):
+                    complete = False
         finally:
             self.conn.close()
+        if not complete:
+            raise ValueError("後始末未確認")
 
 
 class Remote:
@@ -56,11 +85,12 @@ class Remote:
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0)
         self.synchronized = True
+        self.rejected = False
 
     def request(self, command, timeout=12):
         # 応答を失った後は別コマンドの応答と取り違えない。EOFで観測器自身の期限付き後始末に移る。
         if not self.synchronized:
-            raise ValueError("観測器応答不明")
+            raise LostSync
         self.synchronized = False
         self.child.stdin.write(command.encode("ascii") + b"\n")
         line = bytearray()
@@ -73,15 +103,22 @@ class Remote:
                 raise ValueError("観測器通信")
             line.extend(chunk)
         body = json.loads(line)
+        if not isinstance(body, dict) or type(body.get("ok")) is not bool:
+            raise LostSync
         self.synchronized = True
-        if body.pop("ok") is not True:
-            raise ValueError("観測操作失敗")
+        if not body.pop("ok"):
+            self.rejected = True
+            raise Rejected
         return body
 
     def create(self, route):
         return self.request("create " + route)["object_id"]
 
     def rows(self, route):
+        if not self.synchronized:
+            raise LostSync
+        if self.rejected:
+            raise Rejected
         return self.request("rows " + route)["rows"]
 
     def close(self):
@@ -91,7 +128,8 @@ class Remote:
             try:
                 with contextlib.suppress(BrokenPipeError):
                     self.child.stdin.close()
-                self.child.wait(timeout=20)
+                # EOF時は進行中の操作1件と所有表2件の後始末（各8秒）を待つ。
+                self.child.wait(timeout=30)
             finally:
                 if self.child.poll() is None:
                     self.child.kill()
