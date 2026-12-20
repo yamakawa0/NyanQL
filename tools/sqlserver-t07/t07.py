@@ -31,7 +31,7 @@ def verify():
     original = a.T01 / "bundle.sha256"
     manifest = {n: h for h, n in (line.split("  ") for line in original.read_text().splitlines())}
     require(a.digest(a.T01 / "t01.py") == manifest["fixtures/t01.py"], "T01実行器")
-    files = [HERE / n for n in ("t07.py", "test_t07.py", "api.json", "cases.js", "expected.json",
+    files = [HERE / n for n in ("t07.py", "test_t07.py", "test_causes.py", "cause_peer.js", "api.json", "cases.js", "expected.json",
                                 "sql/first.sql", "sql/second.sql", "observer/main.go")]
     files.extend([ROOT / "stage04_t07_test.go", t06.HERE / "assets.sha256"])
     manifest = HERE / "assets.sha256"
@@ -81,7 +81,12 @@ class Local(t06.local.Local):
 
 def fixtures(work, token, live):
     api = a.read_json((HERE / "api.json").read_bytes())
-    shutil.copyfile(HERE / "cases.js", work / "cases.js")
+    script = (HERE / "cases.js").read_text()
+    if not live:
+        declaration = "const t07SQLiteTable = null;"
+        require(script.count(declaration) == 1, "予行用JSのDB種別")
+        script = script.replace(declaration, f"const t07SQLiteTable = {json.dumps(table(token, False))};")
+    (work / "cases.js").write_text(script)
     for name in api["pair"]["sql"]:
         sql = (HERE / "sql" / name).read_text()
         require(sql.count("[T07_TABLE]") == 1, "SQL原本")
@@ -151,9 +156,17 @@ def check_reply(reply, route, case, markers):
     same(output.tool_body(reply), want, "正常応答")
 
 
-def check_progress(events, work, route, case, row):
+def check_progress(events, work, route, case, row, dialect):
     # 端末・原本には固定分類だけを残す。順序と個数の一致も必須。
     stages = row["progress"] = []
+    source = route + "-" + dialect + "-"
+    causes = {"not_null": source + "not-null", "duplicate": source + "primary-key"}
+    allowed = {"t07-" + label for label in causes.values()}
+    allowed.update(("t07-" + route + "-unconfirmed", "t07-caught"))
+    if route == "c":
+        allowed.update(("t07-first-one", "t07-enter-second"))
+    if case["failure"]:
+        row["cause_match"] = False
     for e in events:
         require(e.get("level") == "DEBUG", "進捗ログ水準")
         if route == "b" and e.get("msg") == "sql_mutation_completed" and e.get("api") == "pair":
@@ -162,8 +175,6 @@ def check_progress(events, work, route, case, row):
             require(e.get("file") in files, "進捗SQL")
             stages.append(files[e["file"]])
         else:
-            allowed = ("t07-pair-exec-error", "t07-caught") if route == "b" else (
-                "t07-first-one", "t07-enter-second", "t07-caught")
             require(e.get("msg") == "script_console" and e.get("message") in allowed, "未知の進捗")
             stages.append(e["message"][4:])
     want = ["first-one"]
@@ -171,14 +182,18 @@ def check_progress(events, work, route, case, row):
         want.append("enter-second")
     elif case["failure"] is None:
         want.append("second-one")
-    else:
-        want.append("pair-exec-error")
+    if case["failure"]:
+        expected = causes[case["failure"]]
+        require(expected in stages, "期待する制約違反を確認できない")
+        want.append(expected)
     if case["step"] == "caught":
         want.append("caught")
     same(stages, want, "SQL進捗の不一致")
+    if case["failure"]:
+        row["cause_match"] = True
 
 
-def sequence(session, obs, work, markers, report):
+def sequence(session, obs, work, markers, report, dialect):
     for index, (route, case, before, after) in enumerate(plan(), 4):
         phase = route + "/" + case["step"]
         report["phase"] = phase
@@ -196,7 +211,7 @@ def sequence(session, obs, work, markers, report):
             row["response_received"] = True
             check_reply(reply, route, case, markers)
             row["response_match"] = True
-            check_progress(session.logs(markers), work, route, case, row)
+            check_progress(session.logs(markers), work, route, case, row, dialect)
             observe(obs, row, "post", before, after)
             require(row["post"]["matches_after"], "操作後の確定行")
             row["status"] = "共通エラー応答一致" if case["failure"] else "PASS"
@@ -205,7 +220,7 @@ def sequence(session, obs, work, markers, report):
             # 応答の形式・通信に異常があっても、取得できた安全な進捗だけを残す。
             if row["send_state"] != "未送信" and "progress" not in row and not row.get("response_match"):
                 try:
-                    check_progress(session.logs(markers), work, route, case, row)
+                    check_progress(session.logs(markers), work, route, case, row, dialect)
                 except (Exception, KeyboardInterrupt) as log_error:
                     row["progress_failure"] = t05.failure(log_error)
             raise
@@ -256,7 +271,7 @@ def drive(session, obs, live, tools, work, private, report):
     identity = obs.create("items")
     require(type(identity) is int and identity != 0, "所有ID")
     report["objects"]["items"] = identity
-    sequence(session, obs, work, markers, report)
+    sequence(session, obs, work, markers, report, "sqlserver" if live else "sqlite")
     report["phase"] = "EOF・停止"
     require(session.child.poll() is None, "EOF前終了")
     session.child.stdin.close()

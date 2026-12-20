@@ -59,6 +59,12 @@ class Checks(unittest.TestCase):
             work = Path(directory)
             for live in (False, True):
                 names = t.fixtures(work, "e" * 32, live)
+                script = (work / "cases.js").read_text()
+                expected = (t.HERE / "cases.js").read_text()
+                if not live:
+                    expected = expected.replace("const t07SQLiteTable = null;", 'const t07SQLiteTable = "' +
+                                                t.table("e" * 32, False) + '";')
+                self.assertEqual(script, expected)
                 self.assertEqual(names, ["transaction", "connection_info"] if live else ["transaction"])
                 for name in ("first.sql", "second.sql"):
                     self.assertEqual((work / name).read_text(), (t.HERE / "sql" / name).read_text().replace(
@@ -91,18 +97,26 @@ class Checks(unittest.TestCase):
                 events = [completed("first")]
                 if not case["failure"]:
                     events.append(completed("second"))
-                else:
-                    events.append(console("pair-exec-error"))
             else:
                 events = [console("first-one"), console("enter-second")]
+            if case["failure"]:
+                cause = "not-null" if case["failure"] == "not_null" else "primary-key"
+                events.append(console(route + "-sqlserver-" + cause))
             if case["step"] == "caught":
                 events.append(console("caught"))
-            t.check_progress(events, Path("."), route, case, {})
+            t.check_progress(events, Path("."), route, case, {}, "sqlserver")
             wrong_source = console("first-one") if route == "b" else completed("first")
-            for bad in ([], events[1:], [wrong_source, *events[1:]], events + events, [completed("other")],
+            for bad in ([], events[1:], events[::-1], [wrong_source, *events[1:]], events + events, [completed("other")],
                         [dict(completed("first"), rows_affected=True)], [console("other")]):
                 with self.assertRaises(t.a.Failure):
-                    t.check_progress(bad, Path("."), route, case, {})
+                    t.check_progress(bad, Path("."), route, case, {}, "sqlserver")
+            if case["failure"]:
+                for wrong in ("sqlite", "other-route"):
+                    source = route + "-sqlite-" if wrong == "sqlite" else ("c" if route == "b" else "b") + "-sqlserver-"
+                    swapped = [console(source + cause) if e.get("message") == "t07-" + route + "-sqlserver-" + cause else e
+                               for e in events]
+                    with self.assertRaises(t.a.Failure):
+                        t.check_progress(swapped, Path("."), route, case, {}, "sqlserver")
 
     def test_early_stop_preserves_send_and_diagnosis(self):
         for problem in ("pre", "before-send", "partial-send", "lost-reply", "timeout", "observer", "no-first",
@@ -131,7 +145,8 @@ class Checks(unittest.TestCase):
                     if not case["failure"]:
                         logs.append(completed("second"))
                     else:
-                        logs.append(console("pair-exec-error"))
+                        cause = "not-null" if case["failure"] == "not_null" else "primary-key"
+                        logs.append(console("b-sqlserver-" + cause))
                     if fail:
                         if problem == "no-first":
                             logs = []
@@ -154,7 +169,7 @@ class Checks(unittest.TestCase):
                 obs.rows.side_effect = rows
                 report = {"runs": []}
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Exception):
-                    t.sequence(session, obs, Path("."), [], report)
+                    t.sequence(session, obs, Path("."), [], report, "sqlserver")
                 row = report["runs"][-1]
                 reason = row["first_failure"]
                 t.diagnose(obs, report)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/mattn/go-sqlite3"
+	mssql "github.com/microsoft/go-mssqldb"
 )
 
 // SQLiteが実際に制約・確定状態を処理する。製品に渡した接続だけを計測する。
@@ -31,6 +33,7 @@ type t07Probe struct {
 	path                      string
 	connections, transactions int
 	calls                     []t07Call
+	representative            *int32
 }
 
 func (p *t07Probe) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
@@ -99,6 +102,22 @@ func (c *t07Conn) ExecContext(ctx context.Context, q string, args []driver.Named
 		entry.cause = e.ExtendedCode
 	}
 	c.p.calls = append(c.p.calls, entry)
+	// SQLiteで実際に発生した制約を記録してから、固定ドライバと同型のエラーを製品へ渡す。
+	var number int32
+	switch entry.cause {
+	case sqlite3.ErrConstraintNotNull:
+		number = 515
+	case sqlite3.ErrConstraintPrimaryKey:
+		number = 2627
+	}
+	if number != 0 {
+		representative := number
+		if c.p.representative != nil {
+			representative = *c.p.representative
+		}
+		return nil, mssql.Error{Number: representative, Message: "t07-private-detail",
+			All: []mssql.Error{{Number: number, Message: "t07-private-detail"}}}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +129,35 @@ func (c *t07Conn) QueryContext(ctx context.Context, q string, args []driver.Name
 }
 
 type t07Case struct{ Step, First, Before, Second, After, Failure string }
+
+func t07CheckConsole(t *testing.T, logs, route, step, cause string) {
+	t.Helper()
+	if strings.Contains(logs, "t07-private-detail") {
+		t.Fatal("合成ドライバの非公開詳細がログに混入")
+	}
+	var got, want []string
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		var event struct{ Msg, Message string }
+		if json.Unmarshal([]byte(line), &event) != nil {
+			t.Fatal("製品ログの形式")
+		}
+		if event.Msg == "script_console" {
+			got = append(got, event.Message)
+		}
+	}
+	if route == "c" {
+		want = append(want, "t07-first-one", "t07-enter-second")
+	}
+	if cause != "" {
+		want = append(want, "t07-"+route+"-"+cause)
+	}
+	if step == "caught" {
+		want = append(want, "t07-caught")
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("固定製品を経由したJSの進捗・原因分類が不一致")
+	}
+}
 
 func t07Committed(t *testing.T, reader *sql.DB, want map[string]string) {
 	t.Helper()
@@ -208,7 +256,10 @@ func TestT07LoadedTransactions(t *testing.T) {
 						t.Fatal("内部API正常応答")
 					}
 				default:
+					logs := captureServiceLogs(t, slog.LevelDebug)
 					body := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"transaction","arguments":{"route":%q,"step":%q}}}`, i+4, route, tc.Step))
+					cause := map[string]string{"not_null": "sqlserver-not-null", "duplicate": "sqlserver-primary-key"}[tc.Failure]
+					t07CheckConsole(t, logs.String(), route, tc.Step, cause)
 					if expectedError {
 						if !reflect.DeepEqual(body, map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}) {
 							t.Fatal("共通エラー")
@@ -267,6 +318,32 @@ func TestT07LoadedTransactions(t *testing.T) {
 			if t.Failed() {
 				return
 			}
+		}
+	}
+	// 詳細列には実際の制約番号があっても、JSに公開された代表番号だけで分類する。
+	for _, route := range []string{"b", "c"} {
+		for _, tc := range []struct {
+			number int32
+			cause  string
+		}{{3621, "unconfirmed"}, {1205, "unconfirmed"}, {0, "unconfirmed"}, {515, "sqlserver-not-null"}} {
+			t.Run(fmt.Sprintf("%s/代表番号%d", route, tc.number), func(t *testing.T) {
+				probe.representative = &tc.number
+				probe.calls = nil
+				logs := captureServiceLogs(t, slog.LevelDebug)
+				body := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"transaction","arguments":{"route":%q,"step":"caught"}}}`, route))
+				if !reflect.DeepEqual(body, map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}) {
+					t.Fatal("捕捉後の共通エラー")
+				}
+				t07CheckConsole(t, logs.String(), route, "caught", tc.cause)
+				var ops []string
+				for _, call := range probe.calls {
+					ops = append(ops, call.op)
+				}
+				if !reflect.DeepEqual(ops, []string{"Begin", "Exec", "RowsAffected(1)", "Exec", "Rollback"}) || probe.calls[3].cause != sqlite3.ErrConstraintPrimaryKey {
+					t.Fatal("代表番号差替え時の2件目の重複とRollback")
+				}
+				t07Committed(t, reader, want)
+			})
 		}
 	}
 }
