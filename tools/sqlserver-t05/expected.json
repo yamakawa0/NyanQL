@@ -1,0 +1,10 @@
+[
+  {"step":"insert",      "op":"insert", "affected":2,    "args":[10,"山田",20,"O'Brien"], "after":[[10,"山田"],[20,"O'Brien"]]},
+  {"step":"update",      "op":"update", "affected":1,    "args":["更新",10],              "after":[[10,"更新"],[20,"O'Brien"]]},
+  {"step":"update_zero", "op":"update", "affected":0,    "args":["対象外",90],            "after":[[10,"更新"],[20,"O'Brien"]]},
+  {"step":"duplicate",   "op":"insert", "affected":null, "args":[30,"部分挿入",20,"重複"],"after":[[10,"更新"],[20,"O'Brien"]]},
+  {"step":"recover",     "op":"update", "affected":1,    "args":["回復",20],              "after":[[10,"更新"],[20,"回復"]]},
+  {"step":"delete_one",  "op":"delete", "affected":1,    "args":[10],                    "after":[[20,"回復"]]},
+  {"step":"delete_zero", "op":"delete", "affected":0,    "args":[90],                    "after":[[20,"回復"]]},
+  {"step":"delete_last", "op":"delete", "affected":1,    "args":[20],                    "after":[]}
+]

@@ -1,0 +1,7 @@
+{
+  "mutation": {"script": "cases.js"},
+  "a_insert": {"sql": ["a_insert.sql"]},
+  "a_update": {"sql": ["a_update.sql"]},
+  "a_delete": {"sql": ["a_delete.sql"]},
+  "t05": {"type": "mcp", "transport": "stdio", "tools": ["mutation"]}
+}

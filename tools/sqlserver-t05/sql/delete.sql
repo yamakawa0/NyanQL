@@ -1,0 +1,1 @@
+DELETE FROM [T05_TABLE] WHERE id = /*id*/0;
