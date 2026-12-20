@@ -34,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21754,6 +21755,233 @@ func TestR08ConditionalParameterBoundary(t *testing.T) {
 		}
 		if got := generateSQLOutputSchemaFromSource(tc.source); !reflect.DeepEqual(got, sqlResultSetOutputSchema(cols, cols != nil)) {
 			t.Errorf("列の確定範囲 %q: %v", tc.source, got)
+		}
+	}
+}
+
+// T06の実資材を設定から読み、SQL Serverの実行方式をドライバ境界で記録する。
+type t06Case struct {
+	Step, Op      string
+	Args, Columns []string
+	Rows          []map[string]any
+	Affected      *int64
+	Error         bool
+}
+
+type t06Connector struct {
+	r05Connector
+	columns   []string
+	rows      [][]driver.Value
+	args      []driver.NamedValue
+	statement string
+	delivered int
+}
+
+func (p *t06Connector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := p.r05Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &t06Conn{conn.(*r05Conn), p}, nil
+}
+
+type t06Conn struct {
+	*r05Conn
+	p *t06Connector
+}
+
+func (c *t06Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	c.p.statement, c.p.args = q, append([]driver.NamedValue(nil), args...)
+	return c.r05Conn.ExecContext(ctx, q, args)
+}
+
+func (c *t06Conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	p := c.p
+	p.statement, p.args = q, append([]driver.NamedValue(nil), args...)
+	p.calls = append(p.calls, "Query")
+	if p.failure == "constraint" {
+		return nil, errors.New("合成制約違反")
+	}
+	if p.failure != "" {
+		return &t06FaultRows{&r05Rows{ctx: ctx, query: q, r: &p.r05Connector}, p}, nil
+	}
+	meta := make([]r06Meta, len(p.columns))
+	for i, col := range p.columns {
+		meta[i].name = "NVARCHAR"
+		if col == "id" || col == "marker" {
+			meta[i].name = "INT"
+		}
+	}
+	return &r06Rows{probe: &r06Connector{columns: p.columns, meta: meta}, rows: p.rows}, nil
+}
+
+// 有効なT06の先頭行を読み出した後に、R05の末尾・Close・追加セット異常を注入する。
+type t06FaultRows struct {
+	*r05Rows
+	p *t06Connector
+}
+
+func (r *t06FaultRows) Columns() []string { return []string{"id", "code", "label"} }
+func (r *t06FaultRows) Next(dst []driver.Value) error {
+	if r.sent == 0 {
+		copy(dst, []driver.Value{int64(51), "K1", "山田"})
+		r.sent++
+		r.p.delivered++
+		return nil
+	}
+	return r.r05Rows.Next(dst)
+}
+
+func TestT06LoadedOutput(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	assets := filepath.Join("tools", "sqlserver-t06")
+	read := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(assets, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	var cases []t06Case
+	if err := json.Unmarshal([]byte(read("expected.json")), &cases); err != nil || len(cases) != 15 {
+		t.Fatal("固定期待値", err)
+	}
+	templates := map[string]string{}
+	for _, tc := range cases {
+		src := strings.NewReplacer("[T06_ITEMS]", "[##nyanql_t06_test_items]", "[T06_AUDIT]", "[##nyanql_t06_test_audit]").Replace(read("sql/" + tc.Op + ".sql"))
+		writeTestFile(t, filepath.Join(dir, tc.Op+".sql"), src)
+		templates[tc.Op] = src
+	}
+	for _, name := range []string{"api.json", "cases.js"} {
+		writeTestFile(t, filepath.Join(dir, name), read(name))
+	}
+	p := &t06Connector{r05Connector: r05Connector{path: filepath.Join(dir, "local.db")}}
+	oldDB, oldType := db, dbType
+	db = sql.OpenDB(p)
+	db.SetMaxOpenConns(1)
+	dbType = "sqlserver"
+	t.Cleanup(func() { db.Close(); db, dbType = oldDB, oldType })
+	cfg, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := r08MCPClient(t, cfg.Snapshot, "t06")
+	tools := send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatal("ツール数")
+	}
+	tool := tools[0].(map[string]any)
+	if tool["name"] != "mutation" || tool["inputSchema"].(map[string]any)["type"] != "object" {
+		t.Fatal(tool)
+	}
+	if _, ok := tool["outputSchema"]; ok {
+		t.Fatal("JSツールの出力スキーマ")
+	}
+	// Go計測用の非連続ID。配布候補ではすべて観測器から取得する。
+	ids := map[string]int64{"K1": 51, "K2": 17, "K3": 93}
+	placeholder := regexp.MustCompile(`/\*(key2?|label2?)\*/'[^']*'`)
+	errorBody := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}
+	for _, route := range []string{"a", "b"} {
+		for _, tc := range cases {
+			t.Run(route+"/"+tc.Step, func(t *testing.T) {
+				p.calls, p.args, p.affected, p.rows, p.failure = nil, nil, 0, nil, ""
+				p.columns = tc.Columns
+				var expected []any
+				for _, row := range tc.Rows {
+					m := map[string]any{"id": float64(ids[row["code"].(string)])}
+					for k, v := range row {
+						m[k] = v
+					}
+					values := make([]driver.Value, len(tc.Columns))
+					for i, col := range tc.Columns {
+						values[i] = m[col]
+						if n, ok := values[i].(float64); ok {
+							values[i] = int64(n)
+						}
+					}
+					p.rows = append([][]driver.Value{values}, p.rows...)
+					expected = append([]any{m}, expected...)
+				}
+				method := "Query"
+				wantSchema := sqlResultSetOutputSchema(tc.Columns, true)
+				var value any = expected
+				if len(expected) == 0 {
+					if route == "a" {
+						value = []any{}
+					} else {
+						value = nil
+					}
+				}
+				if tc.Affected != nil {
+					method = "Exec"
+					p.count = int(*tc.Affected)
+					wantSchema = sqlMutationOutputSchema()
+					value = map[string]any{}
+					if route == "b" {
+						value = map[string]any{"rowsAffected": float64(*tc.Affected)}
+					}
+				}
+				if tc.Error {
+					p.failure = "constraint"
+				}
+				// 公開API詳細は実ファイルのAnalyzeTemplateを通る。列と別名は固定期待値から比較する。
+				detail := httptest.NewRecorder()
+				handleNyanDetailWithSnapshot(cfg.Snapshot, detail, httptest.NewRequest("GET", "/nyan/"+tc.Op, nil))
+				schemaBytes, _ := json.Marshal(wantSchema)
+				schema := decodeTestJSONObject(t, detail.Body.Bytes())["outputSchema"]
+				if detail.Code != 200 || !reflect.DeepEqual(schema, decodeTestJSONObject(t, schemaBytes)) {
+					t.Fatalf("公開SQLスキーマ %v", schema)
+				}
+				body := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mutation","arguments":{"route":%q,"step":%q}}}`, route, tc.Step))
+				var args []driver.NamedValue
+				for i, v := range tc.Args {
+					args = append(args, driver.NamedValue{Ordinal: i + 1, Value: v})
+				}
+				i := 0
+				bound := placeholder.ReplaceAllStringFunc(templates[tc.Op], func(string) string { i++; return fmt.Sprintf("@p%d", i) })
+				if !reflect.DeepEqual(p.calls, []string{method}) || strings.TrimSpace(p.statement) != strings.TrimSpace(bound) || !reflect.DeepEqual(args, p.args) || i != len(args) {
+					t.Fatalf("方式・SQL・別引数 %v %q %v", p.calls, p.statement, p.args)
+				}
+				wantCalls := 0
+				if tc.Affected != nil {
+					wantCalls = 1
+				}
+				if p.affected != wantCalls {
+					t.Fatal("RowsAffected呼出し", p.affected)
+				}
+				if tc.Error {
+					if !reflect.DeepEqual(body, errorBody) {
+						t.Fatal("制約違反", body)
+					}
+					return
+				}
+				want := map[string]any{"value": value}
+				if route == "a" {
+					want = map[string]any{"success": true, "status": float64(200), "result": value}
+				}
+				if body["isError"] == true || !reflect.DeepEqual(body["structuredContent"], want) {
+					t.Fatal("構造化応答", body)
+				}
+				blocks := body["content"].([]any)
+				if len(blocks) != 1 {
+					t.Fatal("text件数")
+				}
+				block := blocks[0].(map[string]any)
+				if block["type"] != "text" || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(block["text"].(string))), want) {
+					t.Fatal("text応答")
+				}
+			})
+		}
+		for _, fault := range []string{"late", "close", "extra", "advance"} {
+			t.Run(route+"/"+fault, func(t *testing.T) {
+				p.failure, p.count, p.calls, p.closed, p.affected, p.delivered = fault, 1, nil, 0, 0, 0
+				body := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mutation","arguments":{"route":%q,"step":"insert_one"}}}`, route))
+				if !reflect.DeepEqual(body, errorBody) || !reflect.DeepEqual(p.calls, []string{"Query"}) || p.closed != 1 || p.affected != 0 || p.delivered != 1 {
+					t.Fatal("部分結果・失敗時の呼出し", body, p.calls, p.closed, p.affected)
+				}
+			})
 		}
 	}
 }

@@ -1,6 +1,6 @@
 # 段階04 T05　通常のINSERT・UPDATE・DELETE（R05）
 
-**T05試験準備はChatGPT再レビュー済み・受理。macOS ARM64固定候補の実DB試験は成功。T05全体はChatGPT総合レビュー待ち・未判定。** 初回準備の開始時の `feature/sqlserver`、追跡先、リモート先端は `4280727e2aa5f7e1b46dbb9201a245d61a88bbe0` で一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補版は `sqlserver-test-efb9386`。[作成者回答（R05/T05）](clarifications-2026-12-03.md) ／ [段階03の経路別実測](stage03-output.md) ／ [段階04試験計画](stage04-test-plan.md)
+**T05は指定環境で合格。ChatGPTが試験準備と、段階03実DB・段階04計測・固定候補実DBの総合判定を受理した。** 初回準備の開始時の `feature/sqlserver`、追跡先、リモート先端は `4280727e2aa5f7e1b46dbb9201a245d61a88bbe0` で一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補版は `sqlserver-test-efb9386`。[作成者回答（R05/T05）](clarifications-2026-12-03.md) ／ [段階03の経路別実測](stage03-output.md) ／ [段階04試験計画](stage04-test-plan.md)
 
 ## 合格条件と証跡の対応
 
@@ -120,7 +120,7 @@ Go計測とMac固定候補のSQLite予行は、CodexがMacで実施した準備�
 
 ## ユーザー実施の実SQL Server試験
 
-**実DB試験は成功。T05全体はChatGPT総合レビュー待ち・未判定。** 記録作業開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は再レビュー対象の `d0651660674849ede9e62de57c2b8eb75f05778e` で一致し、作業ツリーはクリーンだった。
+**実DB試験は成功。総合判定は本節末の最終レビューに記録した。** 記録作業開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は再レビュー対象の `d0651660674849ede9e62de57c2b8eb75f05778e` で一致し、作業ツリーはクリーンだった。
 
 | 実行順 | 結果原本（試験保管先からの相対パス） | 開始〜終了（2026年12月20日 JST） | モード・結果 |
 | --- | --- | --- | --- |
@@ -184,6 +184,16 @@ AはnyanCallMe経由の内部SQL API、BはnyanRunSQL直接呼出し。時刻は
 
 実行器は製品の回収後に観測器の後始末応答と正常終了を確認する。観測器はA・B各表をロックして所有IDを再照合し、DROPをコミットした後、各表について `OBJECT_ID` がNULLかつ `@@TRANCOUNT=0` を検査して成功を返す。原本には所有IDと後始末の総合判定が残る。表別のDROP応答や不存在照会の生の値は保存しておらず、今回の記録作業で追加のDB照会は行っていない。[観測器の所有照合と削除](../../tools/sqlserver-t05/observer/main.go) ／ [後始末応答の検査](../../tools/sqlserver-t05/observe.py)
 
+<a id="t05-accepted"></a>
+
+## T05のChatGPT総合レビューと合格範囲
+
+ChatGPTは実DB記録 `7b12dde085853a7ca664d4832c1c7b12c1890d2d` を修正要求なしで受理した。2026年12月3日の作成者回答で訂正された4条件（DB内容の変化、内部更新件数、経路別の応答、0件・制約違反）を、冒頭の対応表と3種類の証跡からすべて満たすと判定した。**T05はmacOS 26.6 ARM64、固定製品efb9386、候補版sqlserver-test-efb9386、Go 1.27.4、go-mssqldb v1.12.0、SQL Server 17.0.5065.9 Standard Developer Edition (64-bit)、互換性170で合格。**
+
+固定候補のA・B各8操作で、正常14応答（違反直後の回復2件を含む）、想定した共通エラー2応答、Aの内部debug件数、Bの応答件数が期待どおりだった。重複INSERTの前後で確定行は同一、ID 30の部分挿入なし。照合時のSPIDは製品66・観測器65、両表の操作後32観測はすべて一致。所有表2個の削除・不存在確認と両プロセスの正常終了まで確認した。2627は段階03の直接実測、ドライバ呼出し回数はGo計測の証跡である。
+
+ChatGPTはGitHub上の変更3文書と固定製品ソースを確認した。受理済みの試験資材と一致し、T05／T04／T03／T01のSHA-256は16／20／19／7件一致、Python回帰24件成功。実際のcases.jsで16入力、SQLiteの独立2接続で16操作、正常・想定エラー16応答の受理、不正244応答の拒否、模擬製品・観測器の11条件を独立検証した。文書の16操作は順序・時刻・期待件数・実測件数・確定行数・判定を照合した。今回のレビューでMac上の原本・配布バイナリを直接取得しておらず、Go試験・Mac候補・実SQL Serverの再実行も行っていない。全7経路の実SQL Server総合試験はT12に残す。
+
 ## ユーザー実施時の実SQL Server試験手順
 
 1. 専用試験DB、既存の `nyanql_probe_login`、既存トンネルのループバック11433番、専用CA、正しいパスワードを使用できるMacで実施する。ベースラインはSQL Server 17.0.5065.9 Standard Developer Edition (64-bit)、互換性170。接続枠は製品1・観測1。同時実行をロックで拒否する。実行開始の承認と、今回の固有名のグローバル一時表だけを作成・変更・削除する範囲を確認する。
@@ -246,4 +256,4 @@ GOTOOLCHAIN=local GOPROXY=off GOWORK=off go test -mod=readonly -count=1 -run "$t
 GOTOOLCHAIN=local GOPROXY=off GOWORK=off go test -race -mod=readonly -count=1 -run "$t05_tests" . ./tools/sqlserver-t05/observer
 ```
 
-段階03合格、T01・T03・T04は指定環境で合格、T02-A合格。T02-Bは正常接続部分まで受理済み。B03・B04・失敗時／回復時のB05と一時ログイン・対応DBユーザーの後始末は保留。T02全体は未判定。T05試験準備はChatGPT再レビューで受理済み。実DB試験は成功し、次の判断はChatGPTによるT05の総合レビュー。T05全体は未判定、段階04全体は進行中・未判定、段階05は未着手。直接OUTPUT・OUTPUT INTOはT06、トランザクション総合試験はT07に残す。
+段階03合格、T01・T03・T04は指定環境で合格、T02-A合格。T02-Bは正常接続部分まで受理済み。B03・B04・失敗時／回復時のB05と一時ログイン・対応DBユーザーの後始末は保留。T02全体は未判定。T05は指定環境で合格。段階04全体は進行中・未判定、段階05は未着手。直接OUTPUT・OUTPUT INTOはT06、トランザクション総合試験はT07に残す。

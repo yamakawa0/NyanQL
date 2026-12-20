@@ -1,0 +1,67 @@
+{
+  "mutation": {
+    "script": "cases.js"
+  },
+  "single": {
+    "sql": [
+      "single.sql"
+    ]
+  },
+  "multi": {
+    "sql": [
+      "multi.sql"
+    ]
+  },
+  "change": {
+    "sql": [
+      "change.sql"
+    ]
+  },
+  "remove": {
+    "sql": [
+      "remove.sql"
+    ]
+  },
+  "into_only": {
+    "sql": [
+      "into_only.sql"
+    ]
+  },
+  "both": {
+    "sql": [
+      "both.sql"
+    ]
+  },
+  "cte": {
+    "sql": [
+      "cte.sql"
+    ]
+  },
+  "pseudo": {
+    "sql": [
+      "pseudo.sql"
+    ]
+  },
+  "mixed": {
+    "sql": [
+      "mixed.sql"
+    ]
+  },
+  "clear_items": {
+    "sql": [
+      "clear_items.sql"
+    ]
+  },
+  "clear_audit": {
+    "sql": [
+      "clear_audit.sql"
+    ]
+  },
+  "t06": {
+    "type": "mcp",
+    "transport": "stdio",
+    "tools": [
+      "mutation"
+    ]
+  }
+}

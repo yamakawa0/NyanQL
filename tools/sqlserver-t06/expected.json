@@ -1,0 +1,17 @@
+[
+  {"step": "insert_one", "op": "single", "args": ["K1", "山田"], "columns": ["id", "code", "label"], "rows": [{"code": "K1", "label": "山田"}], "affected": null, "error": false, "items": {"K1": "山田"}, "audit": {}},
+  {"step": "insert_two", "op": "multi", "args": ["K2", "O'Brien", "K3", "第三"], "columns": ["id", "code", "label"], "rows": [{"code": "K2", "label": "O'Brien"}, {"code": "K3", "label": "第三"}], "affected": null, "error": false, "items": {"K1": "山田", "K2": "O'Brien", "K3": "第三"}, "audit": {}},
+  {"step": "update", "op": "change", "args": ["更新", "K1"], "columns": ["id", "code", "old_label", "new_label"], "rows": [{"code": "K1", "old_label": "山田", "new_label": "更新"}], "affected": null, "error": false, "items": {"K1": "更新", "K2": "O'Brien", "K3": "第三"}, "audit": {}},
+  {"step": "delete", "op": "remove", "args": ["K3"], "columns": ["id", "code", "label"], "rows": [{"code": "K3", "label": "第三"}], "affected": null, "error": false, "items": {"K1": "更新", "K2": "O'Brien"}, "audit": {}},
+  {"step": "update_zero", "op": "change", "args": ["なし", "K0"], "columns": ["id", "code", "old_label", "new_label"], "rows": [], "affected": null, "error": false, "items": {"K1": "更新", "K2": "O'Brien"}, "audit": {}},
+  {"step": "delete_zero", "op": "remove", "args": ["K0"], "columns": ["id", "code", "label"], "rows": [], "affected": null, "error": false, "items": {"K1": "更新", "K2": "O'Brien"}, "audit": {}},
+  {"step": "into_only", "op": "into_only", "args": ["退避後", "K1"], "columns": [], "rows": [], "affected": 1, "error": false, "items": {"K1": "退避後", "K2": "O'Brien"}, "audit": {"K1": "更新"}},
+  {"step": "both", "op": "both", "args": ["併用後", "K2"], "columns": ["id", "code", "label"], "rows": [{"code": "K2", "label": "併用後"}], "affected": null, "error": false, "items": {"K1": "退避後", "K2": "併用後"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "cte", "op": "cte", "args": ["K1", "CTE後"], "columns": ["id", "code", "label"], "rows": [{"code": "K1", "label": "CTE後"}], "affected": null, "error": false, "items": {"K1": "CTE後", "K2": "併用後"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "pseudo", "op": "pseudo", "args": ["K2"], "columns": [], "rows": [], "affected": 1, "error": false, "items": {"K1": "CTE後", "K2": "OUTPUT"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "mixed", "op": "mixed", "args": ["実句", "K2"], "columns": ["id", "code", "label", "marker"], "rows": [{"code": "K2", "label": "実句", "marker": 7}], "affected": null, "error": false, "items": {"K1": "CTE後", "K2": "実句"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "duplicate", "op": "multi", "args": ["K4", "部分", "K1", "重複"], "columns": ["id", "code", "label"], "rows": [], "affected": null, "error": true, "items": {"K1": "CTE後", "K2": "実句"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "recover", "op": "change", "args": ["回復", "K1"], "columns": ["id", "code", "old_label", "new_label"], "rows": [{"code": "K1", "old_label": "CTE後", "new_label": "回復"}], "affected": null, "error": false, "items": {"K1": "回復", "K2": "実句"}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "clear_items", "op": "clear_items", "args": [], "columns": [], "rows": [], "affected": 2, "error": false, "items": {}, "audit": {"K1": "更新", "K2": "O'Brien"}},
+  {"step": "clear_audit", "op": "clear_audit", "args": [], "columns": [], "rows": [], "affected": 2, "error": false, "items": {}, "audit": {}}
+]
