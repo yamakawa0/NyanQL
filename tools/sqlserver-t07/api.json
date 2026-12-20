@@ -1,0 +1,18 @@
+{
+  "pair": {
+    "sql": [
+      "first.sql",
+      "second.sql"
+    ]
+  },
+  "transaction": {
+    "script": "cases.js"
+  },
+  "t07": {
+    "type": "mcp",
+    "transport": "stdio",
+    "tools": [
+      "transaction"
+    ]
+  }
+}

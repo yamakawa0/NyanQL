@@ -1,0 +1,9 @@
+[
+  {"step": "commit", "first": "1a", "before": "first-1", "second": "1b", "after": "second-1", "failure": null},
+  {"step": "not_null", "first": "2a", "before": "first-2", "second": "2b", "after": "t07-null", "failure": "not_null"},
+  {"step": "recover_null", "first": "3a", "before": "first-3", "second": "3b", "after": "second-3", "failure": null},
+  {"step": "duplicate", "first": "4a", "before": "first-4", "second": "4a", "after": "second-4", "failure": "duplicate"},
+  {"step": "recover_duplicate", "first": "5a", "before": "first-5", "second": "5b", "after": "second-5", "failure": null},
+  {"step": "caught", "first": "6a", "before": "first-6", "second": "6a", "after": "second-6", "failure": "duplicate"},
+  {"step": "recover_caught", "first": "7a", "before": "first-7", "second": "7b", "after": "second-7", "failure": null}
+]

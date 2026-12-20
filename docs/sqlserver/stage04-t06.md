@@ -1,6 +1,6 @@
 # 段階04 T06　OUTPUT・自動採番
 
-**T06 macOS ARM64配布候補の実DB試験成功・単体試験及び実DB試験のChatGPT総合レビュー待ち。** 試験準備とオフライン検証はChatGPT再レビューで受理された。T06全体は未判定。[ユーザー実施の30操作と120観測](#t06-live)
+**T06「OUTPUTと自動採番」は指定環境で合格。** [ChatGPTの総合レビュー](#t06-accepted) ／ [ユーザー実施の30操作と120観測](#t06-live)
 
 初回準備開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は `7b12dde085853a7ca664d4832c1c7b12c1890d2d` で一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補版は `sqlserver-test-efb9386`。開発指示書v1.0のR05・T06、12月3日の作成者回答を適用する。[作成者回答](clarifications-2026-12-03.md) ／ [段階03のOUTPUT実測](stage03-output.md) ／ [T05の総合判定](stage04-t05.md#t05-accepted)
 
@@ -184,9 +184,19 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、BはMCP stdio → JS →
 
 観測器は所有する各表をロックしてobject_idを再照合し、DROPをコミットした後、各表のOBJECT_IDがNULLかつトランザクション深さ0であることを確認して後始末成功を返す。両表の所有ID、後始末の総合判定、観測器の終了・回収を原本で確認した。表ごとのDROP応答や不存在照会の原文は保存されていない。Codexによる実DBへの再接続・照会・再実行は行っていない。[観測器](../../tools/sqlserver-t06/observer/main.go) ／ [後始末応答の検査](../../tools/sqlserver-t05/observe.py)
 
-## ユーザー実施時のMac実DB試験手順（記録）
+<a id="t06-accepted"></a>
 
-準備の再レビュー受理後の実施手順を保存する。既存トンネル、専用CA、既存試験ログインと、実行固有の一時表2個に対する作成・更新・削除を前提とした。
+## 総合レビュー結果
+
+ChatGPTは `3723a44d02fce64a68010950b8e9cfaef7208c5b` の結果記録を受理した。T06-01は修正受理済み。段階03の実装・実DB証跡、Codexによる段階04のGo計測とMacでの予行、ユーザーが固定候補で実施した実DB試験を総合し、**macOS 26.6 ARM64・SQL Server 17.0.5065.9 Standard Developer Edition (64-bit)・互換性170でT06合格**。製品・試験資材の修正要求、再実施要求はいずれもなかった。
+
+ユーザー実施のA・B各15操作は正常28応答（違反直後の回復2件を含む）・想定共通エラー2応答。採番IDと保存IDは一致し、欠番は許容する。元表・退避表の前後120観測が一致し、製品と観測器の正常終了・回収、所有表の削除・不存在確認、一時資材削除を確認した。共通エラーからのSQL Server内部番号の特定、DMVでの `encrypt_option` 直接観測は今回の実測範囲外である。
+
+ChatGPTはGitHub差分・ブランチ先端と、T06／T05／T04／T03／T01資材28／16／20／19／7件のSHA-256を確認した。Linux x86_64・Python 3.12.16でT06回帰15件が成功。実際のJSの30入力、独立SQLite接続での30操作・120観測、不正応答908件の拒否を確認し、文書の30操作の順序・時刻・期待値・判定、120観測の行数を固定期待値と照合した。Macの結果原本との直接照合はローカルCodexが担当した。ChatGPT側ではMac原本の閲覧、固定候補・実SQL Server・Go試験の再実行は行っていない。
+
+## Mac実DB試験の再現用コマンド（T06-D01・記録訂正）
+
+実施時の端末入力原文は未確認。以下は当時ユーザーに案内した条件に合わせた再現用コマンドである。以前の記録にあった `git branch --show-current` と親コミット照合を、旧版Gitでも使えるブランチ確認と対象コミットの完全一致に訂正した。既存トンネル、専用CA、既存試験ログインと、実行固有の一時表2個に対する作成・更新・削除を前提とした。
 
 | 照合対象 | SHA-256 |
 | --- | --- |
@@ -194,16 +204,17 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、BはMCP stdio → JS →
 | 展開済み本体 | `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02` |
 | [T06資材一覧（28件）](../../tools/sqlserver-t06/assets.sha256) | `7ae9a0c2944f4bbdf85da354851d2d128dde219d47370bd0d0c7850d480aaecc` |
 
-以下は実施時の指摘修正コミット7485b09（親は041d1d2）でのコマンド。実行器もパスワード入力前に固定ZIP・本体・T06一覧、参照するT05・T04・T03・T01資材を照合する。記載した既存キャッシュを移動した場合は、固定Goと依存キャッシュの場所を合わせる。
+対象は指摘修正コミット7485b09。実行器もパスワード入力前に固定ZIP・本体・T06一覧、参照するT05・T04・T03・T01資材を照合する。記載した既存キャッシュを移動した場合は、固定Goと依存キャッシュの場所を合わせる。
 
 ```bash
 (
   set -eu
   cd /Users/tota/workspace/codex/NyanQL
-  test "$(git branch --show-current)" = feature/sqlserver
+  test "$(git rev-parse --abbrev-ref HEAD)" = feature/sqlserver
   test -z "$(git status --porcelain)"
-  test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feature/sqlserver)"
-  test "$(git rev-parse HEAD^)" = 041d1d282aa452f715e166e66d067d2a3fe5de87
+  t06_commit=7485b096c3989e88012c53ea9732828cd2ea2300
+  test "$(git rev-parse HEAD)" = "$t06_commit"
+  test "$(git rev-parse origin/feature/sqlserver)" = "$t06_commit"
   git rev-parse HEAD
   printf '%s  %s\n' 7ae9a0c2944f4bbdf85da354851d2d128dde219d47370bd0d0c7850d480aaecc tools/sqlserver-t06/assets.sha256 | shasum -a 256 -c -
   shasum -a 256 -c tools/sqlserver-t06/assets.sha256
@@ -212,10 +223,16 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、BはMCP stdio → JS →
   export PATH="$GOMODCACHE/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin:$PATH"
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
   export GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+  t06_python="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"
+  test -x "$t06_python"
+  "$t06_python" --version
+  test -x "$GOMODCACHE/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin/go"
+  test -r "$HOME/.config/nyanql-probe/ca.pem"
+  test -s "$HOME/.config/nyanql-probe/ca.pem"
   go version
   go list -mod=readonly -m github.com/microsoft/go-mssqldb
   t06_rc=0
-  "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -E -s -B tools/sqlserver-t06/t06.py live || t06_rc=$?
+  "$t06_python" -E -s -B tools/sqlserver-t06/t06.py live || t06_rc=$?
   printf 'T06_exit=%s\n' "$t06_rc"
   exit "$t06_rc"
 )
@@ -223,4 +240,4 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、BはMCP stdio → JS →
 
 結果保存先が表示された後、正しいパスワードは端末の非表示プロンプトだけに入力する。各要求の経路・操作名が表示される。終了後は `$HOME/NyanQL-stage04-efb9386/t06-live-*/result.json` の保存先と終了コードを報告する。終了0の期待条件は `completed`・完了、30要求の応答・独立観測一致、privacy=PASS、EOF・製品／観測器終了0と回収、cleanup=確認済み、一時資材削除。途中停止・結果欠落・後始末未確認時は、保存先、最後の段階・操作・送信状態と終了コードを残し、再試験や所有不明の表の削除を行わず原因を確認する。
 
-T05は指定環境で合格。T02-BのB03・B04と失敗時・回復時のB05、一時ログインと対応DBユーザーの後始末は引き続き保留。T06全体は単体試験及び実DB試験のChatGPT総合レビュー待ち。段階04全体は進行中・未判定、段階05は未着手。
+T05は指定環境で合格。T02-BのB03・B04と失敗時・回復時のB05、一時ログインと対応DBユーザーの後始末は引き続き保留。T06は指定環境で合格。段階04全体は進行中・未判定、段階05は未着手。
