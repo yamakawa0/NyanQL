@@ -1,0 +1,77 @@
+{
+  "two_way": {
+    "script": "cases.js"
+  },
+  "t04": {
+    "type": "mcp",
+    "transport": "stdio",
+    "tools": [
+      "two_way"
+    ]
+  },
+  "adjacent": {
+    "sql": [
+      "sql/adjacent.sql"
+    ]
+  },
+  "boundary": {
+    "sql": [
+      "sql/boundary.sql"
+    ]
+  },
+  "boundary_extra": {
+    "sql": [
+      "sql/boundary_extra.sql"
+    ]
+  },
+  "boundary_if": {
+    "sql": [
+      "sql/boundary_if.sql"
+    ]
+  },
+  "conditional": {
+    "sql": [
+      "sql/conditional.sql"
+    ]
+  },
+  "customers": {
+    "sql": [
+      "sql/customers.sql"
+    ]
+  },
+  "falsy": {
+    "sql": [
+      "sql/falsy.sql"
+    ]
+  },
+  "mixed": {
+    "sql": [
+      "sql/mixed.sql"
+    ]
+  },
+  "names": {
+    "sql": [
+      "sql/names.sql"
+    ]
+  },
+  "nullable": {
+    "sql": [
+      "sql/nullable.sql"
+    ]
+  },
+  "quoted": {
+    "sql": [
+      "sql/quoted.sql"
+    ]
+  },
+  "repeat_values": {
+    "sql": [
+      "sql/repeat.sql"
+    ]
+  },
+  "single": {
+    "sql": [
+      "sql/single.sql"
+    ]
+  }
+}

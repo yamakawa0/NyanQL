@@ -1,0 +1,1 @@
+SELECT CAST(/*id*/0 AS INTEGER) AS id;

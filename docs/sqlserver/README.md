@@ -95,4 +95,4 @@ SQL Serverには列型に応じた変換を追加し、共通のJSON生成処理
 
 - **型別JSON**　[6群54列の観測](stage03-types-observations.md)と段階02の結果を基に出力契約を採用した。[配布READMEの型表・同梱API例](../../README.md#sqlserver-json)では、入力の文字列検証をAPI単位で設定する。[確定した入力方針](stage03-types.md#precise-input-contract)に従い、全入口での一律強制は行わない。実SQL ServerによるT09の精密入出力総合試験、T10〜T13等の未実施項目は残る。
 - **接続設定**　SQL Server認証、TCP固定ポート、パスワード環境変数、追加CA、証明書検証とプールの契約は[今回の接続実装](stage03-connection.md)で確定した。
-- **後続作業**　D01〜D06の確定結果と回復は上記の範囲で受理済み。macOS ARM64のT01は修正要求なしで受理済み。[T02-Aの配布候補試験](stage04-t02.md)はChatGPT再レビュー合格。T02-B試験準備はChatGPT再レビューで受理された。実DBのB01・B02・正常接続時のB05はinfo・debugともに受理済み。一時ログインの準備とsqlcmdでの権限確認も受理された。B03・B04とその際のB05は実施条件確認待ちで、T02全体は未判定。T03の試験準備は受理済み。**T03 macOS ARM64配布候補の実DB試験成功・ChatGPTレビュー待ち**。T04〜T14は未実施。[T03のケース別実測と判定根拠](stage04-t03.md#t03-live)
+- **後続作業**　D01〜D06の確定結果と回復は上記の範囲で受理済み。macOS ARM64のT01は修正要求なしで受理済み。[T02-Aの配布候補試験](stage04-t02.md)はChatGPT再レビュー合格。T02-B試験準備はChatGPT再レビューで受理された。実DBのB01・B02・正常接続時のB05はinfo・debugともに受理済み。一時ログインの準備とsqlcmdでの権限確認も受理された。B03・B04とその際のB05は実施条件確認待ちで、T02全体は未判定。[T03の実DB結果](stage04-t03.md#t03-live)はChatGPTが受理し、指定環境で合格。[T04の2Way SQL試験](stage04-t04.md)は資材作成・単体試験・オフライン検証完了、ChatGPTレビュー待ち。T04の実DB試験は未実施・未判定。T05〜T14は未実施。
