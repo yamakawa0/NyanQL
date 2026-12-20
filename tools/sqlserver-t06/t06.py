@@ -131,18 +131,19 @@ def capture(value, row):
 
 
 def check_response(reply, route, case, row, markers):
+    # 平文を許すのは固定応答全体の一致時だけ。整数1との等価比較を除外する。
+    if reply.get("isError") is True and reply == t05.ERROR:
+        a.inspect_private(json.dumps(reply), markers)
+        require(case["error"], "想定外のMCP共通エラー")
+        return {}
     field = "result" if route == "a" else "value"
     body = reply.get("structuredContent")
     if isinstance(body, dict) and field in body:
         value = body[field]
         if isinstance(value, list) or route == "b":
             capture(value, row)
-    if case["error"]:
-        if reply != t05.ERROR:
-            a.inspect_json(reply, markers)
-        same(reply, t05.ERROR, "違反想定の共通エラー")
-        return {}
     a.inspect_json(reply, markers)
+    require(not case["error"], "違反想定の共通エラー")
     body = output.tool_body(reply)
     require(field in body, "応答の外形")
     value = body[field]

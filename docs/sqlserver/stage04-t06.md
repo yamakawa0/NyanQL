@@ -1,6 +1,6 @@
 # 段階04 T06　OUTPUT・自動採番
 
-**試験準備・オフライン検証完了、ChatGPTレビュー待ち。T06実DB試験は未実施・未判定。** 開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は `7b12dde085853a7ca664d4832c1c7b12c1890d2d` で一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補版は `sqlserver-test-efb9386`。開発指示書v1.0のR05・T06、12月3日の作成者回答を適用する。[作成者回答](clarifications-2026-12-03.md) ／ [段階03のOUTPUT実測](stage03-output.md) ／ [T05の総合判定](stage04-t05.md#t05-accepted)
+**T06試験準備のT06-01修正済み・ChatGPT再レビュー待ち。T06実DB試験は未実施・未判定。** 初回準備開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は `7b12dde085853a7ca664d4832c1c7b12c1890d2d` で一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補版は `sqlserver-test-efb9386`。開発指示書v1.0のR05・T06、12月3日の作成者回答を適用する。[作成者回答](clarifications-2026-12-03.md) ／ [段階03のOUTPUT実測](stage03-output.md) ／ [T05の総合判定](stage04-t05.md#t05-accepted)
 
 ## 固定ケースと期待結果
 
@@ -42,7 +42,7 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、Bは同じJS → nyanRun
 
 正常時はEOFで製品が終了0となり、強制終了せず回収されることを確認する。中断・失敗時も製品を回収し、観測器は所有する各表を8秒期限でロック・所有ID再照合・DROP・コミットし、OBJECT_IDがNULLかつトランザクション深さ0を確認する。既存同名表・所有不明表は削除しない。観測器の同期喪失時は次の要求を送らず、EOFで期限付き後始末を試みる。後始末応答と観測器終了0を確認できなければ未確認・終了1。結果原本は作業用一時ディレクトリの外に残す。[T05から再利用する観測器通信](../../tools/sqlserver-t05/observe.py)
 
-## Macでの単体・計測試験とオフライン予行
+## 初回準備時のMacでの単体・計測試験とオフライン予行
 
 2026年12月20日、macOS 26.6 ARM64、Go 1.27.4、go-mssqldb v1.12.0。段階03では実SQL Serverで採番、CTE更新、INTO単独・直接OUTPUT併用を実測済みだが、今回のT06配布候補実DBの件数には含めない。
 
@@ -59,17 +59,47 @@ AはMCP stdio → JS → nyanCallMe → 内部SQL API、Bは同じJS → nyanRun
 
 SQLiteでは8種類の予行専用SQLを一時配置し、RETURNINGと旧値用の列、退避用トリガーを使う。残る3種類は同じSQLを使う。MCPの応答とSQLiteの別接続で確定行を照合できるが、SQL ServerのOUTPUT句、IDENTITY実装、グローバル一時表、制約エラー番号、TLS接続はこの予行の対象外。実DBモードでは11種類のSQL Server用原本に対して表名だけを置換することを合成試験で確認した。[SQLite専用SQL](../../tools/sqlserver-t06/sqlite) ／ [予行用観測器](../../tools/sqlserver-t06/local.py) ／ [合成回帰](../../tools/sqlserver-t06/test_t06.py)
 
+<a id="t06-review-01"></a>
+
+## 試験準備レビュー T06-01（P3）
+
+修正開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は `041d1d282aa452f715e166e66d067d2a3fe5de87` で一致し、作業ツリーはクリーンだった。ChatGPTはこのコミットのT05合格記録を修正要求なしで受理した。T06の固定ケース、SQL実行方式、採番IDと確定行、両OUTPUTとスキーマの照合、所有確認・後始末への修正要求はなかった。T06試験準備全体は、以下の指摘修正の再レビュー待ち。
+
+**ChatGPTの独立検証（修正前）。** Linux x86_64・Python 3.12.16でGitHubの変更32ファイルを確認。T06／T05／T04／T03／T01のSHA-256は28／16／20／19／7件一致、Python回帰46件成功。実際のcases.jsの30入力、SQLiteの独立2接続による30操作・操作前後120観測が一致した。欠番のあるID・逆順返却を受理し、不正応答908件を拒否した。模擬製品・観測器の28条件で停止・回収等を確認し、正常応答想定28操作の誤分類とA・Bのrecoverでの保存理由の一致を再現した。ChatGPTによるGo試験・Mac配布候補・実SQL Serverの実行はない。
+
+**原因と修正。** 正常応答を期待する場合、T06の判定器は固定エラーの平文textも成功時のJSON本文として共通検査器に渡していた。修正後は `isError` が真偽値trueで、応答全体が所定の1個のtextブロック（`Tool execution failed`）だけを持つ固定形に一致した場合に限り、秘密情報検査を通して分類する。duplicateでは受理し、正常応答想定時は「想定外のMCP共通エラー」で停止する。他の応答には既存のJSON・秘密情報検査を適用する。固定分類からDB側のエラー番号・原因は特定しない。[T06判定器](../../tools/sqlserver-t06/t06.py) ／ [共通検査器](../../tools/sqlserver-t02/run.py)
+
+| Macでの照合（Python 3.12.14） | 修正前 | 修正後 |
+| --- | --- | --- |
+| 正常応答を期待するA・B各14操作に固定共通エラー | 全28件が `invalid JSON` | 全28件が「想定外のMCP共通エラー」 |
+| A・Bのduplicateに正しい固定共通エラー | 両経路とも受理 | 両経路とも受理 |
+| A・Bのrecoverで保存された `first_failure` と最上位 `reason` | 固定共通エラー・壊れたtextとも、両項目が `invalid JSON` | 固定共通エラーは両項目が「想定外のMCP共通エラー」、壊れたtextは両項目が `invalid JSON` |
+| 不正な固定エラー類似応答 | — | `isError` が整数1・小数1.0・false・null・文字列・欠落、余分なフィールド、structuredContent、textの件数・型・内容違い等13形を、各経路のrecover・duplicateですべて拒否 |
+
+recoverの再現・回帰は、一時SQLiteを使う模擬製品をstdioで実際に起動し、実行器が保存したresult.jsonを確認した。固定共通エラー・壊れたtextとも、修正前後で終了1、要求は送信済み、応答受信済み。模擬製品の受信履歴はAのrecoverまで13要求、Bの場合は28要求で止まり、後続更新・再送は0回。製品回収後に独立接続で元表・退避表を各2行観測し、後始末で両表の不存在と一時資材削除を確認した。
+
+修正後は後始末応答の喪失も模擬し、元の失敗理由を保持したまま `cleanup=未確認`、終了1となることを確認した。合成秘密マーカーを含む応答・ログは `privacy` で停止し、マーカーは端末・保存結果に現れなかった。Goコード・依存に変更はなく、Go通常試験とrace試験は初回準備時の成功記録を参照した。[追加回帰試験](../../tools/sqlserver-t06/test_t06.py)
+
+**修正後の再検証。** T06は既存12件と新規3件の全15件に成功。既存T03・T04・T05の6／4／24件も再実行し、合計49件成功。T06資材一覧28件のうち更新したハッシュは判定器と回帰試験の2件。固定ZIP・本体、T05／T04／T03／T01の16／20／19／7件も照合した。
+
+固定macOS 26.6 ARM64候補による今回のSQLite予行は2回とも終了0。各回30操作で正常28応答（回復2件を含む）・duplicateの想定共通エラー2応答、元表・退避表の操作前後120観測が一致した。秘密情報検査PASS、EOF・製品終了0、強制終了なし、回収・所有表削除・一時資材削除を確認した。
+
+| 順 | 実施日時（2026年12月20日 JST） | PID | 結果原本・SHA-256 |
+| --- | --- | --- | --- |
+| 1　判定器修正後 | 22:15:58.258〜22:15:58.439 | 73543 | `t06-offline-2sdjldii/result.json` ／ `d8eed360b5b28b4df8f0801dd5ba5388f66617fd28eec2ddf6774f48358ee9f7` |
+| 2　回帰試験の合成秘密マーカーを専用値にした最終資材 | 22:17:15.149〜22:17:15.282 | 73671 | `t06-offline-kk_4cqkl/result.json` ／ `4639af8c3eb751392410079127e37b9e6ce14a02aadc20049a698f19a95c5eda` |
+
 ## 後日のMac実DB試験手順
 
-**ChatGPTによる準備レビューとユーザーの実施承認後に1回実行する。** 既存トンネル、専用CA、既存試験ログイン、固有一時表2個に対する作成・更新・削除が利用できる環境で行う。T05の権限実績はT05の2表に対するもの。T06ではIDENTITY・UNIQUEと退避表を使用するため、実際の成否は実DB試験時に確認する。
+**ChatGPTによる準備の再レビュー受理とユーザーの実施承認後に1回実行する。** 既存トンネル、専用CA、既存試験ログイン、固有一時表2個に対する作成・更新・削除が利用できる環境で行う。T05の権限実績はT05の2表に対するもの。T06ではIDENTITY・UNIQUEと退避表を使用するため、実際の成否は実DB試験時に確認する。
 
 | 照合対象 | SHA-256 |
 | --- | --- |
 | 固定ZIP | `e1429144ebe29bbfb95edf59771b3f4378764146384adfe5416618a7cad3b832` |
 | 展開済み本体 | `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02` |
-| [T06資材一覧（28件）](../../tools/sqlserver-t06/assets.sha256) | `d6e380b1a70669214aebf5115ba3e8f8fac33513b37505b3ce08b561d32e09be` |
+| [T06資材一覧（28件）](../../tools/sqlserver-t06/assets.sha256) | `7ae9a0c2944f4bbdf85da354851d2d128dde219d47370bd0d0c7850d480aaecc` |
 
-以下は今回の準備コミット（親は7b12dde）をレビュー対象とする手順。レビュー対象と手元のコミットが一致することを確認する。実行器もパスワード入力前に固定ZIP・本体・T06一覧、参照するT05・T04・T03・T01資材を照合する。記載した既存キャッシュを移動した場合は、固定Goと依存キャッシュの場所を合わせる。
+以下は今回の指摘修正コミット（親は041d1d2）を再レビュー対象とする手順。レビュー対象と手元のコミットが一致することを確認する。実行器もパスワード入力前に固定ZIP・本体・T06一覧、参照するT05・T04・T03・T01資材を照合する。記載した既存キャッシュを移動した場合は、固定Goと依存キャッシュの場所を合わせる。
 
 ```bash
 (
@@ -78,9 +108,9 @@ SQLiteでは8種類の予行専用SQLを一時配置し、RETURNINGと旧値用�
   test "$(git branch --show-current)" = feature/sqlserver
   test -z "$(git status --porcelain)"
   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feature/sqlserver)"
-  test "$(git rev-parse HEAD^)" = 7b12dde085853a7ca664d4832c1c7b12c1890d2d
+  test "$(git rev-parse HEAD^)" = 041d1d282aa452f715e166e66d067d2a3fe5de87
   git rev-parse HEAD
-  printf '%s  %s\n' d6e380b1a70669214aebf5115ba3e8f8fac33513b37505b3ce08b561d32e09be tools/sqlserver-t06/assets.sha256 | shasum -a 256 -c -
+  printf '%s  %s\n' 7ae9a0c2944f4bbdf85da354851d2d128dde219d47370bd0d0c7850d480aaecc tools/sqlserver-t06/assets.sha256 | shasum -a 256 -c -
   shasum -a 256 -c tools/sqlserver-t06/assets.sha256
   t06_cache=/private/tmp/nyanql-r03-live.cPxlJQB0
   export GOMODCACHE="$t06_cache/modules" GOCACHE="$t06_cache/gocache"

@@ -2,6 +2,10 @@
 import contextlib
 import io
 import json
+import re
+import shlex
+import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +15,9 @@ import t06 as t
 
 CASES = t.a.read_json((t.HERE / "expected.json").read_bytes())
 STEPS = {c["step"]: c for c in CASES}
+COMMON_ERROR = {"isError": True, "content": [{"type": "text", "text": "Tool execution failed"}]}
+COMMON_REASON = "想定外のMCP共通エラー"
+PRIVATE_SAMPLE = "t06-synthetic-private-marker"
 
 
 def reply(body):
@@ -21,7 +28,132 @@ def envelope(route, value):
     return reply({"success": True, "status": 200, "result": value} if route == "a" else {"value": value})
 
 
+def recover_peer(target_route, fault, trace):
+    """親のstdioに合成応答を返す子。各更新要求の受信順を試験側で照合する。"""
+    def log(message, **fields):
+        print(json.dumps(dict(msg=message, **fields)), file=sys.stderr, flush=True)
+
+    log("starting", go_version="go1.27.4", binary_version=t.a.VERSION)
+    for event in ("config_loaded", "api_config_loaded", "mcp_stdio_starting"):
+        log(event)
+    directory = Path(sys.argv[sys.argv.index("--api") + 1]).parent
+    with contextlib.closing(sqlite3.connect(directory / "offline.sqlite", isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        for line in sys.stdin:
+            msg = json.loads(line)
+            method = msg["method"]
+            if method == "initialize":
+                result = {"protocolVersion": t.output.PROTOCOL, "serverInfo": {"name": "t06", "version": t.a.VERSION},
+                          "capabilities": {"tools": {}}}
+            elif method == "notifications/initialized":
+                continue
+            elif method == "tools/list":
+                result = {"tools": [{"name": "mutation", "inputSchema": {"type": "object"}}]}
+            else:
+                args = msg["params"]["arguments"]
+                route, step = args["route"], args["step"]
+                with trace.open("a") as calls:
+                    print(route + "/" + step, file=calls)
+                case = STEPS[step]
+                inject = (route, step) == (target_route, "recover")
+                if inject and fault == "common":
+                    result = COMMON_ERROR
+                elif inject and fault in ("broken", "private_reply"):
+                    text = "unparseable-fixture" if fault == "broken" else PRIVATE_SAMPLE
+                    result = {"isError": True, "content": [{"type": "text", "text": text}]}
+                else:
+                    sqlfile = directory / (case["op"] + ".sql")
+                    sql = re.sub(r"/\*(?:key2?|label2?)\*/'[^']*'", "?", sqlfile.read_text())
+                    try:
+                        cursor = db.execute(sql, case["args"])
+                    except sqlite3.IntegrityError:
+                        result = t.t05.ERROR
+                    else:
+                        if cursor.description:
+                            rows = [dict(r) for r in cursor]
+                            value = rows if rows or route == "a" else None
+                        elif route == "a":
+                            value = {}
+                            log("sql_mutation_completed", level="DEBUG", api=case["op"], file=str(sqlfile),
+                                rows_affected=cursor.rowcount)
+                        else:
+                            value = {"rowsAffected": cursor.rowcount}
+                        result = envelope(route, value)
+                    if inject and fault == "private_log":
+                        log(PRIVATE_SAMPLE)
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+
+
+def simulate_recover(route, fault, lose_cleanup_ack=False):
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        root = Path(tmp)
+        trace = root / "calls"
+        binary = root / t.a.BINARY
+        binary.parent.mkdir(parents=True)
+        command = [sys.executable, "-E", "-s", "-B", str(Path(__file__).resolve()), "--peer", route, fault, str(trace)]
+        binary.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
+        binary.chmod(0o700)
+        removed = []
+
+        class Witness(t.local.Local):
+            def close(self):
+                dbpath = self.conn.execute("PRAGMA database_list").fetchone()[2]
+                super().close()
+                with contextlib.closing(sqlite3.connect(dbpath)) as db:
+                    for side, name in self.names.items():
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone():
+                            removed.append(side)
+                if lose_cleanup_ack:
+                    raise ValueError("後始末応答の喪失")
+
+        for module, attr, value in ((t, "verify", lambda: {}), (t.b, "ROOT", root), (t.b, "PASSWORD", PRIVATE_SAMPLE),
+                                    (t.local, "Local", Witness),
+                                    (t.platform, "system", lambda: "Darwin"), (t.platform, "machine", lambda: "arm64"),
+                                    (t.tempfile, "tempdir", tmp)):
+            stack.enter_context(patch.object(module, attr, value))
+        terminal = io.StringIO()
+        with contextlib.redirect_stdout(terminal), contextlib.redirect_stderr(terminal):
+            rc = t.run("offline")
+        raw = next(root.glob("t06-offline-*/result.json")).read_text()
+        if PRIVATE_SAMPLE in raw or PRIVATE_SAMPLE in terminal.getvalue():
+            raise AssertionError("合成秘密マーカーが露出")
+        if any(word in raw for word in ("Tool execution failed", "unparseable-fixture", "CTE後", "O'Brien")):
+            raise AssertionError("応答本文またはDB値が結果に混入")
+        return rc, json.loads(raw), trace.read_text().splitlines(), removed
+
+
 class Verdict(unittest.TestCase):
+    def test_common_error_by_operation(self):
+        for route in ("a", "b"):
+            for case in CASES:
+                with self.subTest(route=route, step=case["step"]):
+                    if case["step"] == "duplicate":
+                        self.assertEqual(t.check_response(COMMON_ERROR, route, case, {}, []), {})
+                    else:
+                        with self.assertRaisesRegex(t.a.Failure, "^" + COMMON_REASON + "$"):
+                            t.check_response(COMMON_ERROR, route, case, {}, [])
+
+    def test_only_exact_error_skips_embedded_json(self):
+        block, = COMMON_ERROR["content"]
+        variants = [
+            dict(COMMON_ERROR, isError=flag) for flag in (1, 1.0, False, None, "true")
+        ] + [
+            {"content": [block]}, dict(COMMON_ERROR, extra=None), dict(COMMON_ERROR, structuredContent={}),
+            dict(COMMON_ERROR, content=[]), dict(COMMON_ERROR, content=[block, block]),
+            dict(COMMON_ERROR, content=[dict(block, extra=False)]), dict(COMMON_ERROR, content=[dict(block, type="log")]),
+            dict(COMMON_ERROR, content=[dict(block, text="別の平文")]),
+        ]
+        for i, msg in enumerate(variants):
+            for route in ("a", "b"):
+                for step in ("recover", "duplicate"):
+                    with self.subTest(variant=i, route=route, step=step):
+                        with self.assertRaises(t.a.Failure) as ctx:
+                            t.check_response(msg, route, STEPS[step], {}, [])
+                        self.assertNotEqual(str(ctx.exception), COMMON_REASON)
+        for step in ("recover", "duplicate"):
+            with self.assertRaisesRegex(t.a.Failure, "^privacy$"):
+                t.check_response(COMMON_ERROR, "a", STEPS[step], {}, ["execution failed"])
+
     def test_identity_and_order(self):
         values = [dict(id=n, **r) for n, r in zip((31, 8), STEPS["insert_two"]["rows"])]
         for route in ("a", "b"):
@@ -94,6 +226,35 @@ class Verdict(unittest.TestCase):
 
 
 class Control(unittest.TestCase):
+    def test_saved_recover_failure(self):
+        steps = [route + "/" + case["step"] for route in ("a", "b") for case in CASES]
+        for route in ("a", "b"):
+            for fault, reason, lose_ack in (("common", COMMON_REASON, False), ("broken", "invalid JSON", False),
+                                            ("common", COMMON_REASON, True), ("private_reply", "privacy", False),
+                                            ("private_log", "privacy", False)):
+                with self.subTest(route=route, fault=fault, lose_ack=lose_ack):
+                    rc, report, calls, removed = simulate_recover(route, fault, lose_ack)
+                    step = route + "/recover"
+                    expected = steps[:steps.index(step) + 1]
+                    self.assertEqual(calls, expected)
+                    self.assertEqual([r["id"] for r in report["runs"]], expected)
+                    row = report["runs"][-1]
+                    self.assertEqual((rc, report["status"], report["phase"], report["reason"], row["first_failure"]),
+                                     (1, "FAIL", step, reason, reason))
+                    self.assertEqual(row["send_state"], "送信済み")
+                    # 秘密を含むフレームは受信確定の前に既存検査器が拒否する。
+                    self.assertIs(row["response_received"], fault != "private_reply")
+                    self.assertTrue(report["forced"] and report["reaped"] and report["fixtures_removed"])
+                    self.assertCountEqual(removed, t.SIDES)
+                    self.assertEqual(report["cleanup"], "未確認" if lose_ack else "確認済み")
+                    for side in t.SIDES:
+                        state = row["post"][side]
+                        self.assertEqual((state["stage"], state["observed"], state["row_count_exact"], state["rows_read"]),
+                                         ("製品回収後", True, True, 2))
+                    # 秘密ログのケースだけ、模擬製品はrecoverを書き込んでから応答する。
+                    self.assertIs(row["post"]["items"]["matches"], fault == "private_log")
+                    self.assertTrue(row["post"]["audit"]["matches"])
+
     def test_no_create_on_invalid_list_or_identity(self):
         tool = {"name": "mutation", "inputSchema": {"type": "object"}}
         info = dict(tool, name="connection_info")
@@ -223,4 +384,7 @@ class Control(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--peer"]:
+        recover_peer(sys.argv[2], sys.argv[3], Path(sys.argv[4]))
+    else:
+        unittest.main()
