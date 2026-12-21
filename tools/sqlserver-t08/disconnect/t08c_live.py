@@ -1,5 +1,4 @@
 """レビュー後、Macで1回だけ起動する。書込みは送信状態にかかわらず再実行しない。"""
-from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -129,6 +128,12 @@ def product(work, env, relay, report, markers, setup):
                         report["privacy"] = "FAIL"
 
 
+def relay_released(report):
+    parts = report.get("relay_release", {})
+    return (report.get("relay_closed") is True and "relay_cleanup_failure" not in report
+            and isinstance(parts, dict) and parts.keys() == {"front", "back", "listener"} and all(v is True for v in parts.values()))
+
+
 def cleanup_verified(report):
     evidence = report.get("observer_cleanup", {})
     require(evidence.get("tx_safe") is True and evidence.get("connection_released") is True
@@ -136,7 +141,7 @@ def cleanup_verified(report):
             and type(report.get("observer_exit")) is int and report["observer_exit"] == 0 and report.get("observer_forced") is False, "観測Tx・接続・回収未確認")
     made = any(e["command"] == "create" and e.get("ok") is True for e in report["observer_events"])
     require(evidence.get("table") in (("dropped_absent",) if made else ("not_created", "creation_absent")), "所有表の削除未確認")
-    require("relay_cleanup_failure" not in report and report.get("relay_closed") is True and ("pid" not in report or report.get("reaped") is True), "中継・製品回収未確認")
+    require(relay_released(report) and ("pid" not in report or report.get("reaped") is True), "中継・製品回収未確認")
 
 
 def diagnose(rows):
@@ -151,6 +156,28 @@ def diagnose(rows):
         else:
             unknown += 1
     return dict(observed=len(rows), exact=len(rows) < 7, known_counts=counts, other=unknown)
+
+
+def diagnostic_after_stop(report, obs):
+    object_id = report.get("object_id")
+    if not (report.get("reaped") is True and type(report.get("exit_code")) is int
+            and type(report.get("pid")) is int and report["pid"] > 0):
+        skip = "製品終了・回収未確認"
+    elif not relay_released(report):
+        skip = "中継解放未確認"
+    elif type(object_id) is not int or object_id == 0 or not -2**31 <= object_id < 2**31:
+        skip = "所有ID未確認"
+    elif obs is None or obs.sync is not True:
+        skip = "観測器同期未確認"
+    elif obs.rejected is not False:
+        skip = "観測器拒否済み"
+    else:
+        try:
+            report["diagnostic"] = diagnose(obs.rows("rows"))
+        except (Exception, KeyboardInterrupt) as exc:
+            report["diagnosis_failure"] = t05.failure(exc)
+        return
+    report["diagnostic_skipped"] = skip
 
 
 def run(commit):
@@ -180,47 +207,42 @@ def run(commit):
             private = [b.PASSWORD, secret]
             markers = [*private, b.DB, ab.t07.t03.LOGIN]
             token = secrets.token_hex(16)
-            with ExitStack() as stack:
-                relay = Relay(report)
-                stack.callback(relay.close)
+            relay = Relay(report)
+            obs = None
+            try:
                 relay.tunnel_pid = tunnel_pid
                 require(tunnel_owner() == tunnel_pid, "観測接続前の専用待受")
                 fixtures(work, token, relay.port, t05.CA, ab.t07.t03.LOGIN, b.DB)
                 report["phase"] = "観測器照合"
                 obs = Observer([exe, token, str(t05.CA)], env, markers, report)
+                require(obs.request("startup")["ready"] is True, "観測器起動")
+                ident = obs.request("identity")
+                require(ident["match"] is True and type(ident["spid"]) is int and 1 <= ident["spid"] <= 32767, "観測器接続先")
+                report.update(observer_session=ident["spid"], observer_reference_match=True)
+                def setup(session):
+                    ab.handshake(session, obs, TOOLS, private, markers, report)
+                    require(1 <= report["product_session"] <= 32767, "製品SPID")
+                    report["phase"] = "作表"
+                    object_id = obs.request("create")["object_id"]
+                    require(type(object_id) is int and object_id != 0, "作表後の所有ID")
+                    write_sql(work, token, object_id)
+                    report.update(object_id=object_id, phase="通信断・回復")
+                    drive(session, relay, obs, work, markers, report)
+                product(work, env, relay, report, markers, setup)
+            except (Exception, KeyboardInterrupt) as exc:
+                report.setdefault("reason", t05.failure(exc))
+                if report["runs"] and report["runs"][-1]["status"] == "FAIL":
+                    report["runs"][-1].update(first_failure=report["reason"], ended=now())
+                raise
+            finally:
                 try:
-                    require(obs.request("startup")["ready"] is True, "観測器起動")
-                    ident = obs.request("identity")
-                    require(ident["match"] is True and type(ident["spid"]) is int and 1 <= ident["spid"] <= 32767, "観測器接続先")
-                    report.update(observer_session=ident["spid"], observer_reference_match=True)
-                    def setup(session):
-                        ab.handshake(session, obs, TOOLS, private, markers, report)
-                        require(1 <= report["product_session"] <= 32767, "製品SPID")
-                        report["phase"] = "作表"
-                        object_id = obs.request("create")["object_id"]
-                        require(type(object_id) is int and object_id != 0, "作表後の所有ID")
-                        write_sql(work, token, object_id)
-                        report.update(object_id=object_id, phase="通信断・回復")
-                        drive(session, relay, obs, work, markers, report)
-                    product(work, env, relay, report, markers, setup)
+                    relay.close()
                 except (Exception, KeyboardInterrupt) as exc:
-                    report.setdefault("reason", t05.failure(exc))
-                    if report["runs"] and report["runs"][-1]["status"] == "FAIL":
-                        report["runs"][-1].update(first_failure=report["reason"], ended=now())
-                    if report.get("object_id") and obs.sync and not obs.rejected and report.get("reaped"):
-                        try:
-                            rows = obs.rows("rows")
-                            # 診断は読取り1回。未知値や資格情報を保存しない。
-                            report["diagnostic"] = diagnose(rows)
-                        except (Exception, KeyboardInterrupt) as diag:
-                            report["diagnosis_failure"] = t05.failure(diag)
-                    raise
-                finally:
-                    try:
-                        relay.close()
-                    except (Exception, KeyboardInterrupt) as close_error:
-                        report["relay_cleanup_failure"] = t05.failure(close_error)
-                        report.setdefault("reason", report["relay_cleanup_failure"])
+                    report["relay_cleanup_failure"] = t05.failure(exc)
+                    report.setdefault("reason", report["relay_cleanup_failure"])
+                if "reason" in report:
+                    diagnostic_after_stop(report, obs)
+                if obs is not None:
                     try:
                         obs.close()
                         cleanup_verified(report)

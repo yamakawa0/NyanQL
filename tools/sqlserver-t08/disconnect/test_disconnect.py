@@ -20,9 +20,12 @@ class DisconnectTests(unittest.TestCase):
         for pending in (False, True):
             observed = "pending_observed" if pending else "commit_observed"
             events = [dict(generation=1, event=n) for n in
-                      ("armed", "target_forwarded", observed, "next_request_held" if pending else "reply_held", "fault_cut", "recovery_sent")]
+                      ("armed", "target_forwarded", observed, "next_request_held" if pending else "reply_held",
+                       "precut_checked", "fault_cut", "error_received", "recovery_sent")]
             events.append(dict(generation=2, event="connected"))
-            row = dict(generation=1, cut_generation=1, send_state="送信済み", response_received=True,
+            row = dict(generation=1, cut_generation=1,
+                       cut_check=dict(stage="切断直前", ok=True, stdout_clear=True, product_running=True, peers_open=True),
+                       send_state="送信済み", response_received=True,
                        error_match=True, recovery=dict(send_state="送信済み", response_received=True,
                                                        generation=2, health_match=True))
             check_cycle(row, events, pending)
@@ -40,7 +43,7 @@ class DisconnectTests(unittest.TestCase):
                 with self.assertRaises(Failure):
                     check_cycle(bad, events, pending)
             wrong = deepcopy(events)
-            wrong[4]["generation"] = 2
+            wrong[5]["generation"] = 2
             with self.assertRaises(Failure):
                 check_cycle(row, wrong, pending)
             with self.assertRaises(Failure):
@@ -189,7 +192,7 @@ class DisconnectTests(unittest.TestCase):
     def test_cleanup_is_independent(self):
         record = dict(reason="試験監視期限", observer_events=[{"command": "create", "ok": True}],
                       observer_reaped=True, observer_exit=0, observer_forced=False, relay_closed=True,
-                      pid=17, reaped=True, observer_cleanup=dict(tx_safe=True, connection_released=True,
+                      pid=17, reaped=True, relay_release=dict(front=True, back=True, listener=True), observer_cleanup=dict(tx_safe=True, connection_released=True,
                                                              pool_closed=True, table="dropped_absent"))
         cleanup_verified(record)
         for k, v in (("table", "drop_committed"), ("tx_safe", False), ("connection_released", False), ("pool_closed", False)):

@@ -1,10 +1,11 @@
 """確定・応答保留・対象世代の切断を一つの制御ループで順序付ける。"""
 import json
+import os
 import select
 import socket
 import time
 
-from common import a, ab, b, now, require, same, t05
+from common import Failure, a, ab, b, now, require, same, t05
 
 CASES = (("D02-multi", 201, "multi_case"), ("D02-js", 202, "shared"),
          ("D05", 501, "multi_case"))
@@ -24,10 +25,57 @@ def snapshot(rows, values, previous):
     return ids
 
 
+def compare_rows(rows, values, previous, record, interval):
+    try:
+        return snapshot(rows, values, previous)
+    except Failure as exc:
+        record["observation_mismatch"] = interval
+        raise Failure(f"{interval}：{exc}") from None
+
+
 class Session(t05.Session):
     def __init__(self, child, io, relay):
         super().__init__(child, io)
         self.relay = relay
+        self.cut_row = None
+
+    def check_before_cut(self, row, stage):
+        try:
+            self.relay.check_peers(row["generation"])
+            out = self.child.stdout
+            require(not self.pending, "切断前の製品stdoutデータ")
+            require(out in self.io.get_map(), "切断前の製品stdout EOF")
+            if select.select([out], [], [], 0)[0]:
+                first = os.read(out.fileno(), 1)
+                if first:
+                    self.pending.extend(first)  # 異常停止時の秘密検査へ引き継ぐ。
+                    self.stdout_size += 1
+                    raise Failure("切断前の製品stdoutデータ")
+                self.io.unregister(out)
+                raise Failure("切断前の製品stdout EOF")
+            require(self.child.poll() is None, "切断前の製品終了")
+        except (Failure, OSError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, Failure) else "切断前の監視I/O異常"
+            row["cut_check"] = dict(stage=stage, at=now(), ok=False, reason=reason)
+            self.relay.event("precut_rejected")
+            raise Failure(reason) from None
+        if stage == "切断直前":
+            row["cut_check"] = dict(stage=stage, at=now(), ok=True, stdout_clear=True,
+                                    product_running=True, peers_open=True)
+            self.relay.event("precut_checked")
+
+    def wait_for_uplink(self, row, deadline):
+        while True:
+            self.check_before_cut(row, "上り待機")
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "次の上り待機期限")
+            # 保留したソケットは転送しない。製品終了と両端の半閉鎖も定期的に検査する。
+            ready = select.select([self.relay.front, self.child.stdout], [], [], min(remaining, 0.05))[0]
+            self.check_before_cut(row, "上り待機")
+            if self.relay.front in ready:
+                require(self.relay.front.recv(1, socket.MSG_PEEK), "切断前の製品側EOF")
+                return
+
 
     def pump(self, deadline):
         streams = [k.fileobj for k in self.io.get_map().values()]
@@ -35,6 +83,8 @@ class Session(t05.Session):
         require(ready and time.monotonic() < deadline, "試験監視期限")
         if any(fd in ready for fd in streams):
             super().pump(deadline)
+        if self.cut_row is not None:
+            self.check_before_cut(self.cut_row, "中継処理前")
         self.relay.service(ready)
 
     def received(self, row, markers, until):
@@ -107,9 +157,12 @@ def check_cycle(row, events, pending):
     gen = row["generation"]
     observed = "pending_observed" if pending else "commit_observed"
     held = "next_request_held" if pending else "reply_held"
-    expected = [(gen, name) for name in ("armed", "target_forwarded", observed, held, "fault_cut", "recovery_sent")]
+    expected = [(gen, name) for name in ("armed", "target_forwarded", observed, held, "precut_checked", "fault_cut", "error_received", "recovery_sent")]
     expected.append((gen + 1, "connected"))
     same([(e["generation"], e["event"]) for e in events], expected, "対象世代・切断・回復の順序")
+    check = row.get("cut_check", {})
+    require(check.get("stage") == "切断直前" and all(check.get(k) is True for k in
+            ("ok", "stdout_clear", "product_running", "peers_open")), "切断直前の検査未確認")
     require(row["cut_generation"] == gen and row["send_state"] == "送信済み" and row["response_received"] is True
             and row["error_match"] is True and row["recovery"]["send_state"] == "送信済み"
             and row["recovery"]["response_received"] is True and row["recovery"]["health_match"] is True
@@ -133,71 +186,77 @@ def drive(session, relay, obs, work, markers, report):
         report["runs"].append(row)
         row["before"] = snapshot(obs.rows("rows"), values, ids)
         until = time.monotonic() + 10  # 固定製品のSQL期限30秒より先に打ち切る。
+        def observe(mode):
+            rows = obs.rows(mode)
+            session.check_before_cut(row, mode + "観測直後")
+            return rows
+
         def gate_reply():
             require(row["send_state"] == "送信済み" and relay.sent_up and relay.generation == gen and not session.pending, "対象世代・送信・応答順")
             if row.get("cut_ready"):
                 return pending
             # 受信したこの断片をまだ転送していない時点の独立観測。
-            visible = obs.rows("visible")
+            visible = observe("visible")
             if pending:
-                dirty = obs.rows("pending")
+                dirty = observe("pending")
                 snapshot(visible, values, ids)
                 if len(dirty) == len(values):
                     snapshot(dirty, values, ids)
                     return True
                 row["uncommitted"] = snapshot(dirty, values + added, ids)
                 row["before_cut"] = snapshot(visible, values, ids)
-                # 1件目の成功応答だけは流す。次の製品→DB要求は転送しない。
+                # 以後の上りを保留し、先行SQLの成功ログを待つ間は下りを中継する。
                 relay.hold_up = True
             elif len(visible) == len(values):
-                snapshot(visible, values, ids)
+                compare_rows(visible, values, ids, row, "操作前→確定待ち")
                 # COMMIT前はBegin/Execの応答を1断片ずつ転送する。
                 return True
             else:
-                snapshot(visible, after, ids)
-                row["before_cut"] = snapshot(obs.rows("rows"), after, ids)
+                row["visible_ids"] = compare_rows(visible, after, ids, row, "操作前→初回確定")
+                row["before_cut"] = compare_rows(observe("rows"), after, row["visible_ids"], row, "初回確定→切断直前")
             row.update(cut_ready=True, observed_at=now())
             relay.event("pending_observed" if pending else "commit_observed")
             return pending
 
         first_event = len(report["relay_events"])
         relay.arm(gate_reply)
+        session.cut_row = row
         session.send_tool(row, tool, {"logical_id": key})
         while True:
             session.pump(until)
-            require(not session.pending and session.child.poll() is None, "切断前の製品応答または終了")
             if not row.get("cut_ready"):
+                session.check_before_cut(row, "中継処理後")
                 continue
             if pending:
-                # 先行応答を製品が消費し、成功ログを出し、次の暗号化要求を待機させた。
+                # 先行成功ログを照合し、本文を解釈せず次の暗号化上りデータを待つ。
                 lines = bytes(session.errors).split(b"\n")[:-1]
                 if not lines:
                     continue
                 for line in lines:
                     a.inspect_private(line, markers)
                 require(len(lines) == 1 and first_progress(a.read_json(lines[0]), case, work), "先行成功進捗")
-                if not select.select([relay.front], [], [], 0)[0]:
-                    # 次の上り到着を待つ。保留中のデータは転送しない。
-                    require(select.select([relay.front], [], [], max(0, until - time.monotonic()))[0], "次のSQL送信待ち")
-                require(relay.front.recv(1, socket.MSG_PEEK), "切断前に製品接続が終了")
+                session.wait_for_uplink(row, until)
                 relay.event("next_request_held")
                 row["first_affected"] = 1
             require(time.monotonic() < until and relay.generation == gen and relay.front is not None, "切断成立期限・世代")
+            session.check_before_cut(row, "切断直前")
             relay.disconnect("fault_cut")
+            session.cut_row = None
             row["cut_generation"] = gen
             break
         reply = session.received(row, markers, until)
         require(time.monotonic() < until, "試験監視期限")
         check_target(reply, session.logs(markers), case, work, markers)
-        row.update(error_match=True, cause="観測条件成立後の対象世代切断")
+        relay.event("error_received")
+        row.update(error_match=True, cause="対象世代の切断後に固定エラーを観測")
         require(not relay.permit and relay.generation == gen and not session.pending, "対象要求中の新規接続")
-        ids = snapshot(obs.rows("rows"), after, row["before_cut"])
+        ids = compare_rows(obs.rows("rows"), after, row["before_cut"], row, "切断直前→切断後")
         row["after_cut"] = ids
         health(session, number + 1, markers, observer, relay, row.setdefault("recovery", {}), reconnect=True)
         require(relay.generation == gen + 1 and session.child.poll() is None, "同一製品・次世代の回復")
-        row["after_recovery"] = snapshot(obs.rows("rows"), after, ids)
+        ids = row["after_recovery"] = compare_rows(obs.rows("rows"), after, ids, row, "切断後→回復後")
         check_cycle(row, report["relay_events"][first_event:], pending)
         row.update(status="PASS", ended=now())
         values = after
     health(session, 5 + 2 * len(CASES), markers, observer, relay, report.setdefault("final_health", {}))
-    report["final_rows"] = snapshot(obs.rows("rows"), values, ids)
+    report["final_rows"] = compare_rows(obs.rows("rows"), values, ids, report, "回復後→最終確認")
