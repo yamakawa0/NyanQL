@@ -22,6 +22,7 @@ const lookup = "SELECT OBJECT_ID(N'tempdb..'+@p1,N'U')"
 const deadline = 4 * time.Second
 
 var mismatch = errors.New("観測条件不一致")
+var invalidCommand = errors.New("観測要求不正")
 
 type reply map[string]any
 type observer struct {
@@ -153,15 +154,15 @@ func (o *observer) rows(ctx context.Context, mode string) (reply, error) {
 
 func (o *observer) command(ctx context.Context, cmd string) (reply, error) {
 	if o.unsafe {
-		return nil, mismatch
+		return nil, invalidCommand
 	}
 	if cmd == "identity" && o.spid == 0 {
 		return o.identity(ctx)
 	}
 	if strings.HasPrefix(cmd, "authorize ") && !o.authorized && o.spid > 0 {
 		id, err := strconv.Atoi(strings.TrimPrefix(cmd, "authorize "))
-		if err != nil || id < 1 || id > 32767 || id == o.spid {
-			return nil, mismatch
+		if err != nil || id < 1 || id > 32767 || id == o.spid || cmd != "authorize "+strconv.Itoa(id) {
+			return nil, invalidCommand
 		}
 		o.authorized = true
 		return reply{}, nil
@@ -175,7 +176,7 @@ func (o *observer) command(ctx context.Context, cmd string) (reply, error) {
 			return o.rows(ctx, cmd)
 		}
 	}
-	return nil, mismatch
+	return nil, invalidCommand
 }
 
 func (o *observer) cleanup(ctx context.Context) bool {
@@ -245,11 +246,15 @@ func run() bool {
 func serve(db *sql.DB, conn *sql.Conn, name string, input io.Reader, output io.Writer) bool {
 	o := observer{c: conn, name: name, table: "not_created"}
 	out := json.NewEncoder(output)
-	scan := bufio.NewScanner(input)
+	reader := bufio.NewReader(input)
 	ack, failed := false, false
 	if out.Encode(reply{"ok": true, "ready": true}) == nil {
-		for scan.Scan() {
-			cmd := scan.Text()
+		for {
+			line, err := reader.ReadSlice('\n')
+			if err != nil {
+				break
+			}
+			cmd := strings.TrimSuffix(string(line[:len(line)-1]), "\r")
 			if cmd == "cleanup" {
 				ack = true
 				break
@@ -270,15 +275,18 @@ func serve(db *sql.DB, conn *sql.Conn, name string, input io.Reader, output io.W
 			if cmd == "create" {
 				response["trace"] = o.trace
 			}
-			if out.Encode(response) != nil {
+			if out.Encode(response) != nil || err == invalidCommand {
 				break
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*deadline)
 	o.trace = nil
-	clean := o.cleanup(ctx)
-	cancel()
+	clean := false
+	if ack {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*deadline)
+		clean = o.cleanup(ctx)
+		cancel()
+	}
 	start := time.Now()
 	closeErr := conn.Close()
 	freed := (closeErr == nil || errors.Is(closeErr, sql.ErrConnDone)) && db.Stats().InUse == 0

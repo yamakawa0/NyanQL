@@ -16,7 +16,7 @@ def verify():
     hashes = ab.verify()
     manifest = HERE / "assets.sha256"
     names = ("common.py", "relay.py", "cases.py", "t08c_live.py", "ddl_trace.py", "observer/main.go", "observer/diagnostics.go", "observer/main_test.go",
-             "run_mac.sh", "test_disconnect.py", "test_cut_review.py", "test_ddl_trace.py", "offline_peer.py", "first.sql", "second.sql", "health.js", "multi.js",
+             "run_mac.sh", "test_disconnect.py", "test_cut_review.py", "test_ddl_trace.py", "test_observation.py", "offline_peer.py", "first.sql", "second.sql", "health.js", "multi.js",
              "health.sql", "shared.js")
     root = HERE.parents[2]
     paths = [HERE / n for n in names] + [root / "stage04_t08_disconnect_test.go", HERE.parent / "live/assets.sha256"]

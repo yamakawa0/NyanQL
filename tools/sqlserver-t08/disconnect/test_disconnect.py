@@ -185,9 +185,11 @@ class DisconnectTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "同期不明"):
             obs.rows("rows")
         obs.child.stdin.write.assert_not_called()
-        obs.request = Mock(return_value={"spid": 70, "rows": []})
-        with self.assertRaisesRegex(Failure, "観測接続"):
+        obs.sync, obs.markers = True, []
+        obs.child.stdin.write.side_effect = len
+        with patch("t08c_live.read_reply", return_value={"ok": True, "spid": 70, "rows": []}), self.assertRaisesRegex(Failure, "観測接続"):
             obs.rows("rows")
+        self.assertFalse(obs.sync)
 
     def test_cleanup_is_independent(self):
         record = dict(reason="試験監視期限", observer_events=[{"command": "create", "ok": True}],

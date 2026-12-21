@@ -10,37 +10,46 @@ import (
 	"errors"
 	mssql "github.com/microsoft/go-mssqldb"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
-type mockConn struct {
-	originalID  driver.Value
-	mode        string
-	id          driver.Value
-	sqls, drops int
-	faults      map[string]error
-	values      map[string][]driver.Value
-	calls       []string
-}
-type connector struct{ *mockConn }
+type sqlCounts struct{ Begin, Query, Exec, Drop, Commit, Rollback int }
 
-func (c connector) Connect(context.Context) (driver.Conn, error) { return c.mockConn, nil }
+type mockConn struct {
+	counts     sqlCounts
+	closed     int
+	originalID driver.Value
+	mode       string
+	id         driver.Value
+	sqls       int
+	faults     map[string]error
+	values     map[string][]driver.Value
+	calls      []string
+}
+type connector struct{ conn *mockConn }
+
+func (c connector) Connect(context.Context) (driver.Conn, error) { return c.conn, nil }
 func (connector) Driver() driver.Driver                          { return nil }
-func (c *mockConn) Close() error                                 { return nil }
+func (c *mockConn) Close() error                                 { c.closed++; return nil }
 func (c *mockConn) Prepare(string) (driver.Stmt, error)          { return nil, mismatch }
 func (c *mockConn) hit(stage string) error {
 	c.calls = append(c.calls, stage)
 	return c.faults[stage]
 }
 func (c *mockConn) Begin() (driver.Tx, error) {
+	c.counts.Begin++
 	c.sqls++
 	c.originalID = c.id
 	return c, c.hit("begin")
 }
 func (c *mockConn) Commit() error {
+	c.counts.Commit++
 	if err := c.hit("commit"); err != nil {
 		return err
 	}
@@ -50,6 +59,7 @@ func (c *mockConn) Commit() error {
 	return nil
 }
 func (c *mockConn) Rollback() error {
+	c.counts.Rollback++
 	if err := c.hit("rollback"); err != nil {
 		return err
 	}
@@ -76,6 +86,7 @@ func (r *resultRow) Next(dst []driver.Value) error {
 	return nil
 }
 func (c *mockConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.counts.Query++
 	c.sqls++
 	switch {
 	case q == lookup:
@@ -111,6 +122,7 @@ func (c *mockConn) QueryContext(_ context.Context, q string, _ []driver.NamedVal
 	return nil, mismatch
 }
 func (c *mockConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	c.counts.Exec++
 	c.sqls++
 	if strings.HasPrefix(q, "CREATE TABLE ") {
 		if err := c.hit("create"); err != nil {
@@ -128,7 +140,7 @@ func (c *mockConn) ExecContext(_ context.Context, q string, _ []driver.NamedValu
 	if !strings.HasPrefix(q, "DROP TABLE ") {
 		return nil, mismatch
 	}
-	c.drops++
+	c.counts.Drop++
 	if c.mode == "rollback" {
 		return nil, mismatch
 	}
@@ -162,7 +174,7 @@ func TestT08CObserver(t *testing.T) {
 			if ok := o.cleanup(ctx); ok != (mode == "ok") {
 				t.Fatal("後始末判定")
 			}
-			if (mode == "owner" && f.drops != 0) || (mode == "ok" && (f.drops != 1 || o.table != "dropped_absent")) {
+			if (mode == "owner" && f.counts.Drop != 0) || (mode == "ok" && (f.counts.Drop != 1 || o.table != "dropped_absent")) {
 				t.Fatal("所有・削除確認")
 			}
 			if mode == "rollback" || mode == "commit" || mode == "state" {
@@ -225,7 +237,7 @@ func TestT08CObserverLifecycle(t *testing.T) {
 			t.Fatal("観測行")
 		}
 	}
-	if !o.cleanup(ctx) || o.table != "dropped_absent" || f.drops != 1 {
+	if !o.cleanup(ctx) || o.table != "dropped_absent" || f.counts.Drop != 1 {
 		t.Fatal("所有表回収")
 	}
 }
@@ -249,7 +261,7 @@ func TestT08CCreationUnconfirmed(t *testing.T) {
 			o := observer{c: conn, spid: 59, authorized: true, name: "##fixture", table: "not_created"}
 			_, err = o.command(ctx, "create")
 			n := f.sqls
-			if err == nil || o.table != "creation_unconfirmed" || !o.unsafe || o.id != 0 || o.cleanup(ctx) || f.sqls != n || f.drops != 0 {
+			if err == nil || o.table != "creation_unconfirmed" || !o.unsafe || o.id != 0 || o.cleanup(ctx) || f.sqls != n || f.counts.Drop != 0 {
 				t.Fatal("初回失敗と同じ未確認状態を保持できない")
 			}
 		})
@@ -341,10 +353,10 @@ func TestT08CDiagnosticWire(t *testing.T) {
 				t.Fatalf("観測段階 %v", failures)
 			}
 			if made.OK {
-				if made.ObjectID != 77 || strings.Join(stages, " ") != "begin before_lookup absent create_table after_lookup id_valid seed commit commit_state register" || f.drops != 1 {
+				if made.ObjectID != 77 || strings.Join(stages, " ") != "begin before_lookup absent create_table after_lookup id_valid seed commit commit_state register" || f.counts.Drop != 1 {
 					t.Fatal("正常な所有と解放")
 				}
-			} else if made.ObjectID != 0 || f.drops != 0 {
+			} else if made.ObjectID != 0 || f.counts.Drop != 0 {
 				t.Fatal("所有未確認")
 			}
 			if slices.Contains(stages, "commit") && slices.Contains(stages, "rollback") {
@@ -386,4 +398,132 @@ func TestT08CDiagnosticWire(t *testing.T) {
 		}
 	})
 
+}
+
+// 指定した応答の書出しを境界に、以降にドライバが受けた呼出しだけを数える。
+type boundaryWriter struct {
+	conn *mockConn
+	io.Writer
+	at, replies     int
+	fail, wrongSPID bool
+}
+
+func (w *boundaryWriter) Write(p []byte) (int, error) {
+	w.replies++
+	if w.replies == w.at {
+		w.conn.counts = sqlCounts{}
+		if w.fail {
+			return 0, io.ErrClosedPipe
+		}
+		if w.wrongSPID {
+			var frame reply
+			if err := json.Unmarshal(p, &frame); err != nil {
+				return 0, err
+			}
+			frame["spid"] = 70
+			if err := json.NewEncoder(w.Writer).Encode(frame); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+	}
+	return w.Writer.Write(p)
+}
+
+func TestT08CCleanupBoundary(t *testing.T) {
+	const cleanup = "cleanup\n"
+	dropped := sqlCounts{Begin: 1, Query: 5, Exec: 1, Drop: 1, Commit: 1}
+	absent := sqlCounts{Query: 2}
+	for _, tc := range []struct {
+		name, tail          string
+		faults              map[string]error
+		checkpoint          int
+		failOutput, success bool
+		expected            sqlCounts
+	}{
+		{"所有後EOF", "", nil, 4, false, false, sqlCounts{}},
+		{"作表応答出力失敗", cleanup, nil, 4, true, false, sqlCounts{}},
+		{"観測応答出力失敗", "rows\n" + cleanup, nil, 5, true, false, sqlCounts{}},
+		{"Rollback確認後EOF", "", map[string]error{"seed": mismatch}, 4, false, false, sqlCounts{}},
+		{"所有後明示cleanup", cleanup, nil, 4, false, true, dropped},
+		{"Rollback確認後明示cleanup", cleanup, map[string]error{"seed": mismatch}, 4, false, true, absent},
+		{"Commit不明", cleanup, map[string]error{"commit": mismatch}, 4, false, false, sqlCounts{}},
+		{"Rollback失敗", cleanup, map[string]error{"seed": mismatch, "rollback": mismatch}, 4, false, false, sqlCounts{}},
+		{"Tx状態不一致", cleanup, nil, 4, false, false, sqlCounts{}},
+		{"cleanup行の途中EOF", "cleanup", nil, 4, false, false, sqlCounts{}},
+		{"入力異常後のcleanup", "invalid\n" + cleanup, nil, 4, false, false, sqlCounts{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &mockConn{faults: tc.faults}
+			if tc.name == "Tx状態不一致" {
+				f.values = map[string][]driver.Value{"state": {int64(59), int64(1), int64(0)}}
+			}
+			db := sql.OpenDB(connector{f})
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			writer := &boundaryWriter{conn: f, Writer: &output, at: tc.checkpoint, fail: tc.failOutput}
+			ok := serve(db, conn, "##fixture", strings.NewReader("identity\nauthorize 70\ncreate\n"+tc.tail), writer)
+			t.Logf("応答境界後 %+v、成功=%t、専有接続使用=%d、物理接続閉鎖=%d", f.counts, ok, db.Stats().InUse, f.closed)
+			if writer.replies < tc.checkpoint || ok != tc.success || f.counts != tc.expected ||
+				db.Stats().OpenConnections != 0 || f.closed != 1 {
+				t.Fatal("SQLまたは接続解放の実測不一致")
+			}
+			// 明示要求が成立したときだけ解放結果を応答する。
+			wantAck := tc.tail == cleanup && !tc.failOutput
+			if bytes.Contains(output.Bytes(), []byte(`"pool_closed"`)) != wantAck {
+				t.Fatal("後始末応答の有無")
+			}
+		})
+	}
+}
+
+// 実際のPython親とGo観測器をパイプで結び、観測SPIDを変えた後のSQLを測る。
+func TestT08CParentBoundary(t *testing.T) {
+	if path := os.Getenv("T08C_MOCK_COUNTS"); path != "" {
+		f := &mockConn{}
+		db := sql.OpenDB(connector{f})
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			os.Exit(2)
+		}
+		writer := &boundaryWriter{conn: f, Writer: os.Stdout, at: 5, wrongSPID: true}
+		ok := serve(db, conn, "##fixture", os.Stdin, writer)
+		if writer.replies < 5 || db.Stats().OpenConnections != 0 || f.closed != 1 {
+			os.Exit(2)
+		}
+		raw, err := json.Marshal(f.counts)
+		if err != nil || os.WriteFile(path, raw, 0600) != nil {
+			os.Exit(2)
+		}
+		if ok {
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil || exec.Command(python, "-EsB", "-c", "import cryptography").Run() != nil {
+		t.Skip("親実行器のPython依存がない環境")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "counts.json")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-EsB", "-c", "import sys; from test_observation import run_go_peer; run_go_peer(*sys.argv[1:])", exe, path)
+	cmd.Dir = ".."
+	out, runErr := cmd.CombinedOutput()
+	var counts sqlCounts
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, &counts) != nil {
+		t.Fatalf("観測器の計測結果欠落 %s", out)
+	}
+	t.Logf("異常応答後 %+v", counts)
+	if runErr != nil || counts != (sqlCounts{}) {
+		t.Fatalf("親の判定または子のSQL実測不一致 %s", out)
+	}
 }

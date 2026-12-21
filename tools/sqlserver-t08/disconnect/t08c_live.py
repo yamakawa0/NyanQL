@@ -38,6 +38,13 @@ class Observer(BaseObserver):
         else:
             fields = {"startup": {"ready"}, "identity": {"spid", "match"}, "authorize": set()}
             require(data.keys() == (fields.get(cmd, {"rows", "spid"}) if ok else set()), "観測器固定項目")
+            if ok and cmd in ("rows", "pending", "visible"):
+                spid, rows = data["spid"], data["rows"]
+                require(type(spid) is int and 1 <= spid <= 32767 and spid == self.report["observer_session"],
+                        "観測接続の相違")
+                require(type(rows) is list and len(rows) <= 7 and all(
+                    type(row) is list and len(row) == 3 and all(type(n) is int for n in row) for row in rows
+                ), "観測行の形式")
         event["response_valid"] = True
         self.sync = True
         if not ok:
@@ -46,9 +53,7 @@ class Observer(BaseObserver):
         return data
 
     def rows(self, mode):
-        data = self.request(mode)
-        require(type(data["spid"]) is int and data["spid"] == self.report["observer_session"], "観測接続の相違")
-        return data["rows"]
+        return self.request(mode)["rows"]
 
 
 def build(work):

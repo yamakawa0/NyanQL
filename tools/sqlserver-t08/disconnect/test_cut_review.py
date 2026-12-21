@@ -182,7 +182,7 @@ def exercise(case, fault=None, change=None, *, visible_rows=FIRST, late=False):
         return reason, report, calls
 
 
-def diagnostic_run(error, *, unsafe=None, cleanup_error=False, observer_factory=None):
+def diagnostic_run(error, *, unsafe=None, cleanup_error=False, observer_factory=None, drive_case=None):
     """模擬子を実際に終了・回収し、診断開始時のFDと呼出順を調べる。"""
     events = []
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -249,7 +249,7 @@ def diagnostic_run(error, *, unsafe=None, cleanup_error=False, observer_factory=
                 (live.ssl, "SSLContext", Mock()), (live.sys.stdin, "isatty", lambda:True),
                 (live.sys.stderr, "isatty", lambda:True), (b, "read_password", lambda:"synthetic-only"),
                 (live, "Relay", make_relay), (live, "Observer", observer_factory or (lambda *_:obs)), (live.ab, "handshake", handshake),
-                (live, "drive", stop), (live, "product", product)):
+                (live, "drive", drive_case or stop), (live, "product", product)):
             stack.enter_context(patch.object(obj, name, replacement))
         stack.enter_context(patch("builtins.print"))
         code = live.run("a" * 40)
