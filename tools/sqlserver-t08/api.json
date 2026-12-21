@@ -1,0 +1,7 @@
+{
+  "lookup": {"sql": ["lookup.sql"]},
+  "pair": {"sql": ["gate.sql", "first.sql", "second.sql"]},
+  "read_case": {"script": "read.js"},
+  "write_case": {"script": "write.js"},
+  "t08": {"type": "mcp", "transport": "stdio", "tools": ["read_case", "write_case"]}
+}
