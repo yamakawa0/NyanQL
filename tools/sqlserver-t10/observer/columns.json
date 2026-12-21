@@ -1,0 +1,22 @@
+{
+  "vc": "VARCHAR(80)",
+  "nv": "NVARCHAR(80)",
+  "ch": "CHAR(5)",
+  "nc": "NCHAR(4)",
+  "vm": "VARCHAR(MAX)",
+  "nm": "NVARCHAR(MAX)",
+  "n": "INT",
+  "b": "BIT",
+  "d": "DATE",
+  "t0": "TIME(0)",
+  "t3": "TIME(3)",
+  "t7": "TIME(7)",
+  "sd": "SMALLDATETIME",
+  "dt": "DATETIME",
+  "d0": "DATETIME2(0)",
+  "d3": "DATETIME2(3)",
+  "d7": "DATETIME2(7)",
+  "z0": "DATETIMEOFFSET(0)",
+  "z3": "DATETIMEOFFSET(3)",
+  "z7": "DATETIMEOFFSET(7)"
+}

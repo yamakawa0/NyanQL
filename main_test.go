@@ -36,6 +36,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	t10obs "NyanQL/tools/sqlserver-t10/observer"
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
@@ -22120,5 +22122,322 @@ preciseOperation(%q,"save",{case_key:nyanAllParams.case_key,id:nyanAllParams.id,
 				}
 			})
 		}
+	}
+}
+
+// T10ではSQL Serverの型付き列をそのまま製品に渡す。DBの丸め後の入力を
+// ドライバで固定し、公開JSONとして期待する桁数・型を7経路で照合する。
+type t10Case struct {
+	ID, Column      string
+	Input, Expected any
+}
+
+func t10Spec(t *testing.T) ([]t10Case, map[string]string) {
+	t.Helper()
+	read := func(name string, value any) {
+		raw, err := os.ReadFile(filepath.Join("tools/sqlserver-t10", name))
+		if err != nil || json.Unmarshal(raw, value) != nil {
+			t.Fatal("T10固定資材", name)
+		}
+	}
+	var cases []t10Case
+	var columns map[string]string
+	read("cases.json", &cases)
+	read("observer/columns.json", &columns)
+	if len(cases) != 43 || len(columns) != 20 {
+		t.Fatal("T10ケース・列数")
+	}
+	// 先頭・中央・末尾のマーカー位置は文字単位で組み立てる。
+	expand := func(value any) any {
+		pattern, ok := value.(map[string]any)
+		if !ok {
+			return value
+		}
+		n := int(pattern["length"].(float64))
+		marks := []rune(pattern["marks"].(string))
+		chars := []rune(strings.Repeat(string(marks[1]), n))
+		chars[0], chars[n/2], chars[n-1] = marks[0], marks[2], marks[3]
+		return string(chars)
+	}
+	for i := range cases {
+		cases[i].Input = expand(cases[i].Input)
+		cases[i].Expected = expand(cases[i].Expected)
+	}
+	return cases, columns
+}
+
+func t10DriverValue(t *testing.T, decl string, v any) (r06Meta, driver.Value) {
+	t.Helper()
+	typ, params, _ := strings.Cut(decl, "(")
+	m := r06Meta{name: typ}
+	layout := ""
+	switch typ {
+	case "DATE":
+		layout = "2006-01-02"
+	case "TIME":
+		layout = "15:04:05"
+	case "SMALLDATETIME", "DATETIME", "DATETIME2":
+		layout = "2006-01-02T15:04:05"
+	case "DATETIMEOFFSET":
+		layout = time.RFC3339Nano
+	}
+	if typ == "TIME" || typ == "DATETIME2" || typ == "DATETIMEOFFSET" {
+		scale, err := strconv.Atoi(strings.TrimSuffix(params, ")"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.s, m.ok = int64(scale), true
+	}
+	if v == nil {
+		return m, nil
+	}
+	if layout != "" {
+		clock, err := time.Parse(layout, v.(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, clock
+	}
+	if typ == "INT" {
+		return m, int64(v.(float64))
+	}
+	return m, v
+}
+
+func TestT10TypedRoutes(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	cases, cols := t10Spec(t)
+	file := filepath.Join(t.TempDir(), "read.sql")
+	c.columns = []string{"case_key", "cell"}
+	for i, tc := range cases {
+		meta, value := t10DriverValue(t, cols[tc.Column], tc.Expected)
+		c.meta = []r06Meta{{name: "INT"}, meta}
+		key := int64(i + 101)
+		c.row = []driver.Value{key, value}
+		writeTestFile(t, file, "SELECT case_key, ["+tc.Column+"] AS cell FROM t")
+		for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanCallMe", "nyanRunSQL", "MCP-HTTP", "MCP-stdio"} {
+			t.Run(tc.ID+"/"+route, func(t *testing.T) {
+				before, exec := c.calls, c.execCalls
+				got, err := r05Route(t, route, []string{file})
+				want := []any{map[string]any{"case_key": float64(key), "cell": tc.Expected}}
+				if err != nil || !reflect.DeepEqual(got, want) || c.calls-before != 1 || c.execCalls != exec {
+					t.Fatal("型・桁・対象Query/Execの不一致", err)
+				}
+			})
+		}
+	}
+}
+
+func TestT10Bindings(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	cases, cols := t10Spec(t)
+	dir := t.TempDir()
+	read := func(name string) string {
+		raw, err := os.ReadFile(filepath.Join("tools/sqlserver-t10", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	routeJS := read("route.js")
+	defs := map[string]APIConfig{}
+	for col, typ := range cols {
+		for _, op := range []string{"save", "read"} {
+			path := filepath.Join(dir, op+"_"+col+".sql")
+			sqlText := strings.NewReplacer("T10_TABLE", "##nyanql_t10_fixture", "T10_OWNER", "51", "T10_COLUMN", col, "T10_TYPE", typ).Replace(read(op + ".sql"))
+			writeTestFile(t, path, sqlText)
+			defs[op+"_"+col] = APIConfig{SQL: []string{path}}
+		}
+	}
+	snapshot := newAPIConfigSnapshot(defs, filepath.Join(dir, "api.json"), [32]byte{})
+	for i, tc := range cases {
+		key := int64(101 + i)
+		kind := "string"
+		if tc.Column == "b" {
+			kind = "boolean"
+		} else if tc.Column == "n" {
+			kind = "number"
+		}
+		payload, err := json.Marshal(tc.Input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := map[string]any{"case_key": key, "column": tc.Column, "payload": string(payload)}
+		wantArg := tc.Input
+		if n, ok := wantArg.(float64); ok {
+			wantArg = int64(n)
+		}
+		for _, route := range []string{"a", "b"} {
+			for _, op := range []string{"save", "read"} {
+				t.Run(tc.ID+"/"+route+"/"+op, func(t *testing.T) {
+					src := routeJS + fmt.Sprintf("\nrunCase(%q,%q,nyanAllParams,{%q:%q});", route, op, tc.Column, kind)
+					js := filepath.Join(dir, "route.js")
+					writeTestFile(t, js, src)
+					before, exec := c.calls, c.execCalls
+					c.t09Exec = func(q string, args []driver.NamedValue) driver.Result {
+						want := "INSERT INTO [##nyanql_t10_fixture] (case_key, [" + tc.Column + "]) SELECT @p1, CAST(@p2 AS " + cols[tc.Column] + ") WHERE OBJECT_ID(N'tempdb..##nyanql_t10_fixture', N'U') = 51;"
+						if strings.Join(strings.Fields(q), " ") != want || !reflect.DeepEqual(args, []driver.NamedValue{{Ordinal: 1, Value: key}, {Ordinal: 2, Value: wantArg}}) {
+							t.Fatal("保存SQL・別引数の不一致")
+						}
+						return driver.RowsAffected(1)
+					}
+					meta, value := t10DriverValue(t, cols[tc.Column], tc.Expected)
+					c.columns = []string{"case_key", "cell"}
+					c.meta = []r06Meta{{name: "INT"}, meta}
+					c.row = []driver.Value{key, value}
+					body, err := runScriptWithSnapshot(snapshot, []string{js}, params)
+					if err != nil {
+						t.Fatal("経路JS", err)
+					}
+					got := decodeTestJSONObject(t, []byte(body))
+					if op == "save" {
+						write := map[string]any{}
+						if route == "b" {
+							write["rowsAffected"] = float64(1)
+						}
+						if c.calls != before || c.execCalls != exec+1 || !reflect.DeepEqual(got, map[string]any{"write": write}) {
+							t.Fatal("保存応答・呼出し回数")
+						}
+					} else {
+						jsKind := kind
+						if tc.Expected == nil {
+							jsKind = "null"
+						}
+						wantSQL := "SELECT case_key, [" + tc.Column + "] AS cell FROM [##nyanql_t10_fixture] WHERE case_key = @p1 AND OBJECT_ID(N'tempdb..##nyanql_t10_fixture', N'U') = 51;"
+						want := map[string]any{"row": map[string]any{"case_key": float64(key), "cell": tc.Expected}, "js_type": jsKind}
+						if c.calls != before+1 || c.execCalls != exec || strings.Join(strings.Fields(c.query), " ") != wantSQL || !reflect.DeepEqual(c.args, []driver.NamedValue{{Ordinal: 1, Value: key}}) || !reflect.DeepEqual(got, want) {
+							t.Fatal("型付き再取得SQL・別引数・応答")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// 実観測器を標準入出力から駆動する。SQL Serverの代わりに固定RowsとTxを供給する。
+const t10ObserverToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const t10ObserverTable = "##nyanql_t10_" + t10ObserverToken
+
+type t10ObserverDriver struct {
+	rows                                    [][]driver.Value
+	names                                   []string
+	owner                                   driver.Value
+	begins, drops, commits, queries, closes int
+	stateFault, ownerFault                  bool
+}
+
+type t10Connector struct{ p *t10ObserverDriver }
+
+func (c t10Connector) Driver() driver.Driver                        { return nil }
+func (c t10Connector) Connect(context.Context) (driver.Conn, error) { return c.p, nil }
+func (p *t10ObserverDriver) Close() error                           { p.closes++; return nil }
+func (p *t10ObserverDriver) Prepare(string) (driver.Stmt, error)    { return nil, errors.New("未使用") }
+func (p *t10ObserverDriver) Begin() (driver.Tx, error)              { p.begins++; return p, nil }
+func (p *t10ObserverDriver) Commit() error                          { p.commits++; return nil }
+func (p *t10ObserverDriver) Rollback() error                        { return nil }
+func (p *t10ObserverDriver) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	switch {
+	case strings.HasPrefix(q, "SET IMPLICIT_TRANSACTIONS OFF;"):
+	case strings.HasPrefix(q, "CREATE TABLE ["+t10ObserverTable+"]"):
+		p.owner = int64(51)
+	case q == "DROP TABLE ["+t10ObserverTable+"]":
+		p.drops++
+		p.owner = nil
+	default:
+		return nil, errors.New("未定義のExec")
+	}
+	return driver.RowsAffected(0), nil
+}
+func (p *t10ObserverDriver) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	p.queries++
+	var row []driver.Value
+	switch {
+	case strings.Contains(q, "ORIGINAL_LOGIN()"):
+		row = []driver.Value{"nyanql_sqlserver_test", "nyanql_probe_login", int64(61), "17.0.5065.9", "Standard Developer Edition (64-bit)", int64(170)}
+	case q == "SELECT CAST(@@SPID AS int)":
+		row = []driver.Value{int64(61)}
+	case q == "SELECT @@TRANCOUNT, XACT_STATE()":
+		row = []driver.Value{int64(0), int64(0)}
+		if p.stateFault && p.commits == 1 {
+			row[0] = int64(1)
+		}
+	case strings.HasPrefix(q, "SELECT OBJECT_ID("):
+		row = []driver.Value{p.owner}
+		if p.ownerFault && p.begins == 2 {
+			row[0] = int64(52)
+		}
+	case strings.Contains(q, "TABLOCKX,HOLDLOCK"):
+		row = []driver.Value{int64(1)}
+	case strings.HasPrefix(q, "SELECT TOP (101) case_key,"):
+		want := "SELECT TOP (101) case_key,[" + strings.Join(p.names[1:], "],[") + "] FROM [" + t10ObserverTable + "] WITH (READCOMMITTEDLOCK) WHERE OBJECT_ID(N'tempdb..'+@p1,N'U')=@p2 ORDER BY case_key"
+		if q != want {
+			return nil, errors.New("独立観測のSQL")
+		}
+		return &r06Rows{&r06Connector{columns: p.names}, p.rows}, nil
+	default:
+		return nil, errors.New("未定義のQuery")
+	}
+	return &r06Rows{&r06Connector{columns: make([]string, len(row))}, [][]driver.Value{row}}, nil
+}
+func TestT10Observer(t *testing.T) {
+	cases, cols := t10Spec(t)
+	var names []string
+	for col := range cols {
+		names = append(names, col)
+	}
+	sort.Strings(names)
+	names = append([]string{"case_key"}, names...)
+	var rows [][]driver.Value
+	for i, tc := range cases {
+		r := make([]driver.Value, len(names))
+		r[0] = int64(101 + i)
+		for j, col := range names {
+			if tc.Column == col {
+				_, r[j] = t10DriverValue(t, cols[col], tc.Expected)
+			}
+		}
+		rows = append(rows, r)
+	}
+	for _, tc := range []struct {
+		name, tail    string
+		success       bool
+		begins, drops int
+	}{
+		{"正常", "rows\ncleanup\n", true, 2, 1},
+		{"未完了cleanup", "cleanup", false, 1, 0},
+		{"CRだけ", "cleanup\r", false, 1, 0},
+		{"EOF", "", false, 1, 0},
+		{"未完了rows", "rows", false, 1, 0},
+		{"長すぎる要求", strings.Repeat("x", 128) + "\ncleanup\n", false, 1, 0},
+		{"所有不一致", "cleanup\n", false, 2, 0},
+		{"Tx安全未確認", "cleanup\n", false, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &t10ObserverDriver{names: names, rows: rows, stateFault: tc.name == "Tx安全未確認", ownerFault: tc.name == "所有不一致"}
+			db := sql.OpenDB(t10Connector{p})
+			var buf bytes.Buffer
+			ok := t10obs.RunSession(db, t10ObserverToken, strings.NewReader("identity\nauthorize 62\ncreate\n"+tc.tail), &buf)
+			if ok != tc.success || p.begins != tc.begins || p.drops != tc.drops || p.closes != 1 || db.Stats().OpenConnections != 0 {
+				t.Fatalf("後始末: 成功=%t Begin=%d DROP=%d Close=%d Query=%d", ok, p.begins, p.drops, p.closes, p.queries)
+			}
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if tc.success {
+				if len(lines) != 6 {
+					t.Fatal("観測応答数")
+				}
+				got := decodeTestJSONObject(t, []byte(lines[4]))
+				want := map[string]any{"ok": true, "spid": float64(61), "count": float64(43), "digest": "5e93619a56537006912babafd717575e1fbac8e8ce0b53728ae604880958dc27"}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("43行の順序・型付きダイジェスト")
+				}
+				cleanup := decodeTestJSONObject(t, []byte(lines[5]))
+				if cleanup["ok"] != true || cleanup["absent"] != true || cleanup["pool_closed"] != true || cleanup["connection_released"] != true {
+					t.Fatal("明示cleanup証跡")
+				}
+			} else if tc.begins == 1 && !p.stateFault && (len(lines) != 4 || p.queries != 7 || p.commits != 1) {
+				t.Fatal("未完了要求後にSQLまたは応答が増加")
+			}
+		})
 	}
 }
