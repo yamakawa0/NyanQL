@@ -16,17 +16,33 @@ import time
 from pathlib import Path
 
 from cases import HERE, cases, check_vector, json_size
+from diagnostics import describe_body
 
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "sqlserver-t10"))
 from t10data import a, b, require, t05, t09
-from t10stdio import Session
+from t10stdio import Session as BaseSession
 
 LIMITS = {"control": (4, 2048), "boundary": (3, 1024)}
 PRIOR = {
     "t09": ("de52f687e5fd0c18f6a33af3c7131239b1215e25", "05cb781e266cd3c576ae570ec76d5404729b68fd04272302044fb5d213ed3e2d"),
     "t10": ("83c3dfb32f32026139dc0c1a6b364da188ff8a0f", "9e4343da59d4a99df99827251e3e8f7e6c19fdd26a82df9fe4e21be18025132d"),
 }
+
+
+class Session(BaseSession):
+    """T10の送受信境界で、原因ログの親による受信順を検査する。"""
+
+    def send(self, message, deadline):
+        # 前の要求に帰属させられない親バッファのログを次の要求へ持ち越さない。
+        require(not any(e["msg"] == "script_console" for e in self.events), "原因ログの先行受信")
+        super().send(message, deadline)
+
+    def log_bytes(self, chunk):
+        start = len(self.events)
+        super().log_bytes(chunk)  # 秘密情報・JSON・ログ水準の検査を先に行う。
+        if self.mutation_row is None or self.mutation_row["send_state"] != "送信済み":
+            require(not any(e["msg"] == "script_console" for e in self.events[start:]), "原因ログの先行受信")
 
 
 def verify():
@@ -106,23 +122,59 @@ def fixtures(work, live, suite):
 
 
 def check_response(reply, log, case, route, reject, markers, row):
+    # エラーブロックは平文を取り得る。原文・各フィールド・埋込みJSONの秘密情報を検査し、
+    # 期待拒否の判定は検査用コピーを使わず、受信した外形と固定値を直接比較する。
+    a.inspect_private(json.dumps(reply, ensure_ascii=False), markers)
+    blocks = reply.get("content") if isinstance(reply, dict) else None
+    plain_error = False
+    if isinstance(blocks, list):
+        checked = []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text" and (
+                    reply.get("isError") is True or block.get("text") == "Tool execution failed"):
+                plain_error |= block.get("text") == "Tool execution failed"
+                checked.append({k: v for k, v in block.items() if k != "type"})
+            else:
+                checked.append(block)
+        a.inspect_json(dict(reply, content=checked), markers)
+    else:
+        a.inspect_json(reply, markers)
     messages = [e.get("message") for e in log if e.get("msg") == "script_console"]
-    if reply.get("isError") is True and reply == t05.ERROR:
-        a.inspect_private(json.dumps(reply), markers)
+    if plain_error and reply.get("isError") is True and reply == t05.ERROR:
+        row.update(response_class="固定MCP共通エラー", partial_response=False)
         require(reject, "想定外のMCP共通エラー")
-        require(messages == [f"t11-{route}-q_{case.id.lower()}-{reject}"], "上限拒否原因未確認")
-        row.update(expected_rejection=reject, cause_match=True, partial_response=False)
+        row["cause_match"] = messages == [f"t11-{route}-q_{case.id.lower()}-{reject}"]
+        require(row["cause_match"], "上限拒否原因未確認")
+        row["expected_rejection"] = reject
         return
-    a.inspect_json(reply, markers)
-    body = t05.output.tool_body(reply)
-    rows = body.get("result" if route == "a" else "value")
+    if plain_error or isinstance(reply, dict) and reply.get("isError") is True:
+        if plain_error and "structuredContent" in reply:
+            describe_body(reply["structuredContent"], route, case.rows, row)
+            reason = "固定エラーへの構造化データ混入"
+        elif plain_error and (set(reply) - {"content", "isError"} or any(
+                isinstance(block, dict) and set(block) - {"type", "text"} for block in blocks)):
+            reason = "固定エラーへの余分な項目"
+        else:
+            reason = "不正なMCPエラー形式"
+        row["response_class"] = reason
+        raise a.Failure(reason)
+    if not isinstance(reply, dict) or not isinstance(reply.get("structuredContent"), dict):
+        row["response_class"] = "不正なMCP応答形式"
+        raise a.Failure(row["response_class"])
+    try:
+        body = t05.output.tool_body(reply)
+    except a.Failure as exc:
+        reason = "MCP両表現の不一致" if str(exc) == "tool representations" else "不正なMCP応答形式"
+        row["response_class"] = reason
+        raise a.Failure(reason) from None
     row["representations_match"] = True
+    if reject:
+        row["response_class"] = "上限拒否時の成功応答"
+        kind = describe_body(body, route, case.rows, row)
+        raise a.Failure("上限拒否時の" + kind)
+    rows = body.get("result" if route == "a" else "value")
     if isinstance(rows, list):
-        # 成功外形が返った異常時にも、任意の値を保存せず件数と再構成サイズを残す。
         row.update(observed_rows=len(rows), response_json_bytes=json_size(rows))
-        if reject:
-            row["partial_response"] = 0 < len(rows) < len(case.rows)
-    require(not reject, "上限超過の拒否応答欠落")
     want = {"success": True, "status": 200, "result": case.rows} if route == "a" else {"value": case.rows}
     t05.same(body, want, "返却行・経路別の応答")
     require(not messages, "想定外のJS進捗")
@@ -179,6 +231,8 @@ def drive(session, suite, name, report, markers):
                            request_id=number, expected_rows=len(c.rows), expected_bytes=json_size(c.rows),
                            recovery_after=recover, send_state="未送信", response_received=False,
                            status="FAIL", privacy="未確認", started=a.now())
+                if reason:
+                    row.update(partial_response=None, response_class="判定不能")
                 report["runs"].append(row)
                 msg = b.request("tools/call", number, name="route_" + route, arguments={"case_id": c.id})
                 session.mutation_row = row
@@ -189,6 +243,8 @@ def drive(session, suite, name, report, markers):
                     row.update(status="期待拒否" if reason else "PASS", privacy="PASS")
                 except (Exception, KeyboardInterrupt) as exc:
                     row["first_failure"] = t05.failure(exc)
+                    if row["first_failure"] == "invalid JSON":
+                        row["response_class"] = "JSON解析失敗"
                     if row["first_failure"] == "privacy":
                         row["privacy"] = "FAIL"
                     raise
