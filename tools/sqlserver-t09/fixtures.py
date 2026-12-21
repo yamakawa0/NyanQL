@@ -52,7 +52,7 @@ def write_queries(work, token, live, owner=None):
             (work / (op + ".sql")).write_text(source.replace("T09_TABLE", name).replace("T09_OWNER", str(owner) if owner is not None else "NULL"))
     else:
         (work / "save.sql").write_text(f"INSERT INTO [{name}] (case_key,precise_id,amount) SELECT /*case_key*/0,id,amount FROM ({LOCAL_SELECT});")
-        (work / "read.sql").write_text(f"SELECT precise_id AS id,amount FROM [{name}] WHERE case_key=/*case_key*/0;")
+        (work / "read.sql").write_text(f"SELECT case_key, precise_id AS id,amount FROM [{name}] WHERE case_key=/*case_key*/0;")
 
 
 def fixtures(work, token, live):

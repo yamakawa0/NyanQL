@@ -35,7 +35,7 @@ def check_schema(reply, names):
             require(type(props[key]) is dict and props[key].get("type") == ("string" if type(default) is str else "integer"), "入力スキーマの型")
 
 
-def check_reply(result, route, operation, case, markers):
+def check_reply(result, route, operation, case, key, markers):
     invalid = "stored_id" not in case
     if invalid:
         schema = any(type(case[k]) is not str for k in ("id", "amount"))
@@ -57,7 +57,14 @@ def check_reply(result, route, operation, case, markers):
     if operation == "save":
         expected = {"write": {} if route == "a" else {"rowsAffected": 1}}
     else:
-        expected = {"js_strings": True, "rows": [{"id": case["stored_id"], "amount": case["stored_amount"]}]}
+        expected_row = {"id": case["stored_id"], "amount": case["stored_amount"]}
+        if operation == "read":
+            rows = body.get("rows")
+            require(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict, "再取得行の形式")
+            observed = rows[0].get("case_key")
+            require(type(observed) is int and observed == key, "再取得行のキー")
+            expected_row["case_key"] = key
+        expected = {"js_strings": True, "rows": [expected_row]}
     t05.same(body, expected, "精密値・応答")
 
 
@@ -106,7 +113,7 @@ def drive(session, obs, work, token, names, live, private, markers, report):
         try:
             result = session.request_limit(msg, markers, 30)
             row["response_received"] = True
-            check_reply(result, route, op, case, markers)
+            check_reply(result, route, op, case, key, markers)
             row["response_match"] = True
             session.logs(markers)
             if op == "save" and "stored_id" in case:
@@ -144,21 +151,30 @@ def drive(session, obs, work, token, names, live, private, markers, report):
 
 def git_check(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit), "受理コミット")
-    for args, want in [(["branch", "--show-current"], "feature/sqlserver"), (["rev-parse", "HEAD"], commit),
-                       (["rev-parse", "--abbrev-ref", "@{u}"], "origin/feature/sqlserver"),
-                       (["rev-parse", "@{u}"], commit), (["status", "--porcelain"], "")]:
-        actual = subprocess.check_output(["git", *args], cwd=ROOT, text=True, timeout=15)
-        require(actual.rstrip("\n") == want, "Git開始条件")
+    checks = [
+        ("ブランチ", ["rev-parse", "--abbrev-ref", "HEAD"], "feature/sqlserver"),
+        ("HEAD", ["rev-parse", "HEAD"], commit),
+        ("追跡先名", ["rev-parse", "--abbrev-ref", "@{u}"], "origin/feature/sqlserver"),
+        ("追跡先コミット", ["rev-parse", "@{u}"], commit),
+        ("作業ツリー", ["status", "--porcelain"], ""),
+    ]
+    for label, args, want in checks:
+        try:
+            actual = subprocess.check_output(["git", *args], cwd=ROOT, text=True,
+                                             stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            raise a.Failure("Git・" + label + "の取得失敗") from None
+        require(actual == (want + "\n" if want else ""), "Git・" + label + "の不一致")
 
 
-def execute(live, commit, dest):
+def execute(live, commit, dest, verified=None):
     report = dict(test="T09", mode="live" if live else "offline", reviewed=commit, product=a.PRODUCT, version=a.VERSION,
                   macos=platform.mac_ver()[0], arch=platform.machine(), started=a.now(), status="FAIL", phase="資材照合",
                   observer_events=[], runs=[], cleanup="未確認", privacy="未確認")
     work = secret = None
     cleaned = False
     try:
-        report.update(verify())
+        report.update(verify() if verified is None else verified)
         token = secrets.token_hex(16)
         with tempfile.TemporaryDirectory(prefix="nyanql-t09-") as tmp:
             work = Path(tmp)
@@ -245,14 +261,22 @@ def run(args):
         dest = Path(tempfile.mkdtemp(prefix="t09-offline-")) / "result.json"
         print("予行結果", dest, flush=True)
         return execute(False, None, dest)
-    require(len(args) == 2 and args[0] == "live", "実施モード")
+    require(len(args) == 2 and args[0] in ("preflight", "live"), "実施モード")
     git_check(args[1])
-    with (b.ROOT / ".t09.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if args[0] == "preflight":
+        verify()
         require(not any(b.ROOT.glob("t09-live-*")), "既存のT09実行記録")
+        return 0
+    with (b.ROOT / ".t09.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise a.Failure("T09の排他ロックを取得できません") from None
+        require(not any(b.ROOT.glob("t09-live-*")), "既存のT09実行記録")
+        verified = verify()
         dest = Path(tempfile.mkdtemp(prefix="t09-live-", dir=b.ROOT)) / "result.json"
         print("結果保存先", dest, flush=True)
-        return execute(True, args[1], dest)
+        return execute(True, args[1], dest, verified)
 
 
 if __name__ == "__main__":

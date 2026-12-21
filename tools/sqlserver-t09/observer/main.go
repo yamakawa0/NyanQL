@@ -168,14 +168,18 @@ func (o *observer) command(ctx context.Context, cmd string) (response, error) {
 
 func serve(o *observer, db *sql.DB, in io.Reader, out io.Writer) bool {
 	encoder := json.NewEncoder(out)
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 128), 128)
+	reader := bufio.NewReaderSize(in, 128)
 	if encoder.Encode(response{"ok": true, "ready": true}) != nil {
 		return false
 	}
 	failed := false
-	for scanner.Scan() {
-		cmd := scanner.Text()
+	for {
+		// LFを含めて最大128バイト。EOF・長さ超過・通信異常の断片は実行しない。
+		line, err := reader.ReadSlice('\n')
+		if err != nil {
+			return false
+		}
+		cmd := strings.TrimSuffix(string(line[:len(line)-1]), "\r")
 		if cmd == "cleanup" {
 			clean := !o.unsafe && !o.attempted
 			if !o.unsafe && o.owner != 0 {
@@ -204,8 +208,6 @@ func serve(o *observer, db *sql.DB, in io.Reader, out io.Writer) bool {
 			return false
 		}
 	}
-	// EOFや出力異常後にSQLを開始しない。専有接続・プールは呼出元が解放する。
-	return false
 }
 
 func run() bool {
@@ -222,7 +224,11 @@ func run() bool {
 	if err != nil {
 		return false
 	}
-	db := sql.OpenDB(driver)
+	return runSession(sql.OpenDB(driver), "##nyanql_t09_"+os.Args[1], os.Stdin, os.Stdout)
+}
+
+// 通信終了理由にかかわらず、観測器が確保した専有接続とプールを返却する。
+func runSession(db *sql.DB, name string, in io.Reader, out io.Writer) bool {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(0)
 	defer db.Close()
@@ -236,7 +242,7 @@ func run() bool {
 	if _, err = conn.ExecContext(ctx, "SET IMPLICIT_TRANSACTIONS OFF; SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return false
 	}
-	return serve(&observer{conn: conn, name: "##nyanql_t09_" + os.Args[1]}, db, os.Stdin, os.Stdout)
+	return serve(&observer{conn: conn, name: name}, db, in, out)
 }
 func main() {
 	if !run() {

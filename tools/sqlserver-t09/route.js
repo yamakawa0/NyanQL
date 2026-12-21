@@ -14,8 +14,12 @@ function preciseOperation(route, operation, params) {
     }
     if (operation === "save") return {write: result};
     if (!Array.isArray(result) || result.length !== 1 ||
+        result[0] === null || typeof result[0] !== "object" ||
         typeof result[0].id !== "string" || typeof result[0].amount !== "string") {
         throw new Error("精密数値のJS型");
+    }
+    if (operation === "read" && (Object.keys(result[0]).length !== 3 || !Number.isSafeInteger(result[0].case_key))) {
+        throw new Error("再取得行の列・キー型");
     }
     return {rows: result, js_strings: true};
 }

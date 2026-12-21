@@ -32,7 +32,7 @@ class Precision(unittest.TestCase):
                 (0, "amount", "99999999999999999999.999999999999999999"),
                 (6, "id", 1), (4, "amount", 0)]:
             c = CASES[case]
-            row = {"id": c["stored_id"], "amount": c["stored_amount"]}
+            row = {"case_key": 1, "id": c["stored_id"], "amount": c["stored_amount"]}
             body = {"js_strings": True, "rows": [row]}
             changed = copy.deepcopy(body)
             changed["rows"][0][field] = value
@@ -40,22 +40,22 @@ class Precision(unittest.TestCase):
                 with self.subTest(case=case, field=field), self.assertRaises(a.Failure):
                     frame = reply(text)
                     frame["structuredContent"] = structured
-                    t09.check_reply(frame, "a", "read", c, [])
+                    t09.check_reply(frame, "a", "read", c, 1, [])
             with self.assertRaises(a.Failure):
                 t09.compare_rows(Mock(rows=lambda: [[1, changed["rows"][0]["id"], changed["rows"][0]["amount"]]]),
                                  [[1, row["id"], row["amount"]]], {})
 
     def test_wrong_row_partial_and_error(self):
         c = CASES[6]
-        for body in [{"rows": [{"id": "0", "amount": CASES[4]["stored_amount"]}], "js_strings": True},
+        for body in [{"rows": [{"case_key": 1, "id": "0", "amount": CASES[4]["stored_amount"]}], "js_strings": True},
                      {"rows": [], "js_strings": True}, {"rows": [], "js_strings": False}]:
             with self.assertRaises(a.Failure):
-                t09.check_reply(reply(body), "b", "read", c, [])
+                t09.check_reply(reply(body), "b", "read", c, 1, [])
         for route in ("a", "b"):
             for frame in (reply({"write": {"rowsAffected": 1}}),
                           {**t09.t05.ERROR, "structuredContent": {"partial": True}}, t09.t05.ERROR):
                 with self.assertRaises(a.Failure):
-                    t09.check_reply(frame, route, "save", CASES[12], [])
+                    t09.check_reply(frame, route, "save", CASES[12], 1, [])
 
     def test_js_types_before_serialization(self):
         script = (HERE / "route.js").read_text() + """
@@ -64,7 +64,7 @@ class Precision(unittest.TestCase):
         const nyanRunSQL = () => rows;
         for (const route of ["a","b"]) {
           for (const [id,amount,ok] of [["1","1.200000000000000000",true],[1,"1.200000000000000000",false],["1",1,false]]) {
-            rows = [{id,amount}];
+            rows = [{case_key:1,id,amount}];
             let pass = false;
             try { pass = preciseOperation(route,"read",{case_key:1}).js_strings; } catch (error) {}
             if (pass !== ok) process.exit(1);
@@ -95,7 +95,7 @@ class Precision(unittest.TestCase):
 
     def test_git_preflight_fails_closed(self):
         commit = "1" * 40
-        replies = ["feature/sqlserver", commit, "origin/feature/sqlserver", commit, ""]
+        replies = ["feature/sqlserver\n", commit+"\n", "origin/feature/sqlserver\n", commit+"\n", ""]
         with patch("t09.subprocess.check_output", side_effect=replies):
             t09.git_check(commit)
         for i in range(5):
