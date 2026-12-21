@@ -1,0 +1,14 @@
+[
+  {"id":"A01","type":"VARBINARY(3)","input":"00FF80","stored":"00FF80","value":"AP+A"},
+  {"id":"A02","type":"BINARY(4)","input":"00FF","stored":"00FF0000","value":"AP8AAA=="},
+  {"id":"A03","type":"VARBINARY(1)","input":"80","stored":"80","value":"gA=="},
+  {"id":"A04","type":"VARBINARY(2)","input":"FF00","stored":"FF00","value":"/wA="},
+  {"id":"A05","type":"VARBINARY(3)","input":"8100FE","stored":"8100FE","value":"gQD+"},
+  {"id":"A06","type":"VARBINARY(MAX)","input":"","stored":"","value":""},
+  {"id":"A07","type":"VARBINARY(MAX)","input":null,"stored":null,"value":null},
+  {"id":"A08","type":"VARBINARY(MAX)","input":"7B2261223A317D","stored":"7B2261223A317D","value":"eyJhIjoxfQ=="},
+  {"id":"B01","type":"UNIQUEIDENTIFIER","input":"00112233-4455-6677-8899-AABBCCDDEEFF","stored":"33221100554477668899AABBCCDDEEFF","value":"00112233-4455-6677-8899-aabbccddeeff"},
+  {"id":"B02","type":"UNIQUEIDENTIFIER","input":"F0E1D2C3-B4A5-9687-7869-5A4B3C2D1E0F","stored":"C3D2E1F0A5B4879678695A4B3C2D1E0F","value":"f0e1d2c3-b4a5-9687-7869-5a4b3c2d1e0f"},
+  {"id":"B03","type":"UNIQUEIDENTIFIER","input":"00000000-0000-0000-0000-000000000000","stored":"00000000000000000000000000000000","value":"00000000-0000-0000-0000-000000000000"},
+  {"id":"B04","type":"UNIQUEIDENTIFIER","input":null,"stored":null,"value":null}
+]

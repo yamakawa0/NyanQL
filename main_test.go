@@ -22441,3 +22441,235 @@ func TestT10Observer(t *testing.T) {
 		})
 	}
 }
+
+// 固定ドライバが渡す型付き列を7経路に返し、対象Queryの実行・Rows解放とプール返却を計測する。
+func TestT11TypedRoutes(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	limits := config.SQLResultLimits
+	t.Cleanup(func() { config.SQLResultLimits = limits })
+	config.SQLResultLimits = SQLResultLimitsConfig{MaxRows: 3, MaxBytes: 1024}
+	var vectors []struct {
+		ID, Type      string
+		Stored, Value *string
+	}
+	raw, err := os.ReadFile("tools/sqlserver-t11/vectors.json")
+	if err != nil || json.Unmarshal(raw, &vectors) != nil || len(vectors) != 12 {
+		t.Fatal("T11固定ベクトル")
+	}
+	path := filepath.Join(t.TempDir(), "op.sql")
+	writeTestFile(t, path, "SELECT v FROM source")
+	for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanCallMe", "nyanRunSQL", "MCP-HTTP", "MCP-stdio"} {
+		t.Run(route, func(t *testing.T) {
+			check := func(name string, want []any, failure string) {
+				t.Helper()
+				before, execs, closed := c.calls, c.execCalls, c.closed
+				body, err := r05Route(t, route, []string{path})
+				if c.calls != before+1 || c.execCalls != execs || c.closed != closed+1 || db.Stats().InUse != 0 {
+					t.Fatalf("%s: 対象Query/Exec・Rows解放・プール返却", name)
+				}
+				if failure == "" {
+					if err != nil || !reflect.DeepEqual(body, want) {
+						t.Fatalf("%s: 正常応答の不一致 %v", name, err)
+					}
+					return
+				}
+				if err == nil || body != nil {
+					t.Fatalf("%s: 部分成功またはエラー欠落", name)
+				}
+				// 内部経路では元の固定原因も照合する。外部経路には各入口のエラー契約がある。
+				switch route {
+				case "内部API", "nyanCallMe", "nyanRunSQL":
+					if !strings.Contains(err.Error(), failure) {
+						t.Fatalf("%s: 原因の不一致 %v", name, err)
+					}
+				}
+			}
+			for _, v := range vectors {
+				typeName, _, _ := strings.Cut(v.Type, "(")
+				c.columns, c.meta = []string{"v"}, []r06Meta{{name: typeName}}
+				c.row, c.extra = []driver.Value{nil}, nil
+				var want any
+				if v.Stored != nil {
+					b, err := hex.DecodeString(*v.Stored)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.row[0], want = b, *v.Value
+				}
+				check(v.ID, []any{map[string]any{"v": want}}, "")
+			}
+			c.columns, c.meta = []string{"n"}, []r06Meta{{name: "INT"}}
+			c.row = []driver.Value{int64(1)}
+			var want []any
+			for i := 1; i <= 4; i++ {
+				want = append(want, map[string]any{"n": float64(i)})
+				if i > 1 {
+					c.extra = append(c.extra, []driver.Value{int64(i)})
+				}
+				if i == 4 {
+					check("4行", nil, "maximum row count of 3")
+				} else {
+					check("行数対照", want, "")
+				}
+			}
+			c.extra = nil
+			check("件数拒否後の回復", want[:1], "")
+			c.columns, c.meta = []string{"bin", "pad"}, []r06Meta{{name: "VARBINARY"}, {name: "VARCHAR"}}
+			for _, n := range []int{998, 999, 1000, 999} {
+				pad := strings.Repeat("a", n)
+				c.row = []driver.Value{[]byte{0, 255, 128}, pad}
+				if n == 1000 {
+					check("1025バイト", nil, "maximum JSON size of 1024 bytes")
+				} else {
+					check("上限内・回復", []any{map[string]any{"bin": "AP+A", "pad": pad}}, "")
+				}
+			}
+		})
+	}
+}
+
+func TestT11SizeAccounting(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	limits := config.SQLResultLimits
+	t.Cleanup(func() { config.SQLResultLimits = limits })
+	c.columns, c.meta = []string{"bin"}, []r06Meta{{name: "VARBINARY"}}
+	for _, n := range []int{756, 769} {
+		c.row = []driver.Value{bytes.Repeat([]byte{250}, n)}
+		config.SQLResultLimits = SQLResultLimitsConfig{MaxBytes: 2048}
+		got, err := r06ReadJSON(t, c)
+		want := `[{"bin":"` + base64.StdEncoding.EncodeToString(c.row[0].([]byte)) + `"}]`
+		if err != nil || string(got) != want {
+			t.Fatal("Base64変換後の全JSON")
+		}
+		config.SQLResultLimits.MaxBytes = 1024
+		got, err = r06ReadJSON(t, c)
+		if n == 769 {
+			if got != nil || err == nil || err.Error() != "SQL result exceeds the maximum JSON size of 1024 bytes" {
+				t.Fatal("Base64の残量超過", err)
+			}
+		} else if err != nil || string(got) != want {
+			t.Fatal("Base64の正常対照")
+		}
+	}
+	// HTML文字・UTF-8・空文字・NULLを含む2行。独立したリテラルで区切りも含めて測る。
+	c.columns, c.meta = []string{"i", "v", "x"}, []r06Meta{{name: "INT"}, {name: "NVARCHAR"}, {name: "VARCHAR"}}
+	c.row = []driver.Value{int64(1), "猫<&>\"\n\\", nil}
+	const prefix = `[{"i":1,"v":"猫\u003c\u0026\u003e\"\n\\","x":null},{"i":2,"v":"`
+	const suffix = `","x":""}]`
+	for _, size := range []int{1024, 1025} {
+		pad := strings.Repeat("a", size-len(prefix)-len(suffix))
+		c.extra = [][]driver.Value{{int64(2), pad, ""}}
+		config.SQLResultLimits.MaxBytes = size
+		got, err := r06ReadJSON(t, c)
+		if err != nil || string(got) != prefix+pad+suffix || len(got) != size {
+			t.Fatal("UTF-8最終JSONのバイト数", size, err)
+		}
+		config.SQLResultLimits.MaxBytes = size - 1
+		got, err = r06ReadJSON(t, c)
+		if err == nil || got != nil || !strings.Contains(err.Error(), "maximum JSON size") {
+			t.Fatal("累積サイズ超過・部分結果")
+		}
+	}
+}
+
+func TestT11CaughtLimitRollback(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	limits := config.SQLResultLimits
+	t.Cleanup(func() { config.SQLResultLimits = limits })
+	dir := t.TempDir()
+	c.sqlitePath = filepath.Join(dir, "tx.sqlite")
+	reader, err := sql.Open("sqlite3", c.sqlitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := reader.Exec("CREATE TABLE saved(n INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	insert, read := filepath.Join(dir, "insert.sql"), filepath.Join(dir, "read.sql")
+	writeTestFile(t, insert, "INSERT INTO saved VALUES(1)")
+	writeTestFile(t, read, "SELECT v FROM source")
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"lookup": {SQL: []string{read}}}, filepath.Join(dir, "api.json"), [32]byte{})
+	c.columns, c.meta = []string{"v"}, []r06Meta{{name: "VARBINARY"}}
+	for _, call := range []string{"nyanCallMe({api:'lookup'})", fmt.Sprintf("nyanRunSQL(%q)", read)} {
+		for _, kind := range []string{"row count", "JSON size"} {
+			config.SQLResultLimits = SQLResultLimitsConfig{MaxRows: 1, MaxBytes: 1024}
+			c.row, c.extra = []driver.Value{[]byte{1}}, [][]driver.Value{{[]byte{2}}}
+			if kind == "JSON size" {
+				c.row, c.extra = []driver.Value{make([]byte, 769)}, nil
+			}
+			script := writeTestScript(t, fmt.Sprintf(`nyanRunSQL(%q); try { %s; } catch (e) { nyanAllParams.caught = String(e); } ({ok:true});`, insert, call))
+			params := map[string]any{}
+			before, execs, closed := c.calls, c.execCalls, c.closed
+			_, err := runScriptWithSnapshot(snapshot, []string{script}, params)
+			caught, ok := params["caught"].(string)
+			if err == nil || !ok || !strings.Contains(caught, "maximum "+kind) || c.calls != before+1 || c.execCalls != execs+1 || c.closed != closed+1 || db.Stats().InUse != 0 {
+				t.Fatalf("捕捉後の失敗・原因・呼出し数 %s: %v", kind, err)
+			}
+			var count int
+			if err := reader.QueryRow("SELECT COUNT(*) FROM saved").Scan(&count); err != nil || count != 0 {
+				t.Fatal("先行書込みのRollback", count, err)
+			}
+		}
+	}
+}
+
+// 公開入口ではHTTPコードと応答全体を比較し、部分行・成功値の混入も検出する。
+func TestT11PublicLimitErrors(t *testing.T) {
+	c, _ := setupR06PreciseExample(t)
+	limits := config.SQLResultLimits
+	t.Cleanup(func() { config.SQLResultLimits = limits })
+	config.SQLResultLimits = SQLResultLimitsConfig{MaxRows: 3, MaxBytes: 1024}
+	c.columns, c.meta = []string{"v"}, []r06Meta{{name: "VARBINARY"}}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "read.sql")
+	writeTestFile(t, path, "SELECT v FROM source")
+	snapshot := newAPIConfigSnapshot(map[string]APIConfig{"op": {SQL: []string{path}}}, filepath.Join(dir, "api.json"), [32]byte{})
+	for _, cause := range []string{"SQL result exceeds the maximum row count of 3", "SQL result exceeds the maximum JSON size of 1024 bytes"} {
+		c.row, c.extra = []driver.Value{[]byte{1}}, [][]driver.Value{{nil}, {nil}, {nil}}
+		if strings.Contains(cause, "size") {
+			c.row, c.extra = []driver.Value{make([]byte, 769)}, nil
+		}
+		for _, route := range []string{"HTTP", "JSON-RPC", "MCP-HTTP", "MCP-stdio"} {
+			before, execs, closed := c.calls, c.execCalls, c.closed
+			var got, want map[string]any
+			switch route {
+			case "HTTP", "JSON-RPC":
+				rec := httptest.NewRecorder()
+				if route == "HTTP" {
+					handleRequestWithSnapshot(snapshot, rec, httptest.NewRequest("GET", "/op", nil))
+					want = map[string]any{"status": float64(500), "success": false, "error": map[string]any{"message": "Error formatting results"}}
+				} else {
+					req := httptest.NewRequest("POST", "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"op","params":{}}`))
+					req.Header.Set("Content-Type", "application/json")
+					handleJSONRPCWithSnapshot(snapshot, rec, req)
+					want = map[string]any{"jsonrpc": "2.0", "id": float64(1), "error": map[string]any{"code": float64(-32603), "message": "Error formatting SQL results", "data": cause}}
+				}
+				if rec.Code != 500 {
+					t.Fatal(route, rec.Code)
+				}
+				got = decodeTestJSONObject(t, rec.Body.Bytes())
+			default:
+				server := APIConfig{Type: apiTypeMCP, Transport: "streamable_http", Tools: []MCPToolConfig{{API: "op"}}}
+				msg := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"op","arguments":{}}}`
+				if route == "MCP-HTTP" {
+					rec := performTestMCPRequest(t, snapshot, server, msg, "")
+					got = decodeTestJSONObject(t, rec.Body.Bytes())
+				} else {
+					server.Transport = "stdio"
+					state := mcpStdioReady
+					res, _ := handleMCPStdioMessage(snapshot, "mcp", server, &state, []byte(msg))
+					raw, err := json.Marshal(res)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = decodeTestJSONObject(t, raw)
+				}
+				want = map[string]any{"jsonrpc": "2.0", "id": float64(1), "result": map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool execution failed"}}}}
+			}
+			if !reflect.DeepEqual(got, want) || c.calls != before+1 || c.execCalls != execs || c.closed != closed+1 || db.Stats().InUse != 0 {
+				t.Fatalf("%s: 境界エラーの外形・解放 %v", route, got)
+			}
+		}
+	}
+}
