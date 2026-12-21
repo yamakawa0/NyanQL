@@ -1,6 +1,6 @@
 # 段階04 T07　トランザクション
 
-**T07-P2-01の修正と試験準備はChatGPT再レビュー済み・受理。ユーザーによる実DB初回は観測側の接続先照合で失敗。全14要求は未送信。初回失敗記録と観測器の診断改善はChatGPT受理済み。再接続後の読み取り専用checkは1回成功し、結果はChatGPTレビュー待ち。初回の根本原因は未確定、T07全体は未判定。** [実DB初回の結果](#t07-live-01) ／ [追加調査とcheckの実測](#t07-check-01)
+**固定候補のT07実DB試験は2回。初回は観測側の照合で失敗し、再試験ではB・Cの14要求と前後28観測が期待どおりに完了した。T07全体は単体試験・実DB試験のChatGPT総合レビュー待ち。** T07-P2-01と試験準備、読み取り専用checkの結果と初回失敗の追加調査は受理済み。[実DB初回](#t07-live-01) ／ [追加調査とcheck](#t07-check-01) ／ [実DB再試験](#t07-live-02)
 
 初回準備の開始時のブランチは `feature/sqlserver`。HEAD・追跡先・リモート先端は `3723a44d02fce64a68010950b8e9cfaef7208c5b` で一致し、作業ツリーはクリーンだった。リポジトリの規約ファイルは `agent.md`。今回の指示に従い、T06資材一覧が参照する `main_test.go` を保全し、追加Go試験を `stage04_t07_test.go` に置いた。
 
@@ -11,7 +11,7 @@
 | 経路 | 入口と管理主体 | 今回と後日の確認範囲 |
 | --- | --- | --- |
 | A　SQL APIの直接実行 | 固定設定の `pair` にSQLを2ファイル登録。HTTPの `handleRequestWithSnapshot` は複数ファイルを検出して自らBegin、最後にCommit、途中失敗ではRollbackする。内部APIの `executeSQLAPIInExecution` も `execution == nil && len(sqlFiles) > 1` のとき自身でTxを開始する | 実設定をロードし、HTTPハンドラを `httptest.NewRecorder` で5要求、別に `callNyanAPIInExecution(..., nil)` で5要求計測。ポートは不要。段階03の実DB証跡は内部APIの直接実行を補う |
-| B　JS → nyanCallMe → 複数SQL API | MCPツール `transaction` のJSが `pair` を呼ぶ。子APIは親の `sqlExecution` を引き継ぐ。1件目のExecで共有Txを開始し、子から戻った後に親JSが確定する | 同一の設定・JS・SQLでGo計測、固定候補のSQLite予行を実施。後日のSQL Serverも同じstdio入口 |
+| B　JS → nyanCallMe → 複数SQL API | MCPツール `transaction` のJSが `pair` を呼ぶ。子APIは親の `sqlExecution` を引き継ぐ。1件目のExecで共有Txを開始し、子から戻った後に親JSが確定する | 同一の設定・JS・SQLでGo計測、固定候補のSQLite予行を実施。実DB再試験でも同じstdio入口で確認 |
 | C　JS → nyanRunSQL × 2 | 1回のJS内で2ファイルを順に実行。初回Execで接続を専有し、共有Txを遅延開始する。例外を伝播するケースと、JS内で捕捉して成功値を返そうとするケースを用意 | Bと同じ。各Execの件数、JSの到達点、失敗後の確定行を照合 |
 
 B・Cともに `sqlExecution.fail` が最初の失敗を保持する。JSが例外を捕捉しても所有者の `commit` は保持した失敗を返し、`close` がRollbackと接続返却を行う。固定候補のMCP設定検証ではツールの参照先にJSが必要で、通常JSのnyanCallMeは親の共有Txを渡す。このstdio試験でAの固定候補実測は得られない。Aは上記のGoハンドラ・内部API計測と段階03の独立観測を組み合わせる。固定候補のHTTP入口そのものは未確認で、公開経路を扱うT12の際に対象範囲を確認する。[固定製品と同じ実装](../../main.go) ／ [T07のGo計測](../../stage04_t07_test.go) ／ [実設定](../../tools/sqlserver-t07/api.json)
@@ -220,7 +220,7 @@ ChatGPTは `ba45ee0882a0a504d29dc1facc750a73c3f42884` の初回失敗記録と�
 
 ## 診断改善の受理とユーザー実施のcheck結果
 
-**トンネル再接続後の読み取り専用診断は1回成功。T07のトランザクション実DB試験は実施1回・成功0・失敗1のまま。** 結果確認開始時の `feature/sqlserver` のHEAD、追跡先、リモート先端は `fd13e7799a33be20f049002635838df027da8900` で一致し、作業ツリーはクリーンだった。
+**トンネル再接続後の読み取り専用診断は1回成功。check実施時点のトランザクション実DB試験は実施1回・成功0・失敗1。** 結果確認開始時の `feature/sqlserver` のHEAD、追跡先、リモート先端は `fd13e7799a33be20f049002635838df027da8900` で一致し、作業ツリーはクリーンだった。
 
 ### ChatGPTレビューの受理範囲
 
@@ -277,11 +277,17 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
 
 接続確保は181.264 ms、セッション初期設定は10.900 ms、照合SQLは92.922 msで成功した。`observer_first_failure`、`observer_first_io_failure`、`observer_cleanup_io`、`observer_cleanup_failure`、最上位の `reason` はすべて原本に存在しない。`observer_exit=0`、`observer_reaped=true`、`status=completed`、`phase=完了`、`cleanup=確認済み`、`privacy=PASS`、`fixtures_removed=true`。ユーザー報告の `T07_check_exit=0` と一致した。
 
-`runs=[]`、`objects={}`。checkの実行経路および記録されたイベントから、製品起動・MCP初期化、作表許可、DDL・データ更新、トランザクション要求の実行はない。後始末では観測接続とプールの解放を確認した。**再接続後の診断時点に、観測器から専用DBへ到達して照合できた**ことが今回の結論である。初回の切断時刻とトランザクションの成否はこの診断から確定できない。T07全体、段階04全体は未判定で、診断結果と追加調査はChatGPTレビュー待ち。
+`runs=[]`、`objects={}`。checkの実行経路および記録されたイベントから、製品起動・MCP初期化、作表許可、DDL・データ更新、トランザクション要求の実行はない。後始末では観測接続とプールの解放を確認した。**再接続後の診断時点に、観測器から専用DBへ到達して照合できた**ことが今回の結論である。初回の切断時刻とトランザクションの成否はこの診断から確定できない。この診断結果と初回失敗の追加調査をChatGPTが受理した。
 
-### ユーザーが実施した読み取り専用診断の手順
+### 読み取り専用checkのレビュー結果
 
-以下は診断改善の受理後にユーザーがMacで1回実行した手順の記録。非表示プロンプトには既存専用ログインの有効なパスワードを入力する。このコマンドは `check` を指定し、通常試験と同じ観測器で接続確保・セッション初期設定・identityを行う。製品は起動せず、親子双方で作表許可・表操作を禁止する。失敗時は停止して結果を確認する。
+ChatGPTは `5f4bc98` のリモート先端との一致、`fd13e77` からの差分が文書3件のみで初回失敗の記録節が完全一致すること、参照資材計106件のSHA-256を確認した。LinuxでT07のPython回帰17件が成功。記録された26イベントの順序と時間（接続確保181.264 ms、初期設定10.900 ms、照合SQL 92.922 ms、全体9.827秒）を検算した。模擬liveでは正常146イベントを受理し、欠落・重複292通りを拒否。再試験用MacコマンドをBash・Zsh各11条件で模擬検証した。
+
+checkの結果原本を保管ファイルと照合したのはMac上のCodex、実行したのはユーザーである。上記の独立レビューにGo試験の再実行、Mac配布候補の起動、実SQL Serverへの接続は含まれない。初回失敗の追加調査はここで終了とし、同じ現象が再発した場合は新しい観測器の診断記録を用いる。SSH切断が最有力で、初回時点の切断を示す時刻は得られていない。
+
+### T07-D01（P3）　読み取り専用checkの手順の訂正
+
+旧版はコミットを対話入力する例をユーザーの実施手順としていた。当時の案内は診断改善コミット `fd13e7799a33be20f049002635838df027da8900` を事前に固定し、各確認段階を表示して、SSHのローカル待受けを確認した後にcheckを1回呼び出す方式だった。以下は**当時の実施条件に合わせた再現用コマンド**。結果原本には端末入力原文と個々の事前確認の出力がなく、実際の入力原文は確認できていない。原本とユーザー報告で確認できた実行結果は前節のとおり。
 
 ```bash
 (
@@ -289,11 +295,13 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
   (
     set -eu
     cd /Users/tota/workspace/codex/NyanQL
-    printf 'ChatGPTが受理した診断改善コミット（40桁） '
-    IFS= read -r t07_reviewed
-    test "${#t07_reviewed}" -eq 40
+    set -o pipefail
+    t07_reviewed=fd13e7799a33be20f049002635838df027da8900
+    printf '%s\n' 'ブランチ・コミット・追跡先・作業ツリーの確認'
     test "$(git rev-parse --abbrev-ref HEAD)" = feature/sqlserver
-    test -z "$(git status --porcelain)"
+    test "$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}')" = origin/feature/sqlserver
+    t07_changes=$(git status --porcelain)
+    test -z "$t07_changes"
     test "$(git rev-parse HEAD)" = "$t07_reviewed"
     test "$(git rev-parse origin/feature/sqlserver)" = "$t07_reviewed"
     t07_python="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"
@@ -302,17 +310,27 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
     t07_gobin="$GOMODCACHE/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin"
     export PATH="$t07_gobin:$PATH" GOTOOLCHAIN=local GOWORK=off GOPROXY=off
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    printf '%s\n' 'Pythonの確認'
     test -x "$t07_python"
+    "$t07_python" --version
+    printf '%s\n' 'Goの版とキャッシュの確認'
     test -x "$t07_gobin/go"
     test -d "$GOCACHE"
     test -w "$GOCACHE"
     test "$(go version)" = "go version go1.27.4 darwin/arm64"
+    printf '%s\n' '固定ドライバと観測器の依存の確認'
     test "$(go list -mod=readonly -m github.com/microsoft/go-mssqldb)" = "github.com/microsoft/go-mssqldb v1.12.0"
     go list -mod=readonly -deps ./tools/sqlserver-t07/observer >/dev/null
+    printf '%s\n' '専用CAの確認'
     test -r "$HOME/.config/nyanql-probe/ca.pem"
     test -s "$HOME/.config/nyanql-probe/ca.pem"
+    printf '%s\n' '試験資材の確認'
     printf '%s  %s\n' 426efb792824ebc03e9c6878e47e543be69c90ba54bd72cc8e8c6df766a75c39 tools/sqlserver-t07/assets.sha256 | shasum -a 256 -c -
     shasum -a 256 -c tools/sqlserver-t07/assets.sha256
+    printf '%s\n' 'SSHのローカル待受けの確認'
+    lsof -nP -a -c ssh -iTCP@127.0.0.1:11433 -sTCP:LISTEN |
+      awk '$1 == "ssh" && $(NF-1) == "127.0.0.1:11433" && $NF == "(LISTEN)" {ok=1} END {exit !ok}'
+    printf '%s\n' '読み取り専用checkの実行'
     "$t07_python" -E -s -B tools/sqlserver-t07/t07.py check
   )
   t07_check_rc=$?
@@ -323,9 +341,9 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
 
 保存先は `$HOME/NyanQL-stage04-efb9386/t07-check-*/result.json`。事前確認で停止して原本がない場合も、端末の終了表示を記録する。成功時は `mode=check`、接続先一致、正の観測SPID、診断順序、後始末、接続解放、観測器終了0・回収、`status=completed` と終了0を照合する。失敗時は最初の原因と通信・後始末の各欄を残す。いずれも `runs=[]`、`objects={}` で、T07の実DB試験件数・成功判定には加えない。当時の運用状況に関するユーザーの追加調査は上記の実測記録に併記した。
 
-## Mac実DB初回に用いた手順
+## 初回liveの実施条件と再現用コマンド
 
-以下は初回当時の資材とコマンドの履歴。実DB再試験は保留中で、今回準備した読み取り専用診断の手順は前節に記載した。初回は既存トンネル・専用CA・専用DB・既存試験ログインが利用できることを前提とする。固定ZIP・展開本体とT07資材12件、T06／T05／T04／T03／T01の28／16／20／19／7件を照合してからパスワードを非表示で入力する。実行器は実行ごとに新しい保存先を表示する。
+初回は既存のSSHトンネル、専用CA・専用DB・既存試験ログインを利用する想定だった。以下は初回の受理済み準備コミットと当時の資材に合わせた再現用コマンドである。端末に実際に入力されたコマンドや当時の待受け状態は確認できていない。原本が示す到達点は観測側の接続先照合まで。[初回の失敗記録](#t07-live-01)
 
 | 対象 | 照合用SHA-256 |
 | --- | --- |
@@ -333,7 +351,7 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
 | 展開本体 | `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02` |
 | [T07資材一覧](../../tools/sqlserver-t07/assets.sha256) | `17cbc4b3561366b44f3ee593c85c29499762997c37968c93a3dc049fd519582c` |
 
-初回手順では受理済みの準備コミットを入力し、事前確認で停止した場合を含めて末尾に終了コードを表示した。
+再現例では初回のコミットと当時のT07資材12件の一覧を固定し、末尾で終了コードを表示する。
 
 ```bash
 (
@@ -341,9 +359,7 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
   (
     set -eu
     cd /Users/tota/workspace/codex/NyanQL
-    printf 'ChatGPTが受理したT07準備コミット（40桁） '
-    IFS= read -r t07_reviewed
-    test "${#t07_reviewed}" -eq 40
+    t07_reviewed=0c706421e96c918502a85a191e7a10cd4cad5671
     test "$(git rev-parse --abbrev-ref HEAD)" = feature/sqlserver
     test -z "$(git status --porcelain)"
     test "$(git rev-parse HEAD)" = "$t07_reviewed"
@@ -378,4 +394,84 @@ ChatGPTは `ba45ee0` から `fd13e77` までの変更10ファイルとリモー�
 3. 各MCP要求の期限は45秒。最初の不一致・通信異常・時間切れ・割込みで後続更新を停止する。送信済み／不明で事後観測が欠けた場合は製品回収後・DROP前に独立接続で診断し、観測時点・成否を保存する。書込みは再送しない。正常時はEOF、終了0、強制終了なしを確認。観測器は所有表をロックしてIDを再照合し、DROPをコミットしてOBJECT_IDがNULLかつトランザクション深さ0を確認する。各所有操作には8秒の期限があり、後始末応答と観測器終了0を必要とする。
 4. `$HOME/NyanQL-stage04-efb9386/t07-live-*/result.json` を全ディレクトリ分確認し、原本のパスと端末の `T07_exit` を報告する。各原本で `mode=live`、版・ハッシュ、SPID、所有ID、14操作の送受信・進捗・前後28観測、失敗想定6件の `cause_match=true` と期待する経路別SQL Server固定分類、`status=completed`、`phase=完了`、`privacy=PASS`、終了コード・回収、`cleanup=確認済み`、`fixtures_removed=true` を照合する。秘密値、応答原文、生ログ、任意のDB値は保存しない。失敗・中断・原本欠落・後始末未確認は実行順に残し、保存先と最後の段階を報告する。状態不明の表の削除や再試験は行わず、元の失敗理由と観測済みの範囲を確認する。
 
-次は読み取り専用checkの結果と初回の追加調査に対するChatGPTレビュー。T07実DB再試験は未実施。初回の最有力原因はSSHトンネルの切断で、根本原因は未確定。T07全体は未判定。T02-BのB03・B04・失敗時と回復時のB05、一時ログインと対応DBユーザーの後始末は保留。段階04全体は進行中・未判定、段階05は未着手。
+<a id="t07-live-02"></a>
+
+## 固定配布候補による実DB再試験
+
+**再試験は成功。正常8応答（回復6件を含む）、原因を確認した想定制約違反6応答、前後28観測、最終16行の全キー・値が期待どおりだった。** 結果確認の開始時点で `feature/sqlserver` のHEAD・追跡先 `origin/feature/sqlserver`・リモート先端は `5f4bc984b57016a55625e5fd95de3a8387e5db01` で一致し、作業ツリーはクリーンだった。
+
+### 実施順と再試験用コマンドの条件
+
+全 `t07-live-*` を照合した。実DB試験は**2回、成功1・失敗1・中断0・原本欠落0**。表は2026年12月21日（JST）の実施順。読み取り専用checkは独立した診断1回で、SQLite予行・合成試験とともにliveの集計から除外した。
+
+| 順 | 保存ディレクトリ（各原本は `result.json`） | 開始〜終了（JST） | 結果とユーザー報告の終了コード |
+| --- | --- | --- | --- |
+| live 1 | `t07-live-qc3zudrz` | 01:52:18.467〜01:52:39.123 | 失敗・終了1。観測側の接続先照合で停止し、製品未起動、14要求未送信 |
+| check（別集計） | `t07-check-kwfc63d5` | 14:16:27.480〜14:16:37.307 | 成功・終了0。観測SPID 61で接続を確認 |
+| live 2 | `t07-live-ds56vntz` | 14:33:00.686〜14:33:12.962 | 成功・`T07_exit=0`。12.276秒で14要求と後始末を完了 |
+
+再試験用に案内されたコマンドの条件と、保存された証拠を次のように区別する（T07-D01）。
+
+| 再試験前に案内された条件 | 今回確認できた事実 |
+| --- | --- |
+| `feature/sqlserver` のクリーンな作業ツリーでコミット `5f4bc98` を固定し、診断改善後のT07資材一覧を照合 | 結果確認開始時のGit状態は上記のとおり。実行時の原本には資材・製品のハッシュと候補識別値がある。シェルへの入力原文は原本に含まれない |
+| `lsof` で `ssh` の `127.0.0.1:11433` 待受けを確認し、初回以外の `t07-live-*` がない場合だけliveを1回実行 | 事前確認時のコマンド出力は原本の記録対象外。現存するlive原本は初回と今回の2件で、再試験時には製品・観測器の双方で接続先照合が成功した |
+
+### 配布候補、接続先と作表許可
+
+原本は `test=T07`、`mode=live`、macOS 26.6 arm64、固定製品 `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補識別値 `sqlserver-test-efb9386`。観測器はGo 1.27.4でビルドし、実行器がビルド情報のgo-mssqldb v1.12.0を照合した。製品側でも起動ログのGo版と候補識別値、MCP初期化の候補識別値を照合した。[実行器](../../tools/sqlserver-t07/t07.py)
+
+| SHA-256の対象 | 値 | 照合範囲 |
+| --- | --- | --- |
+| 再試験原本 | `4f161eba3db35ac78dd14de870f32b505bcb89e4b20e0fbf62c8def5b20417f7` | 今回、保存ファイルから算出 |
+| 初回失敗原本 | `92c5a803c5149d0f8dbb5a9b9f007d1c5bc663e24251a214a07ca99588b68524` | 初回の記録値と再計算値が一致 |
+| 固定ZIP | `e1429144ebe29bbfb95edf59771b3f4378764146384adfe5416618a7cad3b832` | 受理値・再試験原本・現在の保管ファイルが一致 |
+| 展開本体 | `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02` | 同上 |
+| T07資材一覧（16件） | `426efb792824ebc03e9c6878e47e543be69c90ba54bd72cc8e8c6df766a75c39` | 同上。各資材も一致 |
+| 一時観測器 | `8dfccd3b91abd332fa1bd96fcc411ef02b7959abd05eecc19b5c19ee35dd4c23` | 再試験時にビルドしたバイナリの記録値。一時資材は削除済みで再計算不可 |
+
+T06／T05／T04／T03の一覧値は再試験原本と現行ファイルで一致。各一覧の28／16／20／19件と、固定一覧から参照するT01の7件も照合した。T07を含め計106件が一致した。[T07資材一覧](../../tools/sqlserver-t07/assets.sha256) ／ [既存一覧のSHA-256](#t07-live-01)
+
+| 照合項目 | 再試験の結果 |
+| --- | --- |
+| 製品起動とMCP | 製品PID 4631。`initialized=true`、`tools_list=true`。固定候補のMCP初期化・ツール一覧検査を通過 |
+| 両接続の照合 | 製品SPID 55、観測SPID 51。いずれも正で異なる。製品側 `target_match=true` と版・Edition・互換性の `reference_matches` 全3件、観測側 `observer_reference_match=true`。専用DB・既存専用ログイン、SQL Server 17.0.5065.9、Standard Developer Edition (64-bit)、互換性レベル170に双方が一致 |
+| TLS | 製品・観測器とも専用CA、暗号化必須、証明書検証有効の構成で接続に成功。製品側の原本は `encrypt_option=unobserved`。観測側はこの値を照会しないため、両セッションともDMVの暗号化状態の直接実測はない |
+| 作表の許可と所有 | 接続先照合後、異なるSPIDを確認して観測器が作表を許可。`independence` 成功後の `create` 成功と `objects.items=1365579903` を確認した |
+
+### B・C各7要求の送受信と独立観測
+
+全14要求が `send_state=送信済み`、`response_received=true`、`response_match=true`。表の進捗・時刻・確定行数・各キーの判定は保存原本から照合した。行数は独立接続で観測した「操作前→操作後」で、各行とも固定期待値と一致する。各経路の順1・3・5・7は2行確定、順2・4・6は1件目も取り消されるのが期待値である。[固定ケース](../../tools/sqlserver-t07/expected.json)
+
+| 順 | 経路 / 要求 | 開始〜終了（JST） | 1件目 / 2件目のキー | 保存された進捗（順序どおり） | 確定行数 | 応答と対象キーの判定 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 1 | B / commit | 14:33:11.821〜14:33:11.905 | b1a / b1b | `first-one`、`second-one` | 0→2 | 正常応答一致、両キーの値一致 |
+| 2 | B / not_null | 14:33:11.905〜14:33:11.991 | b2a / b2b | `first-one`、`b-sqlserver-not-null` | 2→2 | 期待した共通エラー・515分類一致、両キーなし |
+| 3 | B / recover_null | 14:33:11.992〜14:33:12.072 | b3a / b3b | `first-one`、`second-one` | 2→4 | 正常応答一致、両キーの値一致 |
+| 4 | B / duplicate | 14:33:12.072〜14:33:12.134 | b4a / b4a | `first-one`、`b-sqlserver-primary-key` | 4→4 | 期待した共通エラー・2627分類一致、同一キー残存なし |
+| 5 | B / recover_duplicate | 14:33:12.134〜14:33:12.200 | b5a / b5b | `first-one`、`second-one` | 4→6 | 正常応答一致、両キーの値一致 |
+| 6 | B / caught | 14:33:12.200〜14:33:12.271 | b6a / b6a | `first-one`、`b-sqlserver-primary-key`、`caught` | 6→6 | 期待した共通エラー・2627分類一致、同一キー残存なし |
+| 7 | B / recover_caught | 14:33:12.271〜14:33:12.345 | b7a / b7b | `first-one`、`second-one` | 6→8 | 正常応答一致、両キーの値一致 |
+| 8 | C / commit | 14:33:12.345〜14:33:12.421 | c1a / c1b | `first-one`、`enter-second` | 8→10 | 正常応答一致、両キーの値一致 |
+| 9 | C / not_null | 14:33:12.421〜14:33:12.496 | c2a / c2b | `first-one`、`enter-second`、`c-sqlserver-not-null` | 10→10 | 期待した共通エラー・515分類一致、両キーなし |
+| 10 | C / recover_null | 14:33:12.496〜14:33:12.570 | c3a / c3b | `first-one`、`enter-second` | 10→12 | 正常応答一致、両キーの値一致 |
+| 11 | C / duplicate | 14:33:12.570〜14:33:12.648 | c4a / c4a | `first-one`、`enter-second`、`c-sqlserver-primary-key` | 12→12 | 期待した共通エラー・2627分類一致、同一キー残存なし |
+| 12 | C / recover_duplicate | 14:33:12.648〜14:33:12.726 | c5a / c5b | `first-one`、`enter-second` | 12→14 | 正常応答一致、両キーの値一致 |
+| 13 | C / caught | 14:33:12.726〜14:33:12.808 | c6a / c6a | `first-one`、`enter-second`、`c-sqlserver-primary-key`、`caught` | 14→14 | 期待した共通エラー・2627分類一致、同一キー残存なし |
+| 14 | C / recover_caught | 14:33:12.808〜14:33:12.884 | c7a / c7b | `first-one`、`enter-second` | 14→16 | 正常応答一致、両キーの値一致 |
+
+Bは `nyanCallMe` で複数SQL APIを呼ぶ。実行器は該当SQLの内部更新件数1を `first-one`、正常時の2件目を `second-one` として記録し、正常応答の `success=true`、`status=200`、`result={}` を照合した。Cは同一JS内の2回の `nyanRunSQL` で、1件目の件数1と2件目の呼出し直前を `first-one`、`enter-second` で記録し、正常応答の `first=1`、`second=1` を照合した。正常時のMCP text・structuredContentの型を含む一致は受信時の検査である。[固定JS](../../tools/sqlserver-t07/cases.js) ／ [応答の検査](../../tools/sqlserver-t02/b_output.py)
+
+想定違反6件はすべて固定MCP共通エラーに一致し、`cause_match=true`。固定JSが経路別の接頭辞を含む例外全文を照合し、製品がJSへ伝えた代表番号515に対応するNOT NULL分類2件、2627に対応する主キー分類4件を記録した。両経路の `caught` は例外捕捉まで到達し、JSが成功値を返そうとしても要求全体は失敗した。全6件で先行行が残らず、直後の回復要求は同一製品プロセスで各2行を確定した。原因未確認や代表3621のみのケースはない。
+
+28回の観測はすべて `observed=true`、`exact=true`。各要求で事前の `matches_before` と事後の `matches_after` が真で、対象外の既存行も値を維持し、想定外の行・重複キーは0。取得上限17行に対して最大16行だった。最終観測では、B・Cそれぞれの `1a/1b`、`3a/3b`、`5a/5b`、`7a/7b`（接頭辞 `b` または `c`）の計16キーが存在し、固定値 `first-N`、`second-N` にすべて一致した。
+
+原本には応答の一致判定、固定分類、進捗、行数、キー別の存在・値一致が残る。今回の照合ではそれらを固定期待値と突き合わせた。MCP応答原文、SQL本文・引数、DBの返却値原文、サーバー内部の全エラー番号やSQL実行回数は原本から直接検証できない。Aの直接実行は段階03の実DB証跡と段階04のGo計測の範囲である。[段階03の証跡](stage03-transaction.md#r07-live-results)
+
+### 観測器の診断、終了・後始末
+
+`observer_events` 全146件の順序・内容がlive用 `completed_trace` の期待列と一致し、`observer_trace_valid=true`。順に、起動、入力検証、設定、open、接続確保、セッション初期設定、identity受領・SQL・検証・応答、独立接続確認・応答、作表・応答、28回の行観測・各応答、後始末・応答、接続解放、プール解放。起動とidentity受領は各 `ok`、他は各 `start → ok`。観測器の `observer_first_failure`、`observer_first_io_failure`、`observer_cleanup_io`、`observer_cleanup_failure` と最上位の `reason` はすべて原本に存在しない。[診断順序の判定](../../tools/sqlserver-t07/remote_t07.py)
+
+`status=completed`、`phase=完了`、`privacy=PASS`。製品はEOFで正常終了し、`exit_code=0`、`forced=false`、`reaped=true`。観測器も `observer_exit=0`、`observer_reaped=true`。接続・プール解放後に正常終了した。観測器の強制終了専用フラグは原本にない。所有表の削除処理はロック下でobject_idを再照合し、DROPのコミット後に `OBJECT_ID` がNULLかつ `@@TRANCOUNT=0` を確認して成功を返す。原本の所有ID、後始末イベントと応答、`cleanup=確認済み` からこの判定の通過を確認した。削除SQLの応答原文は保存されていない。`fixtures_removed=true`。これらの完了条件はユーザー報告の `T07_exit=0` と整合した。[観測器の所有確認と削除](../../tools/sqlserver-t07/observer/main.go)
+
+T06は指定環境で合格。T07の固定候補による実DB再試験は成功し、T07全体は単体試験・実DB試験のChatGPT総合レビュー待ち。T02-BのB03・B04・失敗時と回復時のB05、一時ログインと対応DBユーザーの後始末は保留。段階04全体は進行中・未判定、段階05は未着手。
