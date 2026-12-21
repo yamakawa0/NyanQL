@@ -1,6 +1,6 @@
 # 段階04 T08-Aの実DB補完とT08-BのSQL実行期限・回復
 
-**試験準備とオフライン検証はChatGPTレビュー待ち。固定候補での実SQL Server試験は未実施（0回）・未判定。** 2026年12月21日の開始時、`feature/sqlserver` のHEAD・追跡先・リモート先端は `7869ac8a80b523887ec4c8cd2f5a27f65c91b467` で一致し、作業ツリーはクリーンだった。T07は指定環境で合格、T08-Aの既存準備は受理済み。T02-Bの保留と一時ログインの後始末、T08-C、T12のHTTP固有の確認は残件。T08全体・段階04全体は未判定、段階05は未着手。[Aの受理記録](stage04-t08.md#t08-a-accepted) ／ [段階04計画](stage04-test-plan.md)
+**T08-A実DB補完・T08-Bのレビュー指摘3件を修正、ChatGPT再レビュー待ち。実SQL Server試験は未実施・未判定。** [修正前後の実測](#t08-ab-review) 2026年12月21日の開始時、`feature/sqlserver` のHEAD・追跡先・リモート先端は `7869ac8a80b523887ec4c8cd2f5a27f65c91b467` で一致し、作業ツリーはクリーンだった。T07は指定環境で合格、T08-Aの既存準備は受理済み。T02-Bの保留と一時ログインの後始末、T08-C、T12のHTTP固有の確認は残件。T08全体・段階04全体は未判定、段階05は未着手。[Aの受理記録](stage04-t08.md#t08-a-accepted) ／ [段階04計画](stage04-test-plan.md)
 
 ## 要件と既存証跡
 
@@ -15,7 +15,7 @@
 
 ## 試験対象・読み取り専用の事前診断
 
-固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補はmacOS ARM64の `sqlserver-test-efb9386`、Go 1.27.4、go-mssqldb v1.12.0。固定ZIPは `e1429144ebe29bbfb95edf59771b3f4378764146384adfe5416618a7cad3b832`、展開本体は `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02`。追加資材一覧は15件、SHA-256は `b5b5bddaf6254aef803a75ab1152c0d1107bd09c4a8b2dd77f8ad831a6d51b57`。受理済みT08-Aの一覧14件とT07／T06／T05／T04／T03／T01の16／28／16／20／19／7件を参照する。実行時に再照合し、オフラインビルドした観測器のSHA-256も結果に保存する。[追加資材の一覧](../../tools/sqlserver-t08/live/assets.sha256) ／ [照合・SQL生成](../../tools/sqlserver-t08/live/suite.py)
+固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補はmacOS ARM64の `sqlserver-test-efb9386`、Go 1.27.4、go-mssqldb v1.12.0。固定ZIPは `e1429144ebe29bbfb95edf59771b3f4378764146384adfe5416618a7cad3b832`、展開本体は `d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02`。初回準備時の追加資材一覧は15件、SHA-256は `b5b5bddaf6254aef803a75ab1152c0d1107bd09c4a8b2dd77f8ad831a6d51b57`。修正後は16件、一覧のSHA-256は `16255a5cf9cb7457126646728c4038402300aaf0931c2987dddfddc2a528585b`。受理済みT08-Aの一覧14件とT07／T06／T05／T04／T03／T01の16／28／16／20／19／7件を参照する。実行時に再照合し、オフラインビルドした観測器のSHA-256も結果に保存する。[追加資材の一覧](../../tools/sqlserver-t08/live/assets.sha256) ／ [照合・SQL生成](../../tools/sqlserver-t08/live/suite.py)
 
 後日のliveは1回でA→Bの順。既存SSHトンネルのMac側ループバック11433からVPS側ループバック1433へ接続する。観測器は専用CA・暗号化必須・証明書検証有効で1本の `sql.Conn` を専有する。固定候補は既定仕様の暗号化と専用CA・証明書検証有効、最大open/idleを1/1に設定する。liveでは読取り専用の事前診断をこの2本で行う。観測器だけを確認する独立したcheckも用意した。checkでは製品を起動せず、親子の両方で作表・認可・ロックを拒否する。観測器では接続確保・セッション初期設定・identity、製品ではMCP初期化、版、ツール一覧、identityを照合する。両方が専用DB `nyanql_sqlserver_test`、既存専用ログイン `nyanql_probe_login`、SQL Server 17.0.5065.9、Standard Developer Edition (64-bit)、互換性170に一致し、正で異なるSPIDを得てから作表する。製品のDMV参照権限がある場合だけ `encrypt_option=TRUE` を要求し、それ以外は `unobserved`。観測器は設定と接続成功を記録する範囲。[親実行器](../../tools/sqlserver-t08/live/run_live.py) ／ [専有観測器](../../tools/sqlserver-t08/live/observer/main.go)
 
@@ -43,13 +43,13 @@
 | 11 | before | 制御行のid=1、label=制御を1行取得 |
 | 12 | nowait_before | ロック前はNOWAIT版でも同じ1行 |
 | 13 | nowait | 観測器がgateの1行をXLOCK・ROWLOCK・HOLDLOCKで取得し、所有ID照合後にlabelを「保持中」に更新。直後の@@ROWCOUNT=1、同じ制御SPID、深さ・状態1、未確定の値を確認。候補はREADCOMMITTEDLOCK・NOWAITで代表番号1222の固定分類と共通エラーを返す |
-| 14 | deadline | 同じJS Txでitemsに51をINSERTして件数1、深さ・状態1、正のSPID、@@LOCK_TIMEOUT=-1。対象SELECT直前に進捗を出し、NOWAITを外した同じ行の読取りが期限で失敗する。成功行・部分的成功応答は拒否 |
+| 14 | deadline | 同じJS Txでitemsに51をINSERTして件数1、状態SELECTが1行・所定の4列で、深さ・状態は整数1、SPIDは1〜32767の整数で観測器と異なり、@@LOCK_TIMEOUTは整数-1。対象SELECT直前に検査済みSPIDを含む進捗を出し、NOWAITを外した同じ行の読取りが期限で失敗する。成功行・部分的成功応答は拒否 |
 | 15 | recover | ロックを保持したまま別要求で状態をSELECT。共有Txなので深さ1・状態1、正で制御側と異なるSPID、@@LOCK_TIMEOUT=-1。製品を再起動せずに成功 |
 | 16 | after | 制御SPID・未確定値・Txを再照合しROLLBACK、深さ・状態0。対象SELECTが元の「制御」を返す。別接続でitemsが既知8行に完全一致し、41・51の残存なし |
 
 制御行と先行書込みを別の所有表に分けた。ロック保持中の回復要求は表を読まない。確定集合の照会はロック解放後、または異常停止後に安全に解放できた時点で行う。製品側の対象SELECTはREADCOMMITTEDLOCKで行バージョン読取りを避ける。競合はNOWAIT対照と制御側の同じ未確定更新で検証する。NOCOUNTの影響を受ける制御更新の件数通知には依存せず、同じバッチで@@ROWCOUNTを採取する。サーバー設定や権限を変更する操作はない。[期限試験のJS](../../tools/sqlserver-t08/live/deadline.js) ／ [対象SQL](../../tools/sqlserver-t08/live/target.sql) ／ [NOWAIT対照](../../tools/sqlserver-t08/live/nowait.sql)
 
-固定製品の `sqlLifetime` は最初のSQLから共有Tx全体を30秒に制限する。実行・行読取り・CloseでGoの `errors.Is(context.DeadlineExceeded)` に一致する場合、`sqlJSException` が取消しオブジェクトをJSへ渡す。JSが型と固定の接頭辞・全文を照合して安全な分類だけを出す。deadlineは共通エラー、進捗 `prior-one → enter-target → sql-deadline`、要求の単調時計で29.5秒以上65秒未満、製品ログの対象開始から分類まで25秒以上をすべて要求する。25秒は前処理だけで予算を使ったケースを除く試験条件。30秒は取消し開始期限で、ドライバの取消し確認等が応答完了に加わり得る。[製品の期限・エラー伝播](../../main.go) ／ [Goでの原因と共有Txの照合](../../stage04_t08_deadline_test.go)
+固定製品の `sqlLifetime` は最初のSQLから共有Tx全体を30秒に制限する。実行・行読取り・CloseでGoの `errors.Is(context.DeadlineExceeded)` に一致する場合、`sqlJSException` が取消しオブジェクトをJSへ渡す。JSが型と固定の接頭辞・全文を照合して安全な分類だけを出す。deadlineは共通エラー、進捗 `prior-one → enter-target/<製品SPID> → sql-deadline`、要求の単調時計で29.5秒以上65秒未満、製品ログの対象開始から分類まで25秒以上をすべて要求する。25秒は前処理だけで予算を使ったケースを除く試験条件。30秒は取消し開始期限で、ドライバの取消し確認等が応答完了に加わり得る。[製品の期限・エラー伝播](../../main.go) ／ [Goでの原因と共有Txの照合](../../stage04_t08_deadline_test.go)
 
 | 別の原因・観測限界 | 記録・判定 |
 | --- | --- |
@@ -62,9 +62,9 @@
 
 初回の失敗で後続要求を停止し、送信前・不明・送信済み、検査可能な応答を受信したか、時刻と最初の理由を保持する。製品は正常時EOF・終了0、異常時は必要に応じ強制停止して回収する。可能なら観測器との同期・所有を確認し、制御Txを解放して独立接続で確定行を診断する。送信済み・送信不明の書込みを再送しない。観測器が拒否した場合や通信の同期が失われた場合は新しい試験命令を送らない。親のEOFでも観測器自身が後始末し、親が停止した場合の保持Txには110秒の自動取消しがある。
 
-観測器は各所有表をロックしてobject_idを再照合し、DROPのコミット後に不存在とTx深さ0を検査する。作表途中で所有が不明なら存在照会だけを行う。後始末失敗・応答喪失時は未確認として最初の失敗と併記する。完了には両プロセスの正常終了・回収、後始末、秘密情報検査、一時資材削除が必要。証跡には固定分類、時刻、既知キーの存在判定、件数・一致判定だけを用い、応答原文・生ログ・接続文字列を転記しない。[制御通信](../../tools/sqlserver-t08/live/control.py) ／ [実行と保存](../../tools/sqlserver-t08/live/run_live.py)
+観測器は各所有表をロックしてobject_idを再照合し、DROPのコミット後に不存在とTx深さ0を検査する。作表を取り消し、接続を安全に使える場合だけ、両表の不存在を照会する。解放結果やDDLの確定状態が不明なら照会も停止する。後始末失敗・応答喪失時は未確認として最初の失敗と併記する。完了には両プロセスの正常終了・回収、後始末、秘密情報検査、一時資材削除が必要。証跡には固定分類、時刻、既知キーの存在判定、件数・一致判定だけを用い、応答原文・生ログ・接続文字列を転記しない。[制御通信](../../tools/sqlserver-t08/live/control.py) ／ [実行と保存](../../tools/sqlserver-t08/live/run_live.py)
 
-## 今回のオフライン実測
+## 初回準備時のオフライン実測（d447e33）
 
 | 環境・試験 | 実測結果 |
 | --- | --- |
@@ -76,6 +76,58 @@
 | 検査・試験中の修正 | Goの初回統合計測ではSQLite定数SELECTの列型が空で、対象Queryの前に停止した。試験用にINTメタデータを返す既存ドライバ部品を使い、固定JSと製品経路で期限まで到達した。模擬TDSはサンドボックスのbind制限で一度停止し、ローカル模擬のみを許可して成功。リンク時の既知のmacOS 13.0／12.3警告あり。go vet、gofmt、Python・JS・シェル構文、資材ハッシュを確認 |
 
 [Goの追加計測](../../stage04_t08_deadline_test.go) ／ [観測器の単体試験](../../tools/sqlserver-t08/live/observer/main_test.go) ／ [合成回帰](../../tools/sqlserver-t08/live/test_live.py) ／ [SQLite予行](../../tools/sqlserver-t08/live/rehearse.py)
+
+<a id="t08-ab-review"></a>
+
+## T08-AB-01〜03の修正と再検証
+
+開始時の `feature/sqlserver` のHEAD、追跡先、リモート先端は `d447e33569e82e6e96a92ec1185265006811a7e1` で一致し、作業ツリーはクリーンだった。
+
+ChatGPTは開始コミットの1コミット・19ファイルを確認した。Aの受理記録と候補補完の構成、製品・制御の各1接続、items・gateの分離、NOWAIT対照、30／65／110秒の区別、期限原因と時間の照合、ロック保持中・解放後の正常要求、共有JS Txの深さ・状態について追加の修正要求はなかった。Linuxで追加15件・Aの14件・既存106件のハッシュ一致とPython回帰81件の成功を確認した。合成観測器、実際のJSとPythonの制御、Bash・ZshのGit異常対照から次の3件を指摘した。ChatGPT側の検証範囲にGo試験、Mac候補起動、実SQL Server接続は含まれない。以下はCodexがMac上で行った再現・再検証の記録である。
+
+### T08-AB-01（P2）　解放失敗後のSQLと後始末判定
+
+旧観測器はRollbackの成否を調べる前にTxハンドルを消し、cleanupではハンドルの欠落を解放済みとして扱った。次表はGoの試験ドライバで、先行命令の後にcleanupを実行した実測。数値は順に **後続の照会／追加Begin／DROP** の回数。先行するrelease自体の状態照会は除き、cleanup内での解放照会は含めた。全行でドライバのロックTxのRollbackは1回、接続Closeは1回だった。照会・DROPの数は試験ドライバへの到達回数である。
+
+| 条件 | 修正前のcleanupと回数 | 修正後のcleanupと回数 |
+| --- | --- | --- |
+| 正常なrelease | 成功、6／2／2 | 成功、6／2／2。解放後の深さ・状態0、両表の削除・不存在を確認 |
+| 明示releaseでRollback失敗 | 成功、6／2／2 | 未確認、0／0／0 |
+| 診断用settleでRollback失敗 | 成功、6／2／2 | 未確認、0／0／0 |
+| cleanup内部でRollback失敗 | 失敗しても6／2／2 | 未確認、0／0／0 |
+| Rollback後の深さ1、状態−1、または照会の通信異常（個別3条件） | 各回成功、6／2／2 | 各回未確認、0／0／0。値不一致と通信異常を分類 |
+| 110秒で自動取消し後、明示release。再利用不可の試験接続 | 失敗、0／0／0 | 未確認、0／0／0 |
+| 同じ期限、再利用可能な試験接続 | 成功、6／2／2 | 未確認、0／0／0 |
+| 保持中に親がEOF | 子内部で解放・削除、7／2／2 | 同じ7／2／2。親へ後始末応答を送らず終了 |
+
+Go 1.27.4の `database/sql` はTxの完了を一度だけ取得してドライバのRollbackを呼ぶ。自動取消しが先に完了フラグを立てると、明示Rollbackには `sql.ErrTxDone` が返り得る。固定ドライバv1.12.0はセッション再利用のインターフェースを実装し、通常のRollbackでは送信・応答処理、既にサーバー側で終了した場合には送信を省く経路がある。今回、ドライバの自動Rollbackを応答前で止めて明示解放を重ねる試験でも、明示側は未確認、追加照会・Begin・DROPは0、ドライバRollbackとCloseは各1回だった。実DB側での解放時刻は未観測である。
+
+観測器は `not_started`、`held`、`released` のほか、開始不明、Rollback失敗、自動取消し等による結果不明、状態不一致、状態照会失敗を保持する。`released` にはRollback成功と同じ専有接続の深さ・状態0の両方が必要。失敗後はSQL・再解放を止め、専有接続・プールを閉じる。終了応答にはitems・gate別の到達点（未作成、未確認、所有照合済み、DROPコミット済み、削除後不存在、または作表取消し後の不存在）、接続解放とプール終了の判定が残る。片方を削除した後で他方の所有・DROP・不存在照会が失敗する3条件では、最初の表だけが削除・不存在確認済みだった。接続終了による自動消滅は不存在確認に数えない。[観測器](../../tools/sqlserver-t08/live/observer/main.go) ／ [命令順・EOF・競合・表別の試験](../../tools/sqlserver-t08/live/observer/main_test.go)
+
+親実行器と合成子を通した旧版では、release失敗・先行要求失敗後のsettle失敗の2条件とも、終了1・FAILだがcleanupは「確認済み」。同期喪失は旧版も未確認だった。修正後は両命令の失敗をイベントと `release_unconfirmed` に保持し、後から詳細付きの成功応答が来ても未確認となる。詳細のない成功、所有表証跡の欠落、開いたプール、観測器自身の後始末失敗も成功扱いにしない。同期喪失時はcleanup未送信、子を回収し、最初の要求失敗を保持した。親の総合確認には、記録済みのロック状態、表別の証跡、接続・プールの終了、観測器の正常終了・回収、起動済み製品の回収、一時資材削除が必要である。[親側の照合](../../tools/sqlserver-t08/live/control.py) ／ [結果保存までの合成試験](../../tools/sqlserver-t08/live/test_ab_review.py)
+
+### T08-AB-02（P2）　対象SQLの直前に照合するSPID
+
+旧JSの大小比較には暗黙の型変換があった。Macで実際の `deadline.js` と `suite.sequence` に32通りを与えた。修正前は正常3通りに加え、SPID欠落、undefined、文字列「e」「12」、true、0.55、32768、観測器と同じ8、余分な列、配列に似たオブジェクトの10通りでも対象SQLが1回呼ばれ、合成16要求が終了した。他の異常19通りでは対象SQLに到達しなかった。
+
+修正後は19・下限1・上限32767の3通りだけが対象SQLに進み、16要求が完了。異常29通りはすべて先行INSERT後の状態照合で停止し、対象SQL・後続試験要求は各0回だった。0・負数・null・false、行数違い、depth・state・lock_waitの欠落、型違い、値違いも含む。観測器のidentityで得たSPIDを試験内の入力として渡し、JSは状態SELECTの1行・4列、整数SPIDの範囲と相違、整数1／1／−1を照合する。通過時にだけ製品SPIDを固定進捗に付加し、親も形式・範囲・順序を検査して `session`、`depth`、`state`、`lock_wait`、`health_match` を保存する。起動時・期限時・回復時の製品SPID間に同一条件は設けていない。
+
+固定製品のstdioディスパッチを通したGo計測では、同一SPIDの異常対照で先行Exec・件数1・状態Query・Rollback、対象Query 0、別接続から残存0、InUse=0を確認した。同じプールの正常対照では対象Query到達から仮想30秒で取消し、先行行0、接続返却、直後の正常要求成功を確認した。SPIDの一致から物理接続の再利用を推定しない。[期限判定JS](../../tools/sqlserver-t08/live/deadline.js) ／ [親の進捗検査](../../tools/sqlserver-t08/live/suite.py) ／ [製品経路の計測](../../stage04_t08_deadline_test.go)
+
+### T08-AB-03（P3）　MacのGit事前確認
+
+旧版ではGitコマンドの出力を直接比較した。Bash・Zshとも、statusが128・出力なしの場合と、ブランチ・HEAD・追跡先名・追跡先コミットの取得に失敗しつつ期待どおりの文字を出す場合に、live・checkがどちらも段階1を通過した。statusが128・出力ありの場合は停止したが、取得失敗の表示がなかった。
+
+修正後は各取得の終了結果を先に検査し、成功時にだけ出力を比較する。各シェルで既存9条件とGit異常6条件×2モード、計21条件を確認。Git異常12条件はいずれも段階1で理由を表示して終了1、模擬実行器・パスワード入力・DB接続は各0回。正常時は指定モードだけを1回起動し、子の終了コードを `T08_exit` で表示した。[Mac手順](../../tools/sqlserver-t08/live/run_mac.sh) ／ [Bash・Zsh回帰](../../tools/sqlserver-t08/live/test_live.py)
+
+### Macでの再検証と残件
+
+- 関連Go試験・観測器単体は通常・raceとも各3回成功。既存の同時実行異常対照6件、HTTPハンドラ異常対照5条件×2順序、SQLite検索異常対照5件も所定の判定だった。
+- Python 3.12.14のT03〜T08は6／4／24／15／17／6件、A補完・Bは既存9件と追加3件で、合計84件すべて成功した。追加試験は実JSの状態32条件、進捗形式・順序の異常、親子通信から結果保存までの8条件を含む。
+- 固定macOS ARM64候補のSQLite予行は、受理済みAが10要求・20観測、追加資材がAの10要求・20観測とBの5要求・5観測。いずれも最終8行、EOF終了0・回収・一時資材削除。追加予行では先行51が残らず、同じ子で回復した。予行のSPID・状態列は合成であり、実SQL Serverでのロック競合・待機・取消しは未実施である。
+- 固定ZIP・本体、更新した追加16件、受理済みAの14件と既存106件のハッシュを照合。Go vet、gofmt、Python・JS・Bash・Zsh構文を確認した。
+- 試験作成中に模擬コネクタの埋込みでCloseを二重計数したため、名前付きフィールドにして修正前後を再計測した。新規Python試験とT05の同名モジュールが競合したため、T08専用のファイル名に変更して全件成功。既存のローカル模擬TDS行観測は初回にサンドボックスがbindを拒否し、ループバックでの模擬試験だけを許可して再実行し成功した。Goリンク時に既知のmacOS対象版13.0／12.3の警告が出た。
+- T08-Aの既存準備は受理済み。Aの実DB補完とBは再レビュー待ちであり、T08全体・段階04全体は未判定。T02-Bの保留、T08-C、T09以降、段階05の状態は従来どおり。
 
 ## 後日のMac実施手順
 
@@ -104,8 +156,8 @@
 ```bash
 export GOWORK=off GOTOOLCHAIN=local GOPROXY=off
 shasum -a 256 -c tools/sqlserver-t08/live/assets.sha256
-go test -mod=readonly -count=3 -run '^TestT08(DeadlineJS|StdioDeadline|Controller|ReadOnly)$' . ./tools/sqlserver-t08/live/observer
-go test -mod=readonly -race -count=3 -run '^TestT08(DeadlineJS|StdioDeadline|Controller|ReadOnly)$' . ./tools/sqlserver-t08/live/observer
+go test -mod=readonly -count=3 -run '^TestT08' . ./tools/sqlserver-t08/live/observer
+go test -mod=readonly -race -count=3 -run '^TestT08' . ./tools/sqlserver-t08/live/observer
 python3 -E -s -B -m unittest discover -s tools/sqlserver-t08/live
 python3 -E -s -B tools/sqlserver-t08/live/rehearse.py
 ```

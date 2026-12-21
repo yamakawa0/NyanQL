@@ -48,7 +48,7 @@ class Peer:
     def request_limit(self, msg, markers, timeout):
         self.mutation_row["send_state"] = "送信済み"
         arg = msg["params"]["arguments"]
-        step = next(iter(arg.values()))
+        step = arg["step"] if "step" in arg else arg["lane"]
         self.writes.append((msg["id"], step))
         self.events = []
         if step in s.offline.READ_EXPECTED:
@@ -75,7 +75,7 @@ class Peer:
             if self.fault == "partial":
                 return result({"rows": [{"id": 1}]})
             self.clock += 2 if self.fault == "early" else 30
-            labels = ["prior-one", "enter-target", "sql-deadline"]
+            labels = ["prior-one", "enter-target/19", "sql-deadline"]
             if self.fault in ("unknown", "lock_timeout"):
                 labels[-1] = "cause-unknown" if self.fault == "unknown" else "server-lock-timeout"
             if self.fault == "missing_prior":
@@ -171,6 +171,16 @@ class CombinedTests(unittest.TestCase):
                     {"reference_match": fault != "identity", "session": 9})
                 if fault in ("both", "cleanup"):
                     observer.close.side_effect = s.a.Failure("後始末応答なし")
+                def fake_observer(args, env, markers, report):
+                    if fault not in ("both", "cleanup"):
+                        def close():
+                            report.update(observer_reaped=True, observer_exit=0,
+                                          observer_cleanup={"lock_state": "not_started", "connection_released": True,
+                                                            "pool_closed": True, "tables": dict.fromkeys(("gate", "items"), "not_created")})
+                            if fault == "release":
+                                report["release_unconfirmed"] = "release"
+                        observer.close.side_effect = close
+                    return observer
                 product = Mock()
                 if fault in ("release", "both"):
                     product.side_effect = s.a.Failure("制御ロック未解放")
@@ -178,7 +188,7 @@ class CombinedTests(unittest.TestCase):
                     product.side_effect = KeyboardInterrupt()
                 for obj, name, value in [
                     (s.b, "ROOT", Path(tmp)), (s, "verify", lambda: {}), (s, "build", lambda work: Path(__file__)),
-                    (s, "Observer", lambda *args: observer), (runner, "run_product", product),
+                    (s, "Observer", fake_observer), (runner, "run_product", product),
                     (runner.ssl, "SSLContext", Mock()), (s.b, "read_password", lambda: "synthetic-secret"),
                     (runner.sys.stdin, "isatty", lambda: True), (runner.sys.stderr, "isatty", lambda: True),
                     (runner.platform, "system", lambda: "Darwin"), (runner.platform, "machine", lambda: "arm64"),
@@ -196,7 +206,7 @@ class CombinedTests(unittest.TestCase):
                 self.assertTrue(record["fixtures_removed"])
                 self.assertEqual(product.call_count, int(fault not in ("identity", "check")))
                 self.assertEqual(observer.close.call_count, 1)
-                self.assertEqual(record["cleanup"], "未確認" if fault in ("both", "cleanup") else "確認済み")
+                self.assertEqual(record["cleanup"], "未確認" if fault in ("both", "release", "cleanup") else "確認済み")
                 if mode == "check":
                     self.assertEqual((record["status"], record["runs"], record["objects"]), ("completed", [], {}))
                 if fault in ("both", "release"):
@@ -272,7 +282,14 @@ class CombinedTests(unittest.TestCase):
                 path = fake / name
                 path.write_text("#!/bin/bash\n" + script)
                 path.chmod(0o700)
-            shim("git", """case "$*" in
+            shim("git", """case "$fault:$*" in
+  'status_empty:status --porcelain') exit 128 ;;
+  'status_output:status --porcelain') echo changed; exit 128 ;;
+  'branch:rev-parse --abbrev-ref HEAD') echo feature/sqlserver; exit 128 ;;
+  'head:rev-parse HEAD'|'upstream_hash:rev-parse @{u}') echo "$approved"; exit 128 ;;
+  'upstream:rev-parse --abbrev-ref --symbolic-full-name @{u}') echo origin/feature/sqlserver; exit 128 ;;
+esac
+case "$*" in
   'rev-parse --abbrev-ref HEAD') echo feature/sqlserver ;;
   'rev-parse --abbrev-ref --symbolic-full-name @{u}') echo origin/feature/sqlserver ;;
   'status --porcelain') if test "$fault" = dirty; then echo changed; fi ;;
@@ -283,7 +300,7 @@ esac
             shim("go", """if test "$1" = version; then echo 'go version go1.27.4 darwin/arm64'; else echo 'github.com/microsoft/go-mssqldb v1.12.0'; fi""")
             shim("lsof", """if test "$fault" = other; then echo cssh-agent; else echo cssh; fi
 if test "$fault" != absent; then echo n127.0.0.1:11433; fi""")
-            shim("python3", """if [[ "$*" == *run_live.py* ]]; then echo "${!#}" >> "$trace"; test "$fault" != child; else test "$fault" != digest; fi""")
+            shim("python3", """if [[ "$*" == *run_live.py* ]]; then echo "${!#}" >> "$trace"; printf '%s\\n' password db >> "$downstream"; test "$fault" != child; else test "$fault" != digest; fi""")
             src = (s.HERE / "run_mac.sh").read_text()
             script = root / "preflight.sh"
             script.write_text(src.replace("/Users/tota/workspace/codex/NyanQL", tmp)
@@ -294,14 +311,23 @@ if test "$fault" != absent; then echo n127.0.0.1:11433; fi""")
                 path = shutil.which(shell)
                 if not path:
                     continue
+                git_faults = ("status_empty", "status_output", "branch", "head", "upstream", "upstream_hash")
                 for fault, args, called, ok in [("", [], ["live"], True), ("", ["check"], ["check"], True),
                         ("", [""], [], False), ("", ["unexpected"], [], False), ("dirty", [], [], False),
                         ("digest", [], [], False), ("other", [], [], False), ("absent", [], [], False),
-                        ("child", [], ["live"], False)]:
+                        ("child", [], ["live"], False)] + [
+                            (failure, [mode], [], False) for failure in git_faults for mode in ("live", "check")]:
                     with self.subTest(shell=shell, fault=fault, args=args):
                         trace.write_text("")
-                        env = {"PATH": str(fake) + ":/usr/bin:/bin", "fault": fault, "approved": commit, "trace": str(trace)}
+                        downstream = root / "downstream"
+                        downstream.write_text("")
+                        env = {"PATH": str(fake) + ":/usr/bin:/bin", "fault": fault, "approved": commit, "trace": str(trace),
+                               "downstream": str(downstream)}
                         out = subprocess.run([path, script, commit, *args], env=env, capture_output=True, text=True, timeout=8)
+                        if fault in git_faults:
+                            self.assertNotIn("2. macOS", out.stdout)
+                            self.assertIn("取得できません", out.stderr)
                         self.assertEqual(trace.read_text().splitlines(), called)
+                        self.assertEqual(downstream.read_text().splitlines(), ["password", "db"] * len(called))
                         self.assertEqual(out.returncode == 0, ok)
                         self.assertIn("T08_exit=" + str(out.returncode), out.stdout)

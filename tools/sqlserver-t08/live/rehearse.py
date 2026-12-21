@@ -83,10 +83,10 @@ def rehearse():
                         def check(reply, logs, row):
                             if step == "deadline":
                                 s.same(reply, s.t05.ERROR, "SQLite異常の共通応答")
-                                s.same(s.progress(logs, row), ["prior-one", "enter-target", "cause-unknown"], "SQLite異常の区別")
+                                s.same(s.progress(logs, row, 21), ["prior-one", "enter-target", "cause-unknown"], "SQLite異常の区別")
                             else:
                                 s.check_b(reply, logs, step, row, 21)
-                        s.invoke(session, report, "SQLite", "deadline_case", {"step": step}, markers, check, 8)
+                        s.invoke(session, report, "SQLite", "deadline_case", {"step": step, "observer_spid": 21}, markers, check, 8)
                         s.same(observer.execute("SELECT id,label FROM " + items + " ORDER BY id LIMIT 9").fetchall(),
                                s.offline.SAVED, "先行51の取消し・8行維持")
                     child.stdin.close()

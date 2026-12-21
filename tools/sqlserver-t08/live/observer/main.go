@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -29,18 +30,56 @@ type reply map[string]any
 type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
+
+// ロックTxの終了は一方向。失敗後は同じ接続にSQLを発行しない。
+type lockState string
+
+const (
+	notStarted       lockState = "not_started"
+	lockHeld         lockState = "held"
+	released         lockState = "released"
+	beginUnknown     lockState = "begin_unconfirmed"
+	rollbackFailed   lockState = "rollback_failed"
+	rollbackUnknown  lockState = "rollback_unconfirmed"
+	stateMismatch    lockState = "state_mismatch"
+	stateQueryFailed lockState = "state_query_failed"
+)
+
 type control struct {
-	conn       *sql.Conn
-	prefix     string
-	session    int
-	authorized bool
-	readOnly   bool
-	ids        map[string]int
-	pending    bool
-	held       *sql.Tx
-	cancel     context.CancelFunc
+	conn         *sql.Conn
+	prefix       string
+	session      int
+	authorized   bool
+	readOnly     bool
+	ids          map[string]int
+	pending      bool
+	lockState    lockState
+	tables       map[string]string
+	ddlUncertain bool
+	held         *sql.Tx
+	cancel       context.CancelFunc
 }
 
+func (c *control) state() lockState {
+	if c.lockState == "" {
+		return notStarted
+	}
+	return c.lockState
+}
+func (c *control) safe() bool {
+	switch c.state() {
+	case notStarted, lockHeld, released:
+		return !c.ddlUncertain
+	}
+	return false
+}
+
+// Commitを試みた後は応答不明でも追加のDDLを行わない。
+func (c *control) finishDDL(tx *sql.Tx, commitAttempted *bool) {
+	if !*commitAttempted && tx.Rollback() != nil {
+		c.ddlUncertain = true
+	}
+}
 func (c *control) name(side string) string { return c.prefix + side }
 func (c *control) ident(ctx context.Context) (reply, error) {
 	var db, user, ver, edition string
@@ -73,7 +112,8 @@ func (c *control) create(ctx context.Context) (reply, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	commitAttempted := false
+	defer c.finishDDL(tx, &commitAttempted)
 	ids := map[string]int{}
 	for _, side := range sides {
 		name := c.name(side)
@@ -102,7 +142,9 @@ func (c *control) create(ctx context.Context) (reply, error) {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO ["+c.name("gate")+"] VALUES (1,N'制御')"); err != nil {
 		return nil, err
 	}
+	commitAttempted = true
 	if err := tx.Commit(); err != nil {
+		c.ddlUncertain = true
 		return nil, err
 	}
 	c.ids = ids
@@ -142,8 +184,10 @@ func (c *control) lock(ctx context.Context) error {
 	tx, err := c.conn.BeginTx(lease, nil)
 	if err != nil {
 		cancel()
+		c.lockState = beginUnknown
 		return err
 	}
+	c.lockState = lockHeld
 	c.held = tx
 	c.cancel = cancel
 	// 行を実際に取得してから所有IDを照合。取消しの対象となる表と先行INSERT先を分ける。
@@ -185,19 +229,29 @@ func (c *control) heldState(ctx context.Context) error {
 	return nil
 }
 func (c *control) release(ctx context.Context) error {
+	if c.state() != lockHeld {
+		return mismatch
+	}
 	err := c.held.Rollback()
 	c.cancel()
 	c.held = nil
 	if err != nil {
+		c.lockState = rollbackFailed
+		if errors.Is(err, sql.ErrTxDone) {
+			c.lockState = rollbackUnknown
+		}
 		return err
 	}
 	var depth, state int
 	if err = c.conn.QueryRowContext(ctx, "SELECT @@TRANCOUNT,XACT_STATE()").Scan(&depth, &state); err != nil {
+		c.lockState = stateQueryFailed
 		return err
 	}
 	if depth != 0 || state != 0 {
+		c.lockState = stateMismatch
 		return mismatch
 	}
+	c.lockState = released
 	return nil
 }
 func (c *control) drop(ctx context.Context, side string) error {
@@ -205,7 +259,8 @@ func (c *control) drop(ctx context.Context, side string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	commitAttempted := false
+	defer c.finishDDL(tx, &commitAttempted)
 	var count int64
 	name := c.name(side)
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT_BIG(*) FROM ["+name+"] WITH (TABLOCKX,HOLDLOCK)").Scan(&count); err != nil {
@@ -214,13 +269,21 @@ func (c *control) drop(ctx context.Context, side string) error {
 	if err := c.owned(ctx, tx, side); err != nil {
 		return err
 	}
+	c.tables[side] = "owner_verified"
 	if _, err := tx.ExecContext(ctx, "DROP TABLE ["+name+"]"); err != nil {
 		return err
 	}
+	commitAttempted = true
 	if err := tx.Commit(); err != nil {
+		c.ddlUncertain = true
 		return err
 	}
-	return c.absent(ctx, side)
+	c.tables[side] = "drop_committed"
+	if err := c.absent(ctx, side); err != nil {
+		return err
+	}
+	c.tables[side] = "dropped_absent"
+	return nil
 }
 func (c *control) absent(ctx context.Context, side string) error {
 	var id sql.NullInt64
@@ -236,22 +299,32 @@ func (c *control) absent(ctx context.Context, side string) error {
 func (c *control) cleanup() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*timeout)
 	defer cancel()
-	ok := true
-	if c.held != nil && c.release(ctx) != nil {
-		ok = false
+	c.tables = map[string]string{}
+	for _, side := range sides {
+		c.tables[side] = "not_created"
+		if c.pending || c.ids[side] != 0 {
+			c.tables[side] = "unverified"
+		}
+	}
+	if !c.safe() || (c.state() == lockHeld && c.release(ctx) != nil) {
+		return false
 	}
 	for _, side := range sides {
 		if c.pending {
 			if c.absent(ctx, side) != nil {
-				ok = false
+				return false
 			}
+			c.tables[side] = "absent_without_drop"
 		} else if c.ids[side] != 0 && c.drop(ctx, side) != nil {
-			ok = false
+			return false
 		}
 	}
-	return ok
+	return true
 }
 func (c *control) command(ctx context.Context, cmd string) (reply, error) {
+	if !c.safe() {
+		return nil, mismatch
+	}
 	if cmd == "identity" && c.session == 0 {
 		return c.ident(ctx)
 	}
@@ -279,25 +352,23 @@ func (c *control) command(ctx context.Context, cmd string) (reply, error) {
 	case "rows":
 		return c.rows(ctx)
 	case "lock":
-		if c.held == nil {
+		if c.state() == notStarted {
 			return reply{}, c.lock(ctx)
 		}
 	case "held":
 		return reply{}, c.heldState(ctx)
 	case "settle":
-		if c.held == nil {
+		if c.state() == notStarted || c.state() == released {
 			return reply{}, nil
 		}
 		return reply{}, c.release(ctx)
 	case "release":
-		if c.held != nil {
-			return reply{}, c.release(ctx)
-		}
+		return reply{}, c.release(ctx)
 	}
 	return nil, mismatch
 }
 
-func run() (success bool) {
+func run() bool {
 	if len(os.Args) != 4 || (os.Args[3] != "check" && os.Args[3] != "live") || !regexp.MustCompile("^[a-f0-9]{32}$").MatchString(os.Args[1]) {
 		return false
 	}
@@ -316,39 +387,44 @@ func run() (success bool) {
 	pool := sql.OpenDB(connector)
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(0)
-	defer func() {
-		if pool.Close() != nil || pool.Stats().OpenConnections != 0 {
-			success = false
-		}
-	}()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	conn, err := pool.Conn(ctx)
 	cancel()
 	if err != nil {
+		pool.Close()
 		return fail("connect")
 	}
-	defer func() {
-		if conn.Close() != nil || pool.Stats().InUse != 0 {
-			success = false
-		}
-	}()
 	ctx, cancel = context.WithTimeout(context.Background(), timeout)
 	_, err = conn.ExecContext(ctx, "SET IMPLICIT_TRANSACTIONS OFF; SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
 	cancel()
 	if err != nil {
+		conn.Close()
+		pool.Close()
 		return fail("setup")
 	}
 	c := control{conn: conn, readOnly: os.Args[3] == "check", prefix: "##nyanql_t08_" + os.Args[1] + "_"}
-	if enc.Encode(reply{"ok": true, "ready": true}) != nil {
-		return false
+	return c.serve(os.Stdin, enc, pool)
+}
+
+func (c *control) serve(in io.Reader, enc *json.Encoder, pool *sql.DB) bool {
+	finish := func(send bool) bool {
+		ok := c.cleanup()
+		connErr := c.conn.Close()
+		connReleased := (connErr == nil || errors.Is(connErr, sql.ErrConnDone)) && pool.Stats().InUse == 0
+		poolClosed := pool.Close() == nil && pool.Stats().OpenConnections == 0
+		ok = ok && connReleased && poolClosed
+		evidence := reply{"lock_state": c.state(), "tables": c.tables, "connection_released": connReleased, "pool_closed": poolClosed}
+		return send && enc.Encode(reply{"ok": ok, "cleanup": evidence}) == nil && ok
 	}
-	scan := bufio.NewScanner(os.Stdin)
+	if enc.Encode(reply{"ok": true, "ready": true}) != nil {
+		return finish(false)
+	}
+	scan := bufio.NewScanner(in)
 	failed := false
 	for scan.Scan() {
 		cmd := scan.Text()
 		if cmd == "cleanup" {
-			ok := c.cleanup()
-			return enc.Encode(reply{"ok": ok}) == nil && ok
+			return finish(true)
 		}
 		if failed {
 			break
@@ -362,12 +438,14 @@ func run() (success bool) {
 		} else {
 			res["ok"] = true
 		}
+		if cmd == "release" || cmd == "settle" || cmd == "lock" {
+			res["lock_state"] = c.state()
+		}
 		if enc.Encode(res) != nil {
 			break
 		}
 	}
-	c.cleanup()
-	return false
+	return finish(false)
 }
 func main() {
 	signal.Ignore(syscall.SIGPIPE)

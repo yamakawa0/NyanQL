@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import suite as s
+from control import verify_cleanup
 
 a, b, t05 = s.a, s.b, s.t05
 
@@ -61,7 +62,7 @@ def run_product(work, env, obs, tools, private, markers, report):
                     logs = session.logs(markers)
                     last = report.get("runs", [])[-1:]
                     if last and last[0]["section"] == "B" and "progress" not in last[0]:
-                        s.progress(logs, last[0])
+                        s.progress(logs, last[0], report["observer_session"])
                 except (Exception, KeyboardInterrupt) as exc:
                     report["output_inspection_failure"] = t05.failure(exc)
                     if report["output_inspection_failure"] == "privacy":
@@ -77,6 +78,7 @@ def run(mode):
               "macos": platform.mac_ver()[0], "arch": platform.machine(), "phase": "同一性",
               "status": "FAIL", "A": "未実施", "B": "未実施", "runs": [], "objects": {}, "observer_events": [],
               "privacy": "未確認", "cleanup": "未開始"}
+    cleanup_verified = False
     work = secret = None
     try:
         s.require((platform.system(), platform.machine()) == ("Darwin", "arm64"), "対象OS・CPU")
@@ -125,12 +127,14 @@ def run(mode):
             finally:
                 try:
                     obs.close()
-                    report["cleanup"] = "確認済み"
+                    verify_cleanup(report)
+                    cleanup_verified = True
                 except (Exception, KeyboardInterrupt) as exc:
                     report["cleanup_failure"] = t05.failure(exc)
                     report.setdefault("reason", report["cleanup_failure"])
             report["phase"] = "観測器回収・後始末"
-            s.require(report["cleanup"] == "確認済み", "後始末未確認")
+            s.require(cleanup_verified, "後始末未確認")
+        s.require(not work.exists(), "一時資材削除未確認")
         report.update(status="completed", phase="完了")
     except (Exception, KeyboardInterrupt) as exc:
         report.setdefault("reason", t05.failure(exc))
@@ -142,6 +146,8 @@ def run(mode):
         if report["reason"] == "中断":
             report["status"] = "interrupted"
     report.update(ended=a.now(), fixtures_removed=work is None or not work.exists())
+    if cleanup_verified and report["fixtures_removed"]:
+        report["cleanup"] = "確認済み"
     saved = b.save(dest, report, [secret] if secret else [])
     return 0 if saved and report["status"] == "completed" and report["fixtures_removed"] else 1
 

@@ -9,11 +9,20 @@ t08_preflight() (
     t08_mode=${2-live}
     case "$t08_mode" in live|check) ;; *) exit 1 ;; esac
     [[ "$1" =~ ^[0-9a-f]{40}$ ]]
-    test "$(git rev-parse --abbrev-ref HEAD)" = feature/sqlserver
-    test "$(git rev-parse HEAD)" = "$1"
-    test "$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}')" = origin/feature/sqlserver
-    test "$(git rev-parse '@{u}')" = "$1"
-    test -z "$(git status --porcelain)"
+    t08_git_check() {
+        local label="$1" expected="$2" actual
+        shift 2
+        actual="$(git "$@")" || { printf '%sを取得できませんでした。\n' "$label" >&2; return 1; }
+        if [ "$actual" != "$expected" ]; then
+            printf '%sが開始条件と一致しません。\n' "$label" >&2
+            return 1
+        fi
+    }
+    t08_git_check ブランチ feature/sqlserver rev-parse --abbrev-ref HEAD
+    t08_git_check HEAD "$1" rev-parse HEAD
+    t08_git_check 追跡先 origin/feature/sqlserver rev-parse --abbrev-ref --symbolic-full-name '@{u}'
+    t08_git_check 追跡先コミット "$1" rev-parse '@{u}'
+    t08_git_check 作業ツリーの状態 '' status --porcelain
     echo '2. macOS、Python、Go、ドライバ、固定資材を照合'
     test "$(uname -sm)" = "Darwin arm64"
     t08_python="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"

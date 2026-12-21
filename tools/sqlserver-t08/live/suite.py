@@ -16,7 +16,7 @@ require, same = a.require, t05.same
 from control import Observer, build
 
 WATCH = 65
-FILES = ("control.py", "suite.py", "run_live.py", "test_live.py", "run_mac.sh", "rehearse.py", "observer/main.go",
+FILES = ("control.py", "suite.py", "run_live.py", "test_live.py", "test_ab_review.py", "run_mac.sh", "rehearse.py", "observer/main.go",
          "observer/main_test.go", "deadline.js", "write.js", "target.sql", "nowait.sql", "health.sql")
 
 
@@ -112,19 +112,29 @@ def check_rows(obs, expected, record, field):
     actual["matches"] = True
 
 
-def progress(logs, row):
-    allowed = {"prior-one", "enter-target", "sql-deadline", "cause-unknown", "server-lock-timeout",
+def progress(logs, row, observer_spid):
+    allowed = {"prior-one", "sql-deadline", "cause-unknown", "server-lock-timeout",
                "other-server-error", "connection-timeout", "network-error", "sql-canceled"}
     result = row["progress"] = []
     for e in logs:
-        require(e.get("level") == "DEBUG" and e.get("msg") == "script_console" and e.get("message") in allowed,
-                "未知の進捗ログ")
-        result.append(e["message"])
+        message = e.get("message")
+        require(e.get("level") == "DEBUG" and e.get("msg") == "script_console" and type(message) is str, "未知の進捗ログ")
+        match = re.fullmatch(r"enter-target/([1-9][0-9]{0,4})", message)
+        if match:
+            spid = int(match[1])
+            require(type(observer_spid) is int and 1 <= observer_spid <= 32767
+                    and spid <= 32767 and spid != observer_spid, "期限試験SPID")
+            require(result == ["prior-one"], "対象SQLの進捗順")
+            row.update(session=spid, depth=1, state=1, lock_wait=-1, health_match=True)
+            message = "enter-target"
+        else:
+            require(message in allowed, "未知の進捗ログ")
+        result.append(message)
     return result
 
 
 def check_b(reply, logs, step, row, observer_spid):
-    marks = progress(logs, row)
+    marks = progress(logs, row, observer_spid)
     if step in ("nowait", "deadline"):
         same(reply, t05.ERROR, "期待した共通エラー以外・部分成功")
         want = ["server-lock-timeout"] if step == "nowait" else ["prior-one", "enter-target", "sql-deadline"]
@@ -155,7 +165,7 @@ def check_b(reply, logs, step, row, observer_spid):
 
 def invoke(session, report, section, tool, args, markers, validate, timeout, before=None):
     number = 4 + len(report["runs"])
-    step = next(iter(args.values()))
+    step = args["step"] if "step" in args else args["lane"]
     report[section] = "進行中"
     report["phase"] = section + "/" + step
     row = {"section": section, "step": step, "id": number, "started": a.now(), "status": "FAIL",
@@ -223,7 +233,7 @@ def sequence(session, obs, work, markers, report):
         if step == "after":
             report["phase"] = "B/ロック解放"
             obs.request("release")
-        invoke(session, report, "B", "deadline_case", {"step": step}, markers,
+        invoke(session, report, "B", "deadline_case", {"step": step, "observer_spid": report["observer_session"]}, markers,
                lambda r, logs, row: check_b(r, logs, step, row, report["observer_session"]),
                WATCH if step == "deadline" else 12)
     report["phase"] = "B/先行行の取消し・最終集合"

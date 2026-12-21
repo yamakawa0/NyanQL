@@ -1,4 +1,4 @@
-const nyanAcceptedParams = {"step":""};
+const nyanAcceptedParams = {"step":"","observer_spid":0};
 const step = nyanAllParams.step;
 function runDeadlineCase() {
     if (step === "recover") return {health:nyanRunSQL("./health.sql", {})};
@@ -9,9 +9,16 @@ function runDeadlineCase() {
         if (written.rowsAffected !== 1) throw new Error("先行書込み件数");
         console.log("prior-one");
         const state = nyanRunSQL("./health.sql", {});
-        if (state.length !== 1 || state[0].depth !== 1 || state[0].state !== 1 ||
-            state[0].lock_wait !== -1 || state[0].spid <= 0) throw new Error("共有Tx状態");
-        console.log("enter-target");
+        const observer = nyanAllParams.observer_spid;
+        const validSPID = n => Number.isInteger(n) && n >= 1 && n <= 32767;
+        if (!Array.isArray(state) || state.length !== 1) throw new Error("共有Tx行数");
+        const row = state[0];
+        if (!row || typeof row !== "object" || Array.isArray(row) ||
+            Object.keys(row).length !== 4 ||
+            !["spid", "depth", "state", "lock_wait"].every(k => Object.prototype.hasOwnProperty.call(row, k)) ||
+            !validSPID(observer) || !validSPID(row.spid) || row.spid === observer ||
+            row.depth !== 1 || row.state !== 1 || row.lock_wait !== -1) throw new Error("共有Tx状態");
+        console.log("enter-target/" + row.spid);
     }
     const nowait = step === "nowait" || step === "nowait_before";
     try {

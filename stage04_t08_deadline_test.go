@@ -46,7 +46,7 @@ func TestT08DeadlineJS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			vm := goja.New()
 			var logs, calls []string
-			vm.Set("nyanAllParams", map[string]any{"step": tc.step})
+			vm.Set("nyanAllParams", map[string]any{"step": tc.step, "observer_spid": 8})
 			vm.Set("console", map[string]any{"log": func(s string) { logs = append(logs, s) }})
 			vm.Set("nyanRunSQL", func(call goja.FunctionCall) goja.Value {
 				file := call.Argument(0).String()
@@ -63,7 +63,7 @@ func TestT08DeadlineJS(t *testing.T) {
 			wantLogs := []string{tc.want}
 			wantCalls := []string{"./nowait.sql"}
 			if tc.step == "deadline" {
-				wantLogs = append([]string{"prior-one", "enter-target"}, wantLogs...)
+				wantLogs = append([]string{"prior-one", "enter-target/9"}, wantLogs...)
 				wantCalls = []string{"./first.sql", "./health.sql", "./target.sql"}
 			}
 			if err == nil || !reflect.DeepEqual(logs, wantLogs) || !reflect.DeepEqual(calls, wantCalls) {
@@ -136,8 +136,25 @@ func TestT08StdioDeadline(t *testing.T) {
 		defer func() { db, dbType = old, kind }()
 		logs := captureServiceLogs(t, slog.LevelDebug)
 		tool := MCPToolConfig{Name: "deadline_case", API: "deadline_case"}
+		// 状態応答と制御側SPIDが同じなら、期限待ちに入る前に製品が先行INSERTを取り消す。
 		start := time.Now()
-		reply, err := executeMCPToolForStdio(loaded.Snapshot, tool, map[string]any{"step": "deadline"}, nil)
+		reply, err := executeMCPToolForStdio(loaded.Snapshot, tool, map[string]any{"step": "deadline", "observer_spid": 19}, nil)
+		if err == nil || err.Error() != "Tool execution failed" || reply != nil || !time.Now().Equal(start) {
+			t.Fatal("同一SPIDで対象SQLに到達、または成功応答")
+		}
+		var stopped []string
+		for _, call := range probe.calls {
+			stopped = append(stopped, call.op)
+		}
+		var remaining int
+		if !reflect.DeepEqual(stopped, []string{"Begin", "Exec", "RowsAffected(1)", "Query", "Rollback"}) ||
+			reader.QueryRow("SELECT COUNT(*) FROM t08_items").Scan(&remaining) != nil || remaining != 0 || pool.Stats().InUse != 0 {
+			t.Fatalf("状態不一致後の取消し・接続返却 %v", stopped)
+		}
+		probe.calls = nil
+		logs.Reset()
+		start = time.Now()
+		reply, err = executeMCPToolForStdio(loaded.Snapshot, tool, map[string]any{"step": "deadline", "observer_spid": 8}, nil)
 		if err == nil || err.Error() != "Tool execution failed" || reply != nil || time.Since(start) != 30*time.Second {
 			t.Fatalf("stdio期限・部分応答の不一致、経過 %v", time.Since(start))
 		}
@@ -153,7 +170,7 @@ func TestT08StdioDeadline(t *testing.T) {
 		for _, call := range probe.calls {
 			ops = append(ops, call.op)
 		}
-		if !reflect.DeepEqual(marks, []string{"prior-one", "enter-target", "sql-deadline"}) ||
+		if !reflect.DeepEqual(marks, []string{"prior-one", "enter-target/19", "sql-deadline"}) ||
 			!reflect.DeepEqual(ops, []string{"Begin", "Exec", "RowsAffected(1)", "Query", "対象Query", "Rollback"}) {
 			t.Fatalf("進捗 %v 操作 %v", marks, ops)
 		}
