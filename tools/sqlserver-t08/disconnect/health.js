@@ -1,0 +1,1 @@
+({health: nyanRunSQL("./health.sql", {})});

@@ -1,0 +1,254 @@
+"""レビュー後、Macで1回だけ起動する。書込みは送信状態にかかわらず再実行しない。"""
+from contextlib import ExitStack
+import fcntl
+import json
+import os
+import platform
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from common import HERE, Failure, a, ab, b, now, require, t05, verify
+from control import Observer as BaseObserver
+from remote_t07 import read_reply
+from cases import Session, TOOLS, drive
+from relay import Relay, tunnel_owner
+
+
+class Observer(BaseObserver):
+    def receive(self, cmd, timeout):
+        data = read_reply(self.child.stdout, min(timeout, 12))
+        a.inspect_json(data, self.markers)
+        require(type(data) is dict and type(data.get("ok")) is bool, "観測器応答形式")
+        ok = data.pop("ok")
+        if cmd == "cleanup":
+            require(data.keys() == {"table", "tx_safe", "connection_released", "pool_closed"}
+                    and data["table"] in ("not_created", "owned", "creation_unconfirmed", "owner_verified",
+                                          "drop_committed", "dropped_absent", "creation_absent")
+                    and all(type(data[k]) is bool for k in ("tx_safe", "connection_released", "pool_closed")), "後始末応答形式")
+            self.report["observer_cleanup"] = data
+        else:
+            fields = {"startup": {"ready"}, "identity": {"spid", "match"}, "authorize": set(), "create": {"object_id"}}
+            require(data.keys() == (fields.get(cmd, {"rows", "spid"}) if ok else set()), "観測器固定項目")
+        self.sync = True
+        if not ok:
+            self.rejected = True
+            raise Failure("観測器・" + cmd)
+        return data
+
+    def rows(self, mode):
+        data = self.request(mode)
+        require(type(data["spid"]) is int and data["spid"] == self.report["observer_session"], "観測接続の相違")
+        return data["rows"]
+
+
+def build(work):
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "GOCACHE", "GOMODCACHE", "DEVELOPER_DIR") if k in os.environ}
+    env.update(GOWORK="off", GOTOOLCHAIN="local", GOPROXY="off", GOFLAGS="", GOENV="off")
+    require(subprocess.check_output(["go", "version"], env=env, timeout=10).split()[2] == b"go1.27.4", "観測器Go版")
+    exe = work / "observer"
+    subprocess.run(["go", "build", "-mod=readonly", "-o", exe, "./tools/sqlserver-t08/disconnect/observer"],
+                   cwd=HERE.parents[2], env=env, timeout=180, check=True)
+    meta = subprocess.check_output(["go", "version", "-m", exe], env=env, text=True, timeout=10)
+    require(any(line.split()[:3] == ["dep", "github.com/microsoft/go-mssqldb", "v1.12.0"]
+                for line in meta.splitlines()), "観測器ドライバ版")
+    return exe
+
+
+def write_sql(work, token, object_id):
+    require(re.fullmatch("[a-f0-9]{32}", token) and (object_id is None or
+            type(object_id) is int and -2**31 <= object_id < 2**31 and object_id != 0), "所有ID")
+    table = "##nyanql_t08c_" + token
+    for name in ("first", "second"):
+        raw = (HERE / (name + ".sql")).read_text().strip()
+        (work / (name + ".sql")).write_text(raw.replace("T08C_ID", str(object_id) if object_id else "NULL").replace("T08C", table) + "\n")
+
+
+def fixtures(work, token, port, ca, login, dbname):
+    write_sql(work, token, None)
+    for name in ("connection-info.sql", "connection-info.js", "encryption.sql"):
+        shutil.copyfile(a.T01 / name, work / name)
+    for name in ("health.sql", "health.js", "multi.js", "shared.js"):
+        shutil.copyfile(HERE / name, work / name)
+    api = {"t08": {"type": "mcp", "transport": "stdio", "tools": TOOLS}, "connection_info": {"script": "connection-info.js"},
+           "health": {"script": "health.js"}, "multi_case": {"script": "multi.js"},
+           "shared": {"script": "shared.js"}, "second": {"sql": ["second.sql"]}, "pair": {"sql": ["first.sql", "second.sql"]}}
+    (work / "api.json").write_text(json.dumps(api))
+    cfg = dict(DBType="sqlserver", DBHost="127.0.0.1", DBPort=str(port), DBName=dbname, DBUser=login,
+               DBPasswordEnv=b.PASSWORD, DBCAFile=str(ca), DBTrustServerCertificate=False,
+               MaxOpenConnections=1, MaxIdleConnections=1, log={"EnableLogging": False, "Level": "debug"})
+    (work / "config.json").write_text(json.dumps(cfg))
+
+
+def product(work, env, relay, report, markers, setup):
+    cmd = [str(b.ROOT / a.BINARY), "--config", str(work / "config.json"), "--api", str(work / "api.json"), "--mcp-server", "t08"]
+    with selectors.DefaultSelector() as io, subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
+        report.update(pid=child.pid, forced=False)
+        relay.pid = child.pid
+        try:
+            session = Session(child, io, relay)
+            setup(session)
+            relay.ending = True
+            require(child.poll() is None, "EOF前終了")
+            child.stdin.close()
+            end = time.monotonic() + 8
+            while io.get_map():
+                session.pump(end)
+            child.wait(timeout=max(0, end - time.monotonic()))
+            require(child.returncode == 0 and not session.pending, "製品EOF終了")
+            ab.same([e.get("msg") for e in session.logs(markers)], ["mcp_stdio_stopped"], "停止ログ")
+            report.update(eof=True, privacy="PASS")
+        except (Exception, KeyboardInterrupt) as exc:
+            report.setdefault("reason", t05.failure(exc))
+            raise
+        finally:
+            if child.poll() is None:
+                child.kill()
+                report["forced"] = True
+            report.update(exit_code=child.wait(timeout=5), reaped=True)
+            # 中断時も回収した出力を検査し、任意の生ログやDB値は記録しない。
+            if not report.get("eof") and "session" in locals():
+                try:
+                    end = time.monotonic() + 3
+                    while io.get_map():
+                        t05.Session.pump(session, end)
+                    a.inspect_private(bytes(session.pending), markers)
+                    session.logs(markers)
+                except (Exception, KeyboardInterrupt) as exc:
+                    report["output_inspection_failure"] = t05.failure(exc)
+                    if report["output_inspection_failure"] == "privacy":
+                        report["privacy"] = "FAIL"
+
+
+def cleanup_verified(report):
+    evidence = report.get("observer_cleanup", {})
+    require(evidence.get("tx_safe") is True and evidence.get("connection_released") is True
+            and evidence.get("pool_closed") is True and report.get("observer_reaped") is True
+            and type(report.get("observer_exit")) is int and report["observer_exit"] == 0 and report.get("observer_forced") is False, "観測Tx・接続・回収未確認")
+    made = any(e["command"] == "create" and e.get("ok") is True for e in report["observer_events"])
+    require(evidence.get("table") in (("dropped_absent",) if made else ("not_created", "creation_absent")), "所有表の削除未確認")
+    require("relay_cleanup_failure" not in report and report.get("relay_closed") is True and ("pid" not in report or report.get("reaped") is True), "中継・製品回収未確認")
+
+
+def diagnose(rows):
+    require(type(rows) is list and len(rows) <= 7, "診断行の上限")
+    known = ((100, 7), (201, 11), (201, 22), (202, 11), (202, 22), (501, 11), (501, 22))
+    counts = {f"{k}/{v}": 0 for k, v in known}
+    unknown = 0
+    for row in rows:
+        if (type(row) is list and len(row) == 3 and all(type(n) is int for n in row)
+                and tuple(row[1:]) in known):
+            counts[f"{row[1]}/{row[2]}"] += 1
+        else:
+            unknown += 1
+    return dict(observed=len(rows), exact=len(rows) < 7, known_counts=counts, other=unknown)
+
+
+def run(commit):
+    require(re.fullmatch("[a-f0-9]{40}", commit) and platform.system() == "Darwin" and platform.machine() == "arm64", "実行条件")
+    os.umask(0o077)
+    dest = Path(tempfile.mkdtemp(prefix="t08-c-live-", dir=b.ROOT)) / "result.json"
+    print("結果保存先", dest, flush=True)
+    report = dict(test="T08-C", mode="live", reviewed=commit, product=a.PRODUCT, version=a.VERSION, macos=platform.mac_ver()[0],
+                arch=platform.machine(), started=now(), status="FAIL", phase="資材照合", runs=[], observer_events=[], relay_events=[],
+                excluded_cases=["D01", "D03", "D04"], scope="D02両経路・D05共有Tx・D06",
+                privacy="未確認", cleanup="未確認", observer_forced=False)
+    secret = None
+    work = None
+    verified = False
+    try:
+        report.update(verify())
+        with (b.ROOT / ".t08.lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="nyanql-t08c-") as tmp:
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            work = Path(tmp)
+            exe = build(work)
+            report.update(observer_sha256=a.digest(exe), go="go1.27.4", driver="v1.12.0")
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=str(t05.CA))
+            require(sys.stdin.isatty() and sys.stderr.isatty(), "対話端末")
+            tunnel_pid = tunnel_owner()
+            secret = b.read_password()
+            env = {"HOME": tmp, "GIN_MODE": "release", b.PASSWORD: secret}
+            private = [b.PASSWORD, secret]
+            markers = [*private, b.DB, ab.t07.t03.LOGIN]
+            token = secrets.token_hex(16)
+            with ExitStack() as stack:
+                relay = Relay(report)
+                stack.callback(relay.close)
+                relay.tunnel_pid = tunnel_pid
+                require(tunnel_owner() == tunnel_pid, "観測接続前の専用待受")
+                fixtures(work, token, relay.port, t05.CA, ab.t07.t03.LOGIN, b.DB)
+                report["phase"] = "観測器照合"
+                obs = Observer([exe, token, str(t05.CA)], env, markers, report)
+                try:
+                    require(obs.request("startup")["ready"] is True, "観測器起動")
+                    ident = obs.request("identity")
+                    require(ident["match"] is True and type(ident["spid"]) is int and 1 <= ident["spid"] <= 32767, "観測器接続先")
+                    report.update(observer_session=ident["spid"], observer_reference_match=True)
+                    def setup(session):
+                        ab.handshake(session, obs, TOOLS, private, markers, report)
+                        require(1 <= report["product_session"] <= 32767, "製品SPID")
+                        report["phase"] = "作表"
+                        object_id = obs.request("create")["object_id"]
+                        require(type(object_id) is int and object_id != 0, "作表後の所有ID")
+                        write_sql(work, token, object_id)
+                        report.update(object_id=object_id, phase="通信断・回復")
+                        drive(session, relay, obs, work, markers, report)
+                    product(work, env, relay, report, markers, setup)
+                except (Exception, KeyboardInterrupt) as exc:
+                    report.setdefault("reason", t05.failure(exc))
+                    if report["runs"] and report["runs"][-1]["status"] == "FAIL":
+                        report["runs"][-1].update(first_failure=report["reason"], ended=now())
+                    if report.get("object_id") and obs.sync and not obs.rejected and report.get("reaped"):
+                        try:
+                            rows = obs.rows("rows")
+                            # 診断は読取り1回。未知値や資格情報を保存しない。
+                            report["diagnostic"] = diagnose(rows)
+                        except (Exception, KeyboardInterrupt) as diag:
+                            report["diagnosis_failure"] = t05.failure(diag)
+                    raise
+                finally:
+                    try:
+                        relay.close()
+                    except (Exception, KeyboardInterrupt) as close_error:
+                        report["relay_cleanup_failure"] = t05.failure(close_error)
+                        report.setdefault("reason", report["relay_cleanup_failure"])
+                    try:
+                        obs.close()
+                        cleanup_verified(report)
+                        verified = True
+                    except (Exception, KeyboardInterrupt) as clean:
+                        report["cleanup_failure"] = t05.failure(clean)
+                        report.setdefault("reason", report["cleanup_failure"])
+            require(verified, "後始末未確認")
+        require(not work.exists(), "一時資材削除未確認")
+        report.update(status="completed", phase="完了")
+    except (Exception, KeyboardInterrupt) as exc:
+        report.setdefault("reason", t05.failure(exc))
+        if report["reason"] == "中断":
+            report["status"] = "interrupted"
+        if report["reason"] == "privacy":
+            report["privacy"] = "FAIL"
+    report.update(ended=now(), fixtures_removed=work is None or not work.exists())
+    if verified and report["fixtures_removed"]:
+        report["cleanup"] = "確認済み"
+    saved = b.save(dest, report, [secret] if secret else [])
+    return 0 if saved and report["status"] == "completed" else 1
+
+
+if __name__ == "__main__":
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    if len(sys.argv) != 2:
+        sys.exit("受理済みコミットを指定してください。")
+    sys.exit(run(sys.argv[1]))

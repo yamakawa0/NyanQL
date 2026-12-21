@@ -1,0 +1,203 @@
+"""確定・応答保留・対象世代の切断を一つの制御ループで順序付ける。"""
+import json
+import select
+import socket
+import time
+
+from common import a, ab, b, now, require, same, t05
+
+CASES = (("D02-multi", 201, "multi_case"), ("D02-js", 202, "shared"),
+         ("D05", 501, "multi_case"))
+SEED = [(100, 7)]
+TOOLS = ["connection_info", "health", "multi_case", "shared"]
+
+
+def snapshot(rows, values, previous):
+    """全行と物理IDを検査。成功した既知行のIDだけを保存する。"""
+    require(type(rows) is list and len(rows) == len(values) < 7, "確定行数・重複または部分保存")
+    ids = []
+    for r, (key, value) in zip(rows, values):
+        require(type(r) is list and len(r) == 3 and all(type(n) is int for n in r)
+                and 0 < r[0] < 2**31 and r[1:] == [key, value], "行の型・キー・値")
+        ids.append(r[0])
+    require(ids == sorted(set(ids)) and ids[:len(previous)] == previous, "対象外行・物理ID")
+    return ids
+
+
+class Session(t05.Session):
+    def __init__(self, child, io, relay):
+        super().__init__(child, io)
+        self.relay = relay
+
+    def pump(self, deadline):
+        streams = [k.fileobj for k in self.io.get_map().values()]
+        ready = select.select([*streams, *self.relay.readers()], [], [], max(0, deadline - time.monotonic()))[0]
+        require(ready and time.monotonic() < deadline, "試験監視期限")
+        if any(fd in ready for fd in streams):
+            super().pump(deadline)
+        self.relay.service(ready)
+
+    def received(self, row, markers, until):
+        while b"\n" not in self.pending:
+            require(self.child.stdout in self.io.get_map() and len(self.pending) < a.MAX_EMBEDDED_BYTES, "MCP応答欠落・上限")
+            self.pump(until)
+        raw = bytes(self.pending)
+        self.pending.clear()
+        row.update(response_received=True, response_at=now())
+        a.inspect_private(raw, markers)
+        require(raw.endswith(b"\n") and raw.count(b"\n") == 1 and len(raw) <= a.MAX_EMBEDDED_BYTES, "MCP応答境界")
+        msg = a.read_json(raw)
+        require(type(msg) is dict and msg.keys() == {"jsonrpc", "id", "result"} and msg["jsonrpc"] == "2.0"
+                and type(msg["id"]) is int and msg["id"] == row["id"], "MCP応答ID")
+        return msg["result"]
+
+    def send_tool(self, row, tool, args):
+        self.mutation_row = row
+        try:
+            self.send(b.request("tools/call", row["id"], name=tool, arguments=args))
+        finally:
+            self.mutation_row = None
+
+
+def health(session, number, markers, observer, relay, row, reconnect=False):
+    row.update(id=number, started=now(), send_state="未送信", response_received=False)
+    if reconnect:
+        relay.recovery(lambda: session.send_tool(row, "health", {}))
+    else:
+        session.send_tool(row, "health", {})
+    reply = session.received(row, markers, time.monotonic() + 10)
+    a.inspect_json(reply, markers)
+    body = ab.output.tool_body(reply)
+    values = body.get("health")
+    require(type(values) is list and len(values) == 1 and type(values[0]) is dict, "回復SQL応答")
+    spid = values[0].get("spid")
+    require(type(spid) is int and 1 <= spid <= 32767 and spid != observer, "回復SPID")
+    same(body, {"health": [{"probe": 1, "spid": spid, "depth": 1, "state": 1}]}, "回復SQLの値・Tx")
+    require(not session.logs(markers) and relay.front is not None, "回復時の接続・ログ")
+    row.update(session=spid, generation=relay.generation, depth=values[0]["depth"],
+               state=values[0]["state"], probe=values[0]["probe"], health_match=True, ended=now())
+
+
+def first_progress(log, case, work):
+    if case == "D02-js":
+        return (log.get("level"), log.get("msg"), log.get("message")) == ("DEBUG", "script_console", "t08c-first-one")
+    return (log.get("level"), log.get("msg"), log.get("api"), log.get("file"),
+            type(log.get("rows_affected")), log.get("rows_affected")) == (
+                "DEBUG", "sql_mutation_completed", "pair", str(work / "first.sql"), int, 1)
+
+
+def check_target(reply, logs, case, work, markers):
+    # 固定共通エラー以外の平文・生ログを証跡に残さない。
+    a.inspect_private(json.dumps(reply, ensure_ascii=False), markers)
+    if type(reply) is not dict or reply.get("isError") is not True or reply != t05.ERROR:
+        a.inspect_json(reply, markers)
+    same(reply, t05.ERROR, "切断要求の失敗応答未確認・部分成功")
+    if case.startswith("D02"):
+        require(len(logs) == 1 and first_progress(logs[0], case, work), "先行書込みの成功未確認")
+    elif case == "D05":
+        require(len(logs) == 2 and first_progress(logs[0], case, work), "COMMIT前の1件目")
+        second = dict(logs[1])
+        require(second.get("file") == str(work / "second.sql"), "COMMIT前の2件目")
+        second["file"] = str(work / "first.sql")
+        require(first_progress(second, case, work), "COMMIT前の更新件数")
+
+
+
+def check_cycle(row, events, pending):
+    gen = row["generation"]
+    observed = "pending_observed" if pending else "commit_observed"
+    held = "next_request_held" if pending else "reply_held"
+    expected = [(gen, name) for name in ("armed", "target_forwarded", observed, held, "fault_cut", "recovery_sent")]
+    expected.append((gen + 1, "connected"))
+    same([(e["generation"], e["event"]) for e in events], expected, "対象世代・切断・回復の順序")
+    require(row["cut_generation"] == gen and row["send_state"] == "送信済み" and row["response_received"] is True
+            and row["error_match"] is True and row["recovery"]["send_state"] == "送信済み"
+            and row["recovery"]["response_received"] is True and row["recovery"]["health_match"] is True
+            and row["recovery"]["generation"] == gen + 1, "対象要求または回復未成立")
+
+
+def drive(session, relay, obs, work, markers, report):
+    observer = report["observer_session"]
+    values = list(SEED)
+    ids = snapshot(obs.rows("rows"), values, [])
+    health(session, 4, markers, observer, relay, report.setdefault("baseline", {}))
+    for i, (case, key, tool) in enumerate(CASES):
+        number = 5 + 2 * i
+        gen = relay.generation
+        pending = case.startswith("D02")
+        added = [(key, 11)] + ([(key, 22)] if case == "D05" else [])
+        after = values if pending else values + added
+        row = dict(case=case, logical_id=key, id=number, started=now(), generation=gen,
+                   expected_after=len(after), send_state="未送信",
+                   response_received=False, status="FAIL")
+        report["runs"].append(row)
+        row["before"] = snapshot(obs.rows("rows"), values, ids)
+        until = time.monotonic() + 10  # 固定製品のSQL期限30秒より先に打ち切る。
+        def gate_reply():
+            require(row["send_state"] == "送信済み" and relay.sent_up and relay.generation == gen and not session.pending, "対象世代・送信・応答順")
+            if row.get("cut_ready"):
+                return pending
+            # 受信したこの断片をまだ転送していない時点の独立観測。
+            visible = obs.rows("visible")
+            if pending:
+                dirty = obs.rows("pending")
+                snapshot(visible, values, ids)
+                if len(dirty) == len(values):
+                    snapshot(dirty, values, ids)
+                    return True
+                row["uncommitted"] = snapshot(dirty, values + added, ids)
+                row["before_cut"] = snapshot(visible, values, ids)
+                # 1件目の成功応答だけは流す。次の製品→DB要求は転送しない。
+                relay.hold_up = True
+            elif len(visible) == len(values):
+                snapshot(visible, values, ids)
+                # COMMIT前はBegin/Execの応答を1断片ずつ転送する。
+                return True
+            else:
+                snapshot(visible, after, ids)
+                row["before_cut"] = snapshot(obs.rows("rows"), after, ids)
+            row.update(cut_ready=True, observed_at=now())
+            relay.event("pending_observed" if pending else "commit_observed")
+            return pending
+
+        first_event = len(report["relay_events"])
+        relay.arm(gate_reply)
+        session.send_tool(row, tool, {"logical_id": key})
+        while True:
+            session.pump(until)
+            require(not session.pending and session.child.poll() is None, "切断前の製品応答または終了")
+            if not row.get("cut_ready"):
+                continue
+            if pending:
+                # 先行応答を製品が消費し、成功ログを出し、次の暗号化要求を待機させた。
+                lines = bytes(session.errors).split(b"\n")[:-1]
+                if not lines:
+                    continue
+                for line in lines:
+                    a.inspect_private(line, markers)
+                require(len(lines) == 1 and first_progress(a.read_json(lines[0]), case, work), "先行成功進捗")
+                if not select.select([relay.front], [], [], 0)[0]:
+                    # 次の上り到着を待つ。保留中のデータは転送しない。
+                    require(select.select([relay.front], [], [], max(0, until - time.monotonic()))[0], "次のSQL送信待ち")
+                require(relay.front.recv(1, socket.MSG_PEEK), "切断前に製品接続が終了")
+                relay.event("next_request_held")
+                row["first_affected"] = 1
+            require(time.monotonic() < until and relay.generation == gen and relay.front is not None, "切断成立期限・世代")
+            relay.disconnect("fault_cut")
+            row["cut_generation"] = gen
+            break
+        reply = session.received(row, markers, until)
+        require(time.monotonic() < until, "試験監視期限")
+        check_target(reply, session.logs(markers), case, work, markers)
+        row.update(error_match=True, cause="観測条件成立後の対象世代切断")
+        require(not relay.permit and relay.generation == gen and not session.pending, "対象要求中の新規接続")
+        ids = snapshot(obs.rows("rows"), after, row["before_cut"])
+        row["after_cut"] = ids
+        health(session, number + 1, markers, observer, relay, row.setdefault("recovery", {}), reconnect=True)
+        require(relay.generation == gen + 1 and session.child.poll() is None, "同一製品・次世代の回復")
+        row["after_recovery"] = snapshot(obs.rows("rows"), after, ids)
+        check_cycle(row, report["relay_events"][first_event:], pending)
+        row.update(status="PASS", ended=now())
+        values = after
+    health(session, 5 + 2 * len(CASES), markers, observer, relay, report.setdefault("final_health", {}))
+    report["final_rows"] = snapshot(obs.rows("rows"), values, ids)
