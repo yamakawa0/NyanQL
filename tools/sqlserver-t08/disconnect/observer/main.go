@@ -45,12 +45,13 @@ func (o *observer) identity(ctx context.Context) (reply, error) {
 	return reply{"spid": id, "match": true}, nil
 }
 
-func (o *observer) state(ctx context.Context) bool {
-	_, err := o.stateResult(ctx)
-	return err == nil
-}
-
 func (o *observer) ddl(ctx context.Context, create bool) error {
+	if create {
+		if err := o.checkState(ctx, "precreate"); err != nil {
+			o.unsafe = true
+			return err
+		}
+	}
 	start := time.Now()
 	tx, err := o.c.BeginTx(ctx, nil)
 	if o.finish("begin", start, err) != nil {
@@ -61,7 +62,7 @@ func (o *observer) ddl(ctx context.Context, create bool) error {
 	defer func() {
 		if !commitStarted {
 			start := time.Now()
-			if o.finish("rollback", start, tx.Rollback()) != nil || o.endState(ctx, "rollback_state") != nil {
+			if o.finish("rollback", start, tx.Rollback()) != nil || o.checkState(ctx, "rollback") != nil {
 				o.unsafe = true
 			}
 		}
@@ -111,7 +112,7 @@ func (o *observer) ddl(ctx context.Context, create bool) error {
 		o.unsafe = true
 		return err
 	}
-	if err = o.endState(ctx, "commit_state"); err != nil {
+	if err = o.checkState(ctx, "commit"); err != nil {
 		o.unsafe = true
 		return err
 	}
@@ -126,11 +127,7 @@ func (o *observer) ddl(ctx context.Context, create bool) error {
 	return nil
 }
 
-func (o *observer) rows(ctx context.Context, mode string) (reply, error) {
-	if !o.state(ctx) {
-		o.unsafe = true
-		return nil, mismatch
-	}
+func (o *observer) readRows(ctx context.Context, mode string) (reply, error) {
 	var id int
 	if err := o.c.QueryRowContext(ctx, lookup, o.name).Scan(&id); err != nil || id != o.id {
 		return nil, mismatch
@@ -173,7 +170,16 @@ func (o *observer) command(ctx context.Context, cmd string) (reply, error) {
 			return reply{"object_id": o.id}, err
 		}
 		if o.table == "owned" && (cmd == "rows" || cmd == "pending" || cmd == "visible") {
-			return o.rows(ctx, cmd)
+			if err := o.checkState(ctx, "observe"); err != nil {
+				o.unsafe = true
+				return nil, err
+			}
+			startRead := time.Now()
+			r, err := o.readRows(ctx, cmd)
+			if err != nil {
+				o.finish("read_rows", startRead, err)
+			}
+			return r, err
 		}
 	}
 	return nil, invalidCommand
@@ -196,7 +202,7 @@ func (o *observer) cleanup(ctx context.Context) bool {
 	if o.lookupID(ctx, o.c, "final_lookup", &id) != nil || o.check("final_absent", !id.Valid, "table_present") != nil {
 		return false
 	}
-	if o.endState(ctx, "final_state") != nil {
+	if o.checkState(ctx, "final") != nil {
 		o.unsafe = true
 		return false
 	}
@@ -272,7 +278,7 @@ func serve(db *sql.DB, conn *sql.Conn, name string, input io.Reader, output io.W
 			} else {
 				response["ok"] = true
 			}
-			if cmd == "create" {
+			if cmd == "create" || cmd == "rows" || cmd == "pending" || cmd == "visible" {
 				response["trace"] = o.trace
 			}
 			if out.Encode(response) != nil || err == invalidCommand {

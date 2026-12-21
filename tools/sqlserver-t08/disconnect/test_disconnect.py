@@ -16,6 +16,42 @@ from t08c_live import Observer, cleanup_verified, diagnose, product
 
 
 class DisconnectTests(unittest.TestCase):
+    def test_two_live_originals_before_start(self):
+        from common import verify_history
+        import t08c_live as live
+        from contextlib import ExitStack
+        for fault in ("正常", "初回欠落", "再試験欠落", "初回変更", "再試験変更", "追加の空ディレクトリ", "原本リンク"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                expected = {}
+                for label in ("初回", "再試験"):
+                    directory = root / ("t08-c-live-" + label)
+                    directory.mkdir()
+                    path = directory / "result.json"
+                    path.write_bytes(label.encode())
+                    expected[directory.name] = a.digest(path)
+                    if fault == label + "欠落":
+                        path.unlink()
+                    if fault == label + "変更":
+                        path.write_bytes(b"changed")
+                    if fault == "原本リンク" and label == "初回":
+                        path.rename(root / "fixture")
+                        path.symlink_to(root / "fixture")
+                if fault == "追加の空ディレクトリ":
+                    (root / "t08-c-live-extra").mkdir()
+                stack.enter_context(patch("common.LIVE_HISTORY", expected))
+                if fault == "正常":
+                    verify_history(root)
+                    continue
+                stack.enter_context(patch.object(b, "ROOT", root))
+                stack.enter_context(patch.object(live.platform, "system", return_value="Darwin"))
+                stack.enter_context(patch.object(live.platform, "machine", return_value="arm64"))
+                stack.enter_context(patch.object(live.os, "umask"))
+                stack.enter_context(patch("builtins.print"))
+                runner = stack.enter_context(patch.object(live, "_run_locked"))
+                self.assertEqual(live.run("a" * 40), 1)
+                runner.assert_not_called()
+
     def test_cut_and_recovery_order(self):
         for pending in (False, True):
             observed = "pending_observed" if pending else "commit_observed"
@@ -187,7 +223,9 @@ class DisconnectTests(unittest.TestCase):
         obs.child.stdin.write.assert_not_called()
         obs.sync, obs.markers = True, []
         obs.child.stdin.write.side_effect = len
-        with patch("t08c_live.read_reply", return_value={"ok": True, "spid": 70, "rows": []}), self.assertRaisesRegex(Failure, "観測接続"):
+        from test_ddl_trace import steps
+        body = {"ok": True, "spid": 70, "rows": [], "trace": steps("observe_state")}
+        with patch("t08c_live.read_reply", return_value=body), self.assertRaisesRegex(Failure, "観測接続"):
             obs.rows("rows")
         self.assertFalse(obs.sync)
 

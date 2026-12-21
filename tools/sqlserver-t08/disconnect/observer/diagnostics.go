@@ -25,21 +25,17 @@ type sqlCode struct {
 
 func code(e mssql.Error) sqlCode { return sqlCode{e.Number, e.State, e.Class} }
 
-// 三つの照合結果を同じ行から得る。複数の不一致も保持し、未知の整数は転記しない。
-type stateMatch struct {
-	SPID  bool `json:"spid"`
-	Depth bool `json:"depth"`
-	State bool `json:"state"`
-}
-
+// 照合値は取得が完了した段階だけに付ける。
 type diagnostic struct {
-	Match          *stateMatch `json:"match,omitempty"`
-	Stage          string      `json:"stage"`
-	Micros         int64       `json:"us"`
-	Cause          string      `json:"cause,omitempty"`
-	Representative *sqlCode    `json:"representative,omitempty"`
-	Chain          []sqlCode   `json:"chain,omitempty"`
-	Count          int         `json:"count,omitempty"`
+	SPIDMatch      *bool     `json:"spid_match,omitempty"`
+	DepthMatch     *bool     `json:"depth_match,omitempty"`
+	XactState      string    `json:"xact_state,omitempty"`
+	Stage          string    `json:"stage"`
+	Micros         int64     `json:"us"`
+	Cause          string    `json:"cause,omitempty"`
+	Representative *sqlCode  `json:"representative,omitempty"`
+	Chain          []sqlCode `json:"chain,omitempty"`
+	Count          int       `json:"count,omitempty"`
 }
 
 func classify(d *diagnostic, err error) {
@@ -72,7 +68,7 @@ func classify(d *diagnostic, err error) {
 		d.Cause = "tx_done"
 	case errors.Is(err, sql.ErrNoRows):
 		d.Cause = "no_rows"
-	case errors.As(err, &network), errors.As(err, &stream), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
+	case errors.As(err, &network), errors.As(err, &stream), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
 		d.Cause = "transport"
 	default:
 		d.Cause = "unclassified"
@@ -102,6 +98,9 @@ type queryer interface {
 
 // Query、最初の行の取得、列の型変換を分け、SQLや変換元の値を外へ出さない。
 func oneRow(ctx context.Context, q queryer, stmt string, args []any, dest ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rows, err := q.QueryContext(ctx, stmt, args...)
 	if err != nil {
 		return err
@@ -119,6 +118,12 @@ func oneRow(ctx context.Context, q queryer, stmt string, args []any, dest ...any
 		}
 		return condition("scan")
 	}
+	if rows.Next() {
+		return condition("extra_rows")
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	return rows.Close()
 }
 
@@ -127,28 +132,59 @@ func (o *observer) lookupID(ctx context.Context, q queryer, stage string, id *sq
 	return o.finish(stage, start, oneRow(ctx, q, lookup, []any{o.name}, id))
 }
 
-func (o *observer) stateResult(ctx context.Context) (*stateMatch, error) {
-	var spid, depth, state int
-	if err := oneRow(ctx, o.c, "SELECT @@SPID,@@TRANCOUNT,XACT_STATE()", nil, &spid, &depth, &state); err != nil {
-		return nil, err
+// 固定ドライバの整数列だけを受理し、文字列や真偽値の暗黙変換を避ける。
+type sqlInteger int64
+
+func (n *sqlInteger) Scan(src any) error {
+	v, ok := src.(int64)
+	if !ok {
+		return condition("scan")
 	}
-	match := &stateMatch{SPID: spid == o.spid, Depth: depth == 0, State: state == 0}
-	switch {
-	case !match.SPID:
-		return match, condition("spid_mismatch")
-	case !match.Depth:
-		return match, condition("depth_mismatch")
-	case !match.State:
-		return match, condition("state_mismatch")
-	}
-	return match, nil
+	*n = sqlInteger(v)
+	return nil
 }
 
-func (o *observer) endState(ctx context.Context, stage string) error {
+// 1文目のRowsを閉じた後、同じ専有接続と同じ期限で2文目を実行する。
+func (o *observer) checkState(ctx context.Context, phase string) error {
+	var spid, depth, state sqlInteger
 	start := time.Now()
-	match, err := o.stateResult(ctx)
-	o.finish(stage, start, err)
-	o.trace[len(o.trace)-1].Match = match
+	err := oneRow(ctx, o.c, "SELECT CAST(@@SPID AS int)", nil, &spid)
+	if err != nil {
+		return o.finish(phase+"_spid", start, err)
+	}
+	same := spid >= 1 && spid <= 32767 && int(spid) == o.spid
+	if !same {
+		err = condition("spid_mismatch")
+	}
+	o.finish(phase+"_spid", start, err)
+	o.trace[len(o.trace)-1].SPIDMatch = &same
+	if err != nil {
+		return err
+	}
+
+	start = time.Now()
+	err = oneRow(ctx, o.c, "SELECT @@TRANCOUNT, XACT_STATE()", nil, &depth, &state)
+	if err != nil {
+		return o.finish(phase+"_state", start, err)
+	}
+	zero := depth == 0
+	class := "other"
+	switch state {
+	case -1:
+		class = "-1"
+	case 0:
+		class = "0"
+	case 1:
+		class = "1"
+	}
+	if !zero {
+		err = condition("depth_mismatch")
+	} else if state != 0 {
+		err = condition("state_mismatch")
+	}
+	o.finish(phase+"_state", start, err)
+	d := &o.trace[len(o.trace)-1]
+	d.DepthMatch, d.XactState = &zero, class
 	return err
 }
 

@@ -8,10 +8,10 @@ from pathlib import Path
 from cases import snapshot
 from t08c_live import Observer
 from test_cut_review import diagnostic_run
-from test_ddl_trace import cleanup, create, observer, request
+from test_ddl_trace import cleanup, create, observer, request, steps
 
 ROW = [1, 100, 7]
-GOOD = {"ok": True, "spid": 59, "rows": [ROW]}
+GOOD = {"ok": True, "spid": 59, "rows": [ROW], "trace": steps("observe_state")}
 MODES = ("rows", "pending", "visible")
 INVALID = {
     "文字列SPID": dict(GOOD, spid="59"),
@@ -21,7 +21,7 @@ INVALID = {
     "真偽列": dict(GOOD, rows=[[True, 100, 7]]),
     "2列": dict(GOOD, rows=[[1, 100]]),
     "8行": dict(GOOD, rows=[ROW] * 8),
-    "欠落": {"ok": True, "spid": 59},
+    "欠落": {"ok": True, "spid": 59, "trace": GOOD["trace"]},
 }
 
 # 後続の診断・後始末には正常応答を返せる状態を作る。受信コマンドだけを記録する。
@@ -64,16 +64,43 @@ def exercise(mode, body):
         return code, report, commands[4:]
 
 
-def run_go_peer(binary, counts_path):
+def run_go_peer(binary, counts_path, scenario):
     """Go試験から起動し、実際のserve＋模擬ドライバを親実行器の子として使う。"""
     def factory(_args, env, markers, report):
         args = [binary, "-test.run=^TestT08CParentBoundary$"]
-        return Observer(args, dict(env, T08C_MOCK_COUNTS=counts_path), markers, report)
+        return Observer(args, dict(env, T08C_MOCK_COUNTS=counts_path, T08C_MOCK_SCENARIO=scenario), markers, report)
+
+    if scenario == "normal":
+        report = {"observer_events": []}
+        obs = factory(None, {}, [], report)
+        try:
+            assert obs.request("startup")["ready"]
+            report["observer_session"] = obs.request("identity")["spid"]
+            obs.request("authorize 70")
+            assert obs.request("create")["object_id"] == 77
+            for mode in MODES:
+                assert obs.rows(mode) == [ROW]
+        finally:
+            obs.close()
+        assert report["observer_exit"] == 0 and report["observer_reaped"]
+        assert report["observer_cleanup"]["table"] == "dropped_absent"
+        return
+
     code, report, _ = diagnostic_run(None, observer_factory=factory, drive_case=observe("rows"))
-    assert code == 1 and report["reason"] == "観測接続の相違"
-    assert report["observer_reaped"] and report["reaped"] and report["fixtures_removed"]
-    assert report["observer_exit"] == 1 and report["cleanup"] == "未確認"
-    assert report["diagnostic_skipped"] == "観測器同期未確認"
+    assert code == 1 and report["observer_exit"] == 1 and report["cleanup"] == "未確認"
+    assert all(report[k] for k in ("observer_reaped", "reaped", "relay_closed", "fixtures_removed"))
+    assert report["privacy"] == "未確認" and report["runs"] == []
+    if scenario == "wire":
+        assert report["reason"] == "観測接続の相違" and report["diagnostic_skipped"] == "観測器同期未確認"
+    else:
+        phase, cmd, skip, state = (("precreate_state", "create", "所有ID未確認", "1") if scenario == "precreate"
+                                   else ("observe_state", "rows", "観測器拒否済み", "-1"))
+        assert report["reason"] == f"観測器・{cmd}・{phase}・state_mismatch"
+        assert report["observer_first_failure"]["xact_state"] == state
+        assert report["diagnostic_skipped"] == skip and report["cleanup_failure"] == "観測器・cleanup・safe・tx_unconfirmed"
+        assert report["observer_cleanup"]["tx_safe"] is False
+        assert report["observer_events"][-1]["send_state"] == "送信済み"
+        assert ("object_id" in report) == (scenario == "observe")
 
 
 class ObservationTests(unittest.TestCase):

@@ -15,35 +15,41 @@ from t08c_live import Observer, save_result
 
 
 def steps(names):
-    result = [{"stage": name, "us": 3} for name in names.split()]
-    for event in result:
-        if event["stage"].endswith("_state"):
-            event["match"] = dict(spid=True, depth=True, state=True)
+    result = []
+    for name in names.split():
+        if name.endswith("_state"):
+            result.append({"stage": name.removesuffix("_state") + "_spid", "us": 3, "spid_match": True})
+            result.append({"stage": name, "us": 3, "depth_match": True, "xact_state": "0"})
+        else:
+            result.append({"stage": name, "us": 3})
     return result
 
 
 def fail_step(event, cause):
     event["cause"] = cause
-    if "match" in event:
-        if cause in ("spid_mismatch", "depth_mismatch", "state_mismatch"):
-            event["match"][cause.split("_")[0]] = False
-        else:
-            del event["match"]
+    if cause == "spid_mismatch":
+        event["spid_match"] = False
+    elif cause == "depth_mismatch":
+        event["depth_match"] = False
+    elif cause == "state_mismatch":
+        event["xact_state"] = "1"
+    else:
+        for field in ("spid_match", "depth_match", "xact_state"):
+            event.pop(field, None)
 
 
 def create(fail=None, rollback=None):
-    trace = steps("begin before_lookup absent create_table after_lookup id_valid seed commit commit_state register")
+    trace = steps("precreate_state begin before_lookup absent create_table after_lookup id_valid seed commit commit_state register")
     if fail is None:
         return {"ok": True, "trace": trace, "object_id": 77}
     stage, cause = fail
     trace = trace[:1 + next(i for i, e in enumerate(trace) if e["stage"] == stage)]
     fail_step(trace[-1], cause)
-    if stage not in ("begin", "commit", "commit_state"):
+    if stage not in ("precreate_spid", "precreate_state", "begin", "commit", "commit_spid", "commit_state"):
         trace.extend(steps("rollback rollback_state"))
         if rollback:
             where, cause = rollback
-            if where == "rollback":
-                trace.pop()
+            trace = trace[:1 + next(i for i, e in enumerate(trace) if e["stage"] == where)]
             fail_step(trace[-1], cause)
     return {"ok": False, "trace": trace}
 
@@ -99,14 +105,15 @@ def check_go_frames():
 class DDLTests(unittest.TestCase):
     def test_create_failures_and_cleanup(self):
         for stage, cause, table in (
-                ("begin", "bad_connection", "not_created"), ("before_lookup", "transport", "not_created"),
+                ("precreate_spid", "no_rows", "not_created"), ("precreate_state", "state_mismatch", "not_created"),
+                ("commit_spid", "spid_mismatch", "creation_unconfirmed"), ("begin", "bad_connection", "not_created"), ("before_lookup", "transport", "not_created"),
                 ("absent", "already_exists", "not_created"), ("create_table", "canceled", "creation_unconfirmed"),
                 ("after_lookup", "no_rows", "creation_unconfirmed"), ("id_valid", "invalid_id", "creation_unconfirmed"),
                 ("seed", "deadline", "creation_unconfirmed"), ("commit", "mssql_unspecified", "creation_unconfirmed"),
                 *(("commit_state", cause, "creation_unconfirmed") for cause in
-                  ("unclassified", "scan", "spid_mismatch", "depth_mismatch", "state_mismatch"))):
-            for rollback in ([None] if stage in ("begin", "commit", "commit_state") else
-                             [None, ("rollback", "tx_done"), ("rollback_state", "spid_mismatch")]):
+                  ("unclassified", "scan", "depth_mismatch", "state_mismatch"))):
+            for rollback in ([None] if stage in ("precreate_spid", "precreate_state", "begin", "commit", "commit_spid", "commit_state") else
+                             [None, ("rollback", "tx_done"), ("rollback_spid", "spid_mismatch")]):
                 with self.subTest(stage=stage, rollback=rollback):
                     obs = observer()
                     with self.assertRaisesRegex(Failure, stage + "・" + cause):
@@ -114,7 +121,7 @@ class DDLTests(unittest.TestCase):
                     self.assertTrue(obs.sync and obs.rejected)
                     with self.assertRaisesRegex(Failure, "停止後"):
                         obs.request("rows")
-                    safe = stage not in ("begin", "commit", "commit_state") and rollback is None
+                    safe = stage not in ("precreate_spid", "precreate_state", "begin", "commit", "commit_spid", "commit_state") and rollback is None
                     report = cleanup(table, safe)
                     if safe:
                         request(obs, "cleanup", report)
@@ -127,14 +134,15 @@ class DDLTests(unittest.TestCase):
 
     def test_state_matches_are_checked_together(self):
         body = create(("commit_state", "depth_mismatch"))
-        body["trace"][-1]["match"]["state"] = False
+        body["trace"][-1]["xact_state"] = "-1"
         obs = observer()
         with self.assertRaisesRegex(Failure, "commit_state・depth_mismatch"):
             request(obs, "create", body)
-        self.assertEqual(obs.report["observer_first_failure"]["match"], {"spid": True, "depth": False, "state": False})
-        for key, value in (("depth", True), ("spid", False), ("state", 0)):
+        self.assertIs(obs.report["observer_first_failure"]["depth_match"], False)
+        self.assertEqual(obs.report["observer_first_failure"]["xact_state"], "-1")
+        for key, value in (("depth_match", True), ("spid_match", False), ("xact_state", 0)):
             altered = deepcopy(body)
-            altered["trace"][-1]["match"][key] = value
+            altered["trace"][-1][key] = value
             with self.assertRaisesRegex(Failure, "診断形式"):
                 request(observer(), "create", altered)
 
@@ -185,7 +193,7 @@ class DDLTests(unittest.TestCase):
 
     def test_representative_and_error_chain(self):
         body = create(("seed", "sql_server"))
-        event = body["trace"][-3]
+        event = body["trace"][-4]
         rep = {"number": 3621, "state": 2, "class": 16}
         event.update(representative=rep, count=2, chain=[dict(rep, number=515), rep])
         obs = observer()
@@ -195,7 +203,7 @@ class DDLTests(unittest.TestCase):
         for bad in ({"count": True}, {"count": 3}, {"chain": [rep, dict(rep, number=515)]},
                     {"representative": dict(rep, state=256)}, {"message": "synthetic-private-marker"}):
             altered = deepcopy(body)
-            altered["trace"][-3].update(bad)
+            altered["trace"][-4].update(bad)
             other = observer()
             with self.assertRaises(Failure):
                 request(other, "create", altered)
@@ -242,6 +250,52 @@ sys.exit(1)
             else:
                 self.assertNotIn("observer_cleanup", report)
                 self.assertFalse(report["observer_events"][-1].get("response_valid", False))
+
+    def test_split_observation_protocol(self):
+        from test_observation import GOOD, MODES
+        for mode in MODES:
+            for stage, cause, state_class in (
+                    ("observe_spid", "scan", None), ("observe_spid", "spid_mismatch", None),
+                    ("observe_state", "transport", None), ("observe_state", "depth_mismatch", "0"),
+                    ("observe_state", "state_mismatch", "-1"), ("observe_state", "state_mismatch", "1"),
+                    ("observe_state", "state_mismatch", "other"), ("read_rows", "no_rows", None)):
+                obs = observer()
+                request(obs, "create", create())
+                trace = steps("observe_state read_rows")
+                trace = trace[:1 + next(i for i, e in enumerate(trace) if e["stage"] == stage)]
+                fail_step(trace[-1], cause)
+                if state_class is not None:
+                    trace[-1]["xact_state"] = state_class
+                with self.assertRaisesRegex(Failure, f"{stage}・{cause}"):
+                    request(obs, mode, {"ok": False, "trace": trace})
+                self.assertTrue(obs.sync and obs.rejected)
+                self.assertEqual(obs.report["observer_first_failure"], {"command": mode, **trace[-1]})
+                if stage == "read_rows":
+                    request(obs, "cleanup", cleanup("owned", True))
+                else:
+                    with self.assertRaisesRegex(Failure, "診断形式"):
+                        request(obs, "cleanup", cleanup("owned", True))
+                    self.assertFalse(obs.sync)
+            spid, state = GOOD["trace"]
+            malformed = [[], [state, spid], [spid], [state], [spid, spid, state], [spid, state, state],
+                         [dict(spid, cause="spid_mismatch", spid_match=False), state],
+                         [dict(spid, spid_match=1), state], [dict(spid, cause="scan"), state],
+                         [dict(spid, spid_match=False), state], [spid, dict(state, depth_match=1)],
+                         [spid, dict(state, xact_state=0)], [spid, dict(state, xact_state=True)],
+                         [spid, dict(state, xact_state="unspecified")], [spid, dict(state, xact_state="-1")],
+                         [spid, dict(state, cause="scan")], [spid, dict(state, extra=0)],
+                         [spid, {"stage": "observe_state", "us": 3, "depth_match": True}]]
+            for trace in malformed:
+                with self.subTest(mode=mode, trace=trace):
+                    obs = observer()
+                    obs.report["observer_session"] = 59
+                    with self.assertRaises(Failure):
+                        request(obs, mode, dict(GOOD, trace=trace))
+                    self.assertFalse(obs.sync)
+                    self.assertNotIn("trace", obs.report["observer_events"][-1])
+                    with self.assertRaisesRegex(Failure, "同期不明"):
+                        obs.request("cleanup")
+                    obs.child.stdin.write.assert_called_once()
 
     def test_save_failure_keeps_safe_reason(self):
         obs = observer()

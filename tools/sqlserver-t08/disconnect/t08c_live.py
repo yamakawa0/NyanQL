@@ -15,10 +15,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from common import HERE, Failure, a, ab, b, now, require, t05, verify
+from common import HERE, Failure, a, ab, b, now, require, t05, verify, verify_history
 from control import Observer as BaseObserver
 from remote_t07 import read_reply
-from ddl_trace import validate
+from ddl_trace import OBSERVATIONS, validate
 from cases import Session, TOOLS, drive
 from relay import Relay, tunnel_owner
 
@@ -33,18 +33,11 @@ class Observer(BaseObserver):
         require(type(data) is dict and type(data.get("ok")) is bool, "観測器応答形式")
         ok = data.pop("ok")
         reason = None
-        if cmd in ("create", "cleanup"):
+        if cmd in ("create", "cleanup") or cmd in OBSERVATIONS:
             reason = validate(cmd, data, ok, self.report)
         else:
             fields = {"startup": {"ready"}, "identity": {"spid", "match"}, "authorize": set()}
-            require(data.keys() == (fields.get(cmd, {"rows", "spid"}) if ok else set()), "観測器固定項目")
-            if ok and cmd in ("rows", "pending", "visible"):
-                spid, rows = data["spid"], data["rows"]
-                require(type(spid) is int and 1 <= spid <= 32767 and spid == self.report["observer_session"],
-                        "観測接続の相違")
-                require(type(rows) is list and len(rows) <= 7 and all(
-                    type(row) is list and len(row) == 3 and all(type(n) is int for n in row) for row in rows
-                ), "観測行の形式")
+            require(cmd in fields and data.keys() == (fields[cmd] if ok else set()), "観測器固定項目")
         event["response_valid"] = True
         self.sync = True
         if not ok:
@@ -213,6 +206,17 @@ def save_result(dest, report, markers):
 def run(commit):
     require(re.fullmatch("[a-f0-9]{40}", commit) and platform.system() == "Darwin" and platform.machine() == "arm64", "実行条件")
     os.umask(0o077)
+    with (b.ROOT / ".t08.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            verify_history(b.ROOT)
+        except (Failure, OSError):
+            print("事前確認停止：排他ロックまたは過去2回の原本を確認できません。", file=sys.stderr)
+            return 1
+        return _run_locked(commit)
+
+
+def _run_locked(commit):
     dest = Path(tempfile.mkdtemp(prefix="t08-c-live-", dir=b.ROOT)) / "result.json"
     print("結果保存先", dest, flush=True)
     report = dict(test="T08-C", mode="live", reviewed=commit, product=a.PRODUCT, version=a.VERSION, macos=platform.mac_ver()[0],
@@ -224,8 +228,7 @@ def run(commit):
     verified = False
     try:
         report.update(verify())
-        with (b.ROOT / ".t08.lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="nyanql-t08c-") as tmp:
-            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix="nyanql-t08c-") as tmp:
             work = Path(tmp)
             exe = build(work)
             report.update(observer_sha256=a.digest(exe), go="go1.27.4", driver="v1.12.0")

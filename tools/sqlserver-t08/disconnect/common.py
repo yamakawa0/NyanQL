@@ -10,6 +10,22 @@ a, b, t05 = ab.a, ab.b, ab.t05
 Failure, now, require, same = a.Failure, a.now, a.require, ab.same
 
 
+LIVE_HISTORY = {
+    "t08-c-live-v1f3739y": "4df18a6b779ce3a80cc75e57e4712fd77b6f55bc79b2c785bd399ecf97cdb0c2",
+    "t08-c-live-x_2_mtoq": "724a304e9e92d717e46390cc5f5cc9d1ea82f30daa2642a790d60458b96a0e33",
+}
+
+
+def verify_history(root):
+    entries = {p.name: p for p in root.iterdir() if p.name.startswith("t08-c-live-")}
+    require(entries.keys() == LIVE_HISTORY.keys(), "実DB試験の既存記録件数・保存先")
+    for name, expected in LIVE_HISTORY.items():
+        directory = entries[name]
+        path = directory / "result.json"
+        require(not directory.is_symlink() and directory.is_dir() and not path.is_symlink()
+                and path.is_file() and a.digest(path) == expected, "実DB試験の既存原本")
+
+
 def verify():
     require(a.digest(HERE.parent / "live/assets.sha256") ==
             "16255a5cf9cb7457126646728c4038402300aaf0931c2987dddfddc2a528585b", "受理済みT08-A補完・B一覧")

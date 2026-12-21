@@ -252,7 +252,8 @@ def diagnostic_run(error, *, unsafe=None, cleanup_error=False, observer_factory=
                 (live, "drive", drive_case or stop), (live, "product", product)):
             stack.enter_context(patch.object(obj, name, replacement))
         stack.enter_context(patch("builtins.print"))
-        code = live.run("a" * 40)
+        with patch("common.LIVE_HISTORY", {}):  # 隔離した空の保管先。
+            code = live.run("a" * 40)
         result, = root.glob("t08-c-live-*/result.json")
         return code, json.loads(result.read_text()), events
 

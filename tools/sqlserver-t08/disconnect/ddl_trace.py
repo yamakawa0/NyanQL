@@ -2,8 +2,8 @@
 from common import require
 
 DATABASE_ERRORS = frozenset("sql_server mssql_unspecified deadline canceled bad_connection transport tx_done unclassified".split())
-READ_ERRORS = DATABASE_ERRORS | {"no_rows", "scan"}
-STATE_ERRORS = READ_ERRORS | {"spid_mismatch", "depth_mismatch", "state_mismatch"}
+READ_ERRORS = DATABASE_ERRORS | {"no_rows", "scan", "extra_rows"}
+OBSERVATIONS = ("rows", "pending", "visible")
 CREATE = (("before_lookup", READ_ERRORS), ("absent", {"already_exists"}), ("create_table", DATABASE_ERRORS),
           ("after_lookup", READ_ERRORS), ("id_valid", {"invalid_id"}), ("seed", DATABASE_ERRORS))
 DROP = (("lock", READ_ERRORS), ("owner_lookup", READ_ERRORS), ("owner", {"owner_mismatch"}), ("drop", DATABASE_ERRORS))
@@ -40,14 +40,15 @@ class Trace:
         if "cause" in event:
             valid(type(cause) is str and cause in causes)
             fields.add("cause")
-        if stage in ("commit_state", "rollback_state", "final_state") and (cause is None or cause in
-                ("spid_mismatch", "depth_mismatch", "state_mismatch")):
-            fields.add("match")
-            match = event.get("match")
-            valid(type(match) is dict and match.keys() == {"spid", "depth", "state"}
-                  and all(type(v) is bool for v in match.values()))
-            first = next((key + "_mismatch" for key in ("spid", "depth", "state") if not match[key]), None)
-            valid(first == cause)
+        if stage.endswith("_spid") and cause in (None, "spid_mismatch"):
+            fields.add("spid_match")
+            valid(event.get("spid_match") is (cause is None))
+        if stage.endswith("_state") and cause in (None, "depth_mismatch", "state_mismatch"):
+            fields.update(("depth_match", "xact_state"))
+            depth, state = event.get("depth_match"), event.get("xact_state")
+            valid(type(depth) is bool and state in ("-1", "0", "1", "other"))
+            expected = "depth_mismatch" if not depth else "state_mismatch" if state != "0" else None
+            valid(cause == expected)
         if cause == "sql_server":
             fields |= {"representative"}
             valid("representative" in event)
@@ -68,28 +69,35 @@ class Trace:
         valid(event.keys() == fields)
         return cause is None
 
+    def state(self, phase):
+        return (self.step(phase + "_spid", READ_ERRORS | {"spid_mismatch"}) and
+                self.step(phase + "_state", READ_ERRORS | {"depth_mismatch", "state_mismatch"}))
+
     def ddl(self, create):
+        if create and not self.state("precreate"):
+            self.safe = False
+            return False
         if not self.step("begin", DATABASE_ERRORS):
             self.safe = False
             return False
         for name, causes in CREATE if create else DROP:
             if not self.step(name, causes):
-                self.safe = self.step("rollback", DATABASE_ERRORS) and self.step("rollback_state", STATE_ERRORS)
+                self.safe = self.step("rollback", DATABASE_ERRORS) and self.state("rollback")
                 return False
             if name == "absent":
                 self.table = "creation_unconfirmed"
             if name == "owner":
                 self.table = "owner_verified"
-        self.safe = self.step("commit", DATABASE_ERRORS) and self.step("commit_state", STATE_ERRORS)
+        self.safe = self.step("commit", DATABASE_ERRORS) and self.state("commit")
         if self.safe:
             if create:
                 self.step("register", ())
             self.table = "owned" if create else "drop_committed"
         return self.safe
 
-    def cleanup(self, row_failure):
+    def cleanup(self):
         guard = self.step("safe", {"tx_unconfirmed"})
-        valid(guard == self.safe or (not guard and self.table == "owned" and row_failure))
+        valid(guard == self.safe)
         self.safe = guard
         if not guard or self.table == "not_created":
             return guard
@@ -98,7 +106,7 @@ class Trace:
         valid(self.table in ("drop_committed", "creation_unconfirmed"))
         if not (self.step("final_lookup", READ_ERRORS) and self.step("final_absent", {"table_present"})):
             return False
-        self.safe = self.step("final_state", STATE_ERRORS)
+        self.safe = self.state("final")
         if not self.safe:
             return False
         self.table = "dropped_absent" if self.table == "drop_committed" else "creation_absent"
@@ -114,11 +122,25 @@ def validate(cmd, data, ok, report):
         if ok:
             valid(integer(data["object_id"], -2**31, 2**31-1) and data["object_id"] != 0)
         matched = trace.ddl(True)
+    elif cmd in OBSERVATIONS:
+        # 応答全体を検証してから観測器の同期・状態・証跡を確定する。
+        require(data.keys() == ({"trace", "spid", "rows"} if ok else {"trace"}), "観測器固定項目")
+        trace.safe = trace.state("observe")
+        matched = trace.safe
+        if matched and not ok:
+            valid(not trace.step("read_rows", READ_ERRORS))
+            matched = False
+        if ok:
+            spid, rows = data["spid"], data["rows"]
+            require(integer(spid, 1, 32767) and spid == report["observer_session"], "観測接続の相違")
+            require(type(rows) is list and len(rows) <= 7 and all(
+                type(row) is list and len(row) == 3 and all(type(n) is int for n in row) for row in rows
+            ), "観測行の形式")
     else:
         valid(data.keys() == {"trace", "table", "tx_safe", "connection_released", "pool_closed"})
-        row_failure = any(e["command"] in ("rows", "pending", "visible") and e.get("ok") is False
-                          for e in report["observer_events"])
-        matched = trace.cleanup(row_failure)
+        if report.get("observer_state_unconfirmed"):
+            trace.safe = False
+        matched = trace.cleanup()
         released = trace.step("release", {"release_failed"})
         closed = trace.step("pool", {"pool_failed"})
         valid(data["table"] == trace.table and data["tx_safe"] is trace.safe
@@ -129,6 +151,9 @@ def validate(cmd, data, ok, report):
     report["observer_events"][-1]["trace"] = trace.events
     if cmd == "create":
         report["observer_create_state"] = {"table": trace.table, "tx_safe": trace.safe}
+    elif cmd in OBSERVATIONS:
+        if not trace.safe:
+            report["observer_state_unconfirmed"] = True
     else:
         report["observer_cleanup"] = {k: v for k, v in data.items() if k != "trace"}
     if not ok:
