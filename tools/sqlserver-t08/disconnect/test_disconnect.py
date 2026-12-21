@@ -1,6 +1,7 @@
 """通信断・独立観測・回復・後始末の異常対照。外部サービスを使用しない。"""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -16,15 +17,15 @@ from t08c_live import Observer, cleanup_verified, diagnose, product
 
 
 class DisconnectTests(unittest.TestCase):
-    def test_two_live_originals_before_start(self):
+    def test_three_live_originals_before_start(self):
         from common import verify_history
         import t08c_live as live
         from contextlib import ExitStack
-        for fault in ("正常", "初回欠落", "再試験欠落", "初回変更", "再試験変更", "追加の空ディレクトリ", "原本リンク"):
+        for fault in ("正常", "初回欠落", "再試験欠落", "初回変更", "再試験変更", "第3回欠落", "第3回変更", "追加の空ディレクトリ", "追加の原本", "原本リンク", "ハードリンク", "ディレクトリリンク", "ロック競合"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
                 expected = {}
-                for label in ("初回", "再試験"):
+                for label in ("初回", "再試験", "第3回"):
                     directory = root / ("t08-c-live-" + label)
                     directory.mkdir()
                     path = directory / "result.json"
@@ -37,20 +38,35 @@ class DisconnectTests(unittest.TestCase):
                     if fault == "原本リンク" and label == "初回":
                         path.rename(root / "fixture")
                         path.symlink_to(root / "fixture")
-                if fault == "追加の空ディレクトリ":
-                    (root / "t08-c-live-extra").mkdir()
+                if fault == "ディレクトリリンク":
+                    directory.rename(root / "fixture")
+                    directory.symlink_to(root / "fixture", target_is_directory=True)
+                if fault == "ハードリンク":
+                    os.link(path, root / "fixture")
+                if fault == "ロック競合":
+                    import fcntl
+                    lock = stack.enter_context((root / ".t08.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                if fault in ("追加の空ディレクトリ", "追加の原本"):
+                    extra = root / "t08-c-live-extra"
+                    extra.mkdir()
+                    if fault == "追加の原本":
+                        (extra / "result.json").write_text("{}")
                 stack.enter_context(patch("common.LIVE_HISTORY", expected))
                 if fault == "正常":
                     verify_history(root)
-                    continue
                 stack.enter_context(patch.object(b, "ROOT", root))
                 stack.enter_context(patch.object(live.platform, "system", return_value="Darwin"))
                 stack.enter_context(patch.object(live.platform, "machine", return_value="arm64"))
                 stack.enter_context(patch.object(live.os, "umask"))
                 stack.enter_context(patch("builtins.print"))
-                runner = stack.enter_context(patch.object(live, "_run_locked"))
-                self.assertEqual(live.run("a" * 40), 1)
-                runner.assert_not_called()
+                runner = stack.enter_context(patch.object(live, "_run_locked", return_value=0))
+                if fault == "正常":
+                    self.assertEqual(live.run("a" * 40), 0)
+                    runner.assert_called_once_with("a" * 40)
+                else:
+                    self.assertEqual(live.run("a" * 40), 1)
+                    runner.assert_not_called()
 
     def test_cut_and_recovery_order(self):
         for pending in (False, True):
@@ -141,10 +157,11 @@ class DisconnectTests(unittest.TestCase):
                         relay.generation += 1
                     return t05.ERROR
                 session.received.side_effect = received
-                session.logs.return_value = [dict(level="DEBUG", msg="sql_mutation_completed", api="pair",
-                                                  file=str(HERE / name), rows_affected=1)
-                                             for name in ("first.sql", "second.sql")]
-                def health(*args, reconnect=False):
+                session.logs.return_value = [dict(level="DEBUG", msg="script_console", message=name)
+                                             for name in ("t08c-tx-ok", "t08c-first-one", "t08c-second-one")]
+                session.errors = b"".join(json.dumps(log).encode() + b"\n" for log in session.logs.return_value)
+                def health(session, number, markers, observer, relay, row, reconnect=False):
+                    row.update(session=70, generation=relay.generation, health_match=True)
                     if reconnect and fault == "回復失敗":
                         raise Failure("回復SQLの値・Tx")
                 with patch("cases.health", side_effect=health), patch("cases.CASES", (
@@ -161,10 +178,11 @@ class DisconnectTests(unittest.TestCase):
     def test_response_progress_privacy(self):
         marker = "synthetic-private-marker"
         progress = {"level": "DEBUG", "msg": "script_console", "message": "t08c-first-one"}
-        check_target(t05.ERROR, [progress], "D02-js", HERE, [marker])
+        tx = dict(progress, message="t08c-tx-ok")
+        check_target(t05.ERROR, [tx, progress], "D02-js", HERE, [marker])
         for bad in ([dict(progress, message="sql-deadline")], [], [progress, progress]):
             with self.assertRaises(Failure):
-                check_target(t05.ERROR, bad, "D02-js", HERE, [marker])
+                check_target(t05.ERROR, [tx, *bad], "D02-js", HERE, [marker])
         for reply in ({"content": [{"type": "text", "text": "[]"}]}, dict(t05.ERROR, isError=1),
                       dict(t05.ERROR, structuredContent={"partial": 1})):
             with self.assertRaises(Failure):

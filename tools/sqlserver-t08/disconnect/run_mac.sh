@@ -22,7 +22,7 @@ t08_preflight() (
     t08_git_check 追跡先 origin/feature/sqlserver rev-parse --abbrev-ref --symbolic-full-name '@{u}'
     t08_git_check 追跡先コミット "$1" rev-parse '@{u}'
     t08_git_check 作業ツリーの状態 '' status --porcelain
-    echo '2. macOS、Python、Go、ドライバ、過去2回の原本と固定資材を照合'
+    echo '2. macOS、Python、Go、ドライバ、過去3回の原本と固定資材を照合'
     test "$(uname -sm)" = "Darwin arm64"
     t08_python="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"
     t08_cache=/private/tmp/nyanql-t07-go.WAnSJckb

@@ -5,6 +5,7 @@ import select
 import socket
 import time
 
+from early import console, frame_boundary, count_class
 from common import Failure, a, ab, b, now, require, same, t05
 
 CASES = (("D02-multi", 201, "multi_case"), ("D02-js", 202, "shared"),
@@ -38,6 +39,7 @@ class Session(t05.Session):
         super().__init__(child, io)
         self.relay = relay
         self.cut_row = None
+        self.check_uplink = None
 
     def check_before_cut(self, row, stage):
         try:
@@ -57,6 +59,8 @@ class Session(t05.Session):
         except (Failure, OSError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, Failure) else "切断前の監視I/O異常"
             row["cut_check"] = dict(stage=stage, at=now(), ok=False, reason=reason)
+            if reason == "切断前の製品stdoutデータ":
+                row["cut_check"]["buffer_at_detection"] = frame_boundary(self.pending)
             self.relay.event("precut_rejected")
             raise Failure(reason) from None
         if stage == "切断直前":
@@ -76,7 +80,6 @@ class Session(t05.Session):
                 require(self.relay.front.recv(1, socket.MSG_PEEK), "切断前の製品側EOF")
                 return
 
-
     def pump(self, deadline):
         streams = [k.fileobj for k in self.io.get_map().values()]
         ready = select.select([*streams, *self.relay.readers()], [], [], max(0, deadline - time.monotonic()))[0]
@@ -84,6 +87,12 @@ class Session(t05.Session):
         if any(fd in ready for fd in streams):
             super().pump(deadline)
         if self.cut_row is not None:
+            if self.check_uplink and self.relay.front in ready and self.relay.sent_up and not self.relay.hold_up:
+                # 次の上りの前に、製品が先に書いた完了ログをローカルパイプから回収する。
+                while self.io.select(0):
+                    super().pump(deadline)
+                self.check_before_cut(self.cut_row, "上り転送前")
+                self.check_uplink()
             self.check_before_cut(self.cut_row, "中継処理前")
         self.relay.service(ready)
 
@@ -128,8 +137,19 @@ def health(session, number, markers, observer, relay, row, reconnect=False):
                state=values[0]["state"], probe=values[0]["probe"], health_match=True, ended=now())
 
 
+def complete_logs(session, markers):
+    entries = []
+    for line in bytes(session.errors).split(b"\n")[:-1]:
+        a.inspect_private(line, markers)
+        entry = a.read_json(line)
+        a.inspect_json(entry, markers)
+        require(isinstance(entry, dict), "ログ形式")
+        entries.append(entry)
+    return entries
+
+
 def first_progress(log, case, work):
-    if case == "D02-js":
+    if case in ("D02-js", "D05"):
         return (log.get("level"), log.get("msg"), log.get("message")) == ("DEBUG", "script_console", "t08c-first-one")
     return (log.get("level"), log.get("msg"), log.get("api"), log.get("file"),
             type(log.get("rows_affected")), log.get("rows_affected")) == (
@@ -142,15 +162,23 @@ def check_target(reply, logs, case, work, markers):
     if type(reply) is not dict or reply.get("isError") is not True or reply != t05.ERROR:
         a.inspect_json(reply, markers)
     same(reply, t05.ERROR, "切断要求の失敗応答未確認・部分成功")
-    if case.startswith("D02"):
-        require(len(logs) == 1 and first_progress(logs[0], case, work), "先行書込みの成功未確認")
-    elif case == "D05":
-        require(len(logs) == 2 and first_progress(logs[0], case, work), "COMMIT前の1件目")
-        second = dict(logs[1])
-        require(second.get("file") == str(work / "second.sql"), "COMMIT前の2件目")
-        second["file"] = str(work / "first.sql")
-        require(first_progress(second, case, work), "COMMIT前の更新件数")
+    require(progress_complete(logs, case, work), "書込み件数・共有Txの進捗未確認")
 
+
+def progress_complete(logs, case, work):
+    if not logs:
+        return False
+    require(console(logs[0]) == "t08c-tx-ok", "書込み前の共有Tx未確認")
+    if len(logs) == 1:
+        return False
+    require(first_progress(logs[1], case, work), "先行成功進捗")
+    if case != "D05":
+        require(len(logs) == 2, "先行書込み後の余分な進捗")
+        return True
+    if len(logs) == 2:
+        return False
+    require(len(logs) == 3 and console(logs[2]) == "t08c-second-one", "COMMIT前の2件目")
+    return True
 
 
 def check_cycle(row, events, pending):
@@ -174,6 +202,7 @@ def drive(session, relay, obs, work, markers, report):
     values = list(SEED)
     ids = snapshot(obs.rows("rows"), values, [])
     health(session, 4, markers, observer, relay, report.setdefault("baseline", {}))
+    control = report["baseline"]
     for i, (case, key, tool) in enumerate(CASES):
         number = 5 + 2 * i
         gen = relay.generation
@@ -184,10 +213,23 @@ def drive(session, relay, obs, work, markers, report):
                    expected_after=len(after), send_state="未送信",
                    response_received=False, status="FAIL")
         report["runs"].append(row)
+        row["observations"] = {"visible": [], "pending": []}
         row["before"] = snapshot(obs.rows("rows"), values, ids)
         until = time.monotonic() + 10  # 固定製品のSQL期限30秒より先に打ち切る。
         def observe(mode):
+            series = row["observations"].get(mode)
+            if series is not None:
+                series.append("unavailable")
             rows = obs.rows(mode)
+            if series is not None:
+                series[-1] = "other"
+                for tag, expected in (("baseline", values), ("target", values + added)):
+                    try:
+                        snapshot(rows, expected, ids)
+                    except Failure:
+                        continue
+                    series[-1] = tag
+                    break
             session.check_before_cut(row, mode + "観測直後")
             return rows
 
@@ -221,20 +263,27 @@ def drive(session, relay, obs, work, markers, report):
         first_event = len(report["relay_events"])
         relay.arm(gate_reply)
         session.cut_row = row
-        session.send_tool(row, tool, {"logical_id": key})
+        def check_multi_uplink():
+            for entry in complete_logs(session, markers):
+                if (entry.get("msg") == "sql_mutation_completed" and entry.get("level") == "DEBUG"
+                        and entry.get("api") == "pair" and entry.get("file") == str(work / "first.sql")):
+                    row["first_count_before_uplink"] = count_class(entry.get("rows_affected"))
+                    require(first_progress(entry, case, work), "先行書込み件数不一致")
+                    raise Failure("未確定行を確認する前の次の上り")
+        session.check_uplink = check_multi_uplink if case == "D02-multi" else None
+        require(control["generation"] == gen and control["health_match"] is True, "世代の正常対照未確認")
+        row["control_spid"] = control["session"]
+        session.send_tool(row, tool, {"logical_id": key, "product_spid": control["session"], "observer_spid": observer})
         while True:
             session.pump(until)
             if not row.get("cut_ready"):
                 session.check_before_cut(row, "中継処理後")
                 continue
+            # stderrに到着した完全な進捗だけで判定し、保留中のデータは転送しない。
+            if not progress_complete(complete_logs(session, markers), case, work):
+                continue
+            row["tx_match"] = True
             if pending:
-                # 先行成功ログを照合し、本文を解釈せず次の暗号化上りデータを待つ。
-                lines = bytes(session.errors).split(b"\n")[:-1]
-                if not lines:
-                    continue
-                for line in lines:
-                    a.inspect_private(line, markers)
-                require(len(lines) == 1 and first_progress(a.read_json(lines[0]), case, work), "先行成功進捗")
                 session.wait_for_uplink(row, until)
                 relay.event("next_request_held")
                 row["first_affected"] = 1
@@ -257,6 +306,7 @@ def drive(session, relay, obs, work, markers, report):
         ids = row["after_recovery"] = compare_rows(obs.rows("rows"), after, ids, row, "切断後→回復後")
         check_cycle(row, report["relay_events"][first_event:], pending)
         row.update(status="PASS", ended=now())
+        control = row["recovery"]
         values = after
     health(session, 5 + 2 * len(CASES), markers, observer, relay, report.setdefault("final_health", {}))
     report["final_rows"] = compare_rows(obs.rows("rows"), values, ids, report, "回復後→最終確認")

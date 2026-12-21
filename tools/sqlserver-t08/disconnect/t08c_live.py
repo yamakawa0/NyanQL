@@ -19,6 +19,7 @@ from common import HERE, Failure, a, ab, b, now, require, t05, verify, verify_hi
 from control import Observer as BaseObserver
 from remote_t07 import read_reply
 from ddl_trace import OBSERVATIONS, validate
+from early import counts_and_progress, frame_shape
 from cases import Session, TOOLS, drive
 from relay import Relay, tunnel_owner
 
@@ -75,7 +76,7 @@ def fixtures(work, token, port, ca, login, dbname):
     write_sql(work, token, None)
     for name in ("connection-info.sql", "connection-info.js", "encryption.sql"):
         shutil.copyfile(a.T01 / name, work / name)
-    for name in ("health.sql", "health.js", "multi.js", "shared.js"):
+    for name in ("tx_guard.js", "health.sql", "health.js", "multi.js", "shared.js"):
         shutil.copyfile(HERE / name, work / name)
     api = {"t08": {"type": "mcp", "transport": "stdio", "tools": TOOLS}, "connection_info": {"script": "connection-info.js"},
            "health": {"script": "health.js"}, "multi_case": {"script": "multi.js"},
@@ -83,8 +84,39 @@ def fixtures(work, token, port, ca, login, dbname):
     (work / "api.json").write_text(json.dumps(api))
     cfg = dict(DBType="sqlserver", DBHost="127.0.0.1", DBPort=str(port), DBName=dbname, DBUser=login,
                DBPasswordEnv=b.PASSWORD, DBCAFile=str(ca), DBTrustServerCertificate=False,
-               MaxOpenConnections=1, MaxIdleConnections=1, log={"EnableLogging": False, "Level": "debug"})
+               javascript_include=["tx_guard.js"], MaxOpenConnections=1, MaxIdleConnections=1, log={"EnableLogging": False, "Level": "debug"})
     (work / "config.json").write_text(json.dumps(cfg))
+
+
+def inspect_stopped_output(session, work, relay, markers):
+    row = session.cut_row
+    early = row is not None and row.get("cut_check", {}).get("reason") == "切断前の製品stdoutデータ"
+    raw = bytes(session.pending)
+    failures = []
+    # 一方の形式異常が他方の秘密検出を隠さないよう、回収済みの両方を検査する。
+    for stream in (raw, bytes(session.errors)):
+        try:
+            a.inspect_private(stream.decode("utf-8", errors="replace"), markers)
+        except Failure as exc:
+            failures.append(str(exc))
+    try:
+        if early:
+            classification = frame_shape(raw, row["id"], markers)
+        else:
+            a.inspect_private(raw, markers)
+    except Failure as exc:
+        failures.append(str(exc))
+    try:
+        logs = session.logs(markers)
+    except Failure as exc:
+        failures.append(str(exc))
+    if failures:
+        raise Failure("privacy" if "privacy" in failures else failures[0])
+    if early:
+        # 停止後に得た完全なフレームも診断専用。response_receivedは更新しない。
+        row["early_stdout"] = dict(classification, **counts_and_progress(logs, row["case"], work),
+                                   uplink_held=relay.hold_up, downlink_held=relay.hold_down,
+                                   fault_cut="cut_generation" in row)
 
 
 def product(work, env, relay, report, markers, setup):
@@ -120,8 +152,7 @@ def product(work, env, relay, report, markers, setup):
                     end = time.monotonic() + 3
                     while io.get_map():
                         t05.Session.pump(session, end)
-                    a.inspect_private(bytes(session.pending), markers)
-                    session.logs(markers)
+                    inspect_stopped_output(session, work, relay, markers)
                 except (Exception, KeyboardInterrupt) as exc:
                     report["output_inspection_failure"] = t05.failure(exc)
                     if report["output_inspection_failure"] == "privacy":
@@ -211,7 +242,7 @@ def run(commit):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             verify_history(b.ROOT)
         except (Failure, OSError):
-            print("事前確認停止：排他ロックまたは過去2回の原本を確認できません。", file=sys.stderr)
+            print("事前確認停止：排他ロックまたは過去3回の原本を確認できません。", file=sys.stderr)
             return 1
         return _run_locked(commit)
 

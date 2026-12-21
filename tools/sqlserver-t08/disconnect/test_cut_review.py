@@ -114,7 +114,7 @@ def exercise(case, fault=None, change=None, *, visible_rows=FIRST, late=False):
                 relay.generation += 1
                 relay.permit = False
                 relay.event("connected")
-            row.update(send_state="送信済み", response_received=True, health_match=True, generation=relay.generation)
+            row.update(send_state="送信済み", response_received=True, health_match=True, generation=relay.generation, session=70+relay.generation)
 
         original_send = session.send_tool
         def send(row, tool, args):
@@ -123,8 +123,11 @@ def exercise(case, fault=None, change=None, *, visible_rows=FIRST, late=False):
             client.sendall(b"S")
             first = dict(level="DEBUG", msg="sql_mutation_completed", api="pair",
                          file=str(HERE / "first.sql"), rows_affected=1)
-            logs = ([dict(level="DEBUG", msg="script_console", message="t08c-first-one")] if case == "D02-js"
-                    else [first] if pending else [first, dict(first, file=str(HERE / "second.sql"))])
+            def progress_log(message):
+                return dict(level="DEBUG", msg="script_console", message=message)
+            logs = [progress_log("t08c-tx-ok"), first if case == "D02-multi" else progress_log("t08c-first-one")]
+            if not pending:
+                logs.append(progress_log("t08c-second-one"))
             for entry in logs:
                 errors.write(json.dumps(entry).encode() + b"\n")
 

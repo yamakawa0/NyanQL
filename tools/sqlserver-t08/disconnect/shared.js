@@ -1,7 +1,7 @@
-const nyanAcceptedParams = {"logical_id": 0};
+const nyanAcceptedParams = {"logical_id":0,"product_spid":0,"observer_spid":0};
 const args = {logical_id:nyanAllParams.logical_id};
-const first = nyanRunSQL("./first.sql", args);
-if (first.rowsAffected !== 1) throw new Error("先行件数不一致");
-console.log("t08c-first-one");
-// 子APIも同一のJS共有Txへ参加する。
+checkWriteTx(nyanAllParams);
+if (args.logical_id !== 202) throw new Error("対象ケース不一致");
+writeOne("./first.sql", args, "first");
 nyanCallMe({api:"second", logical_id:args.logical_id});
+throw new Error("共有JSの切断不成立");
