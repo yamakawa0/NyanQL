@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "sqlserver-t06"))
 import t06
+import remote_t07
 
 a, b, t03, output, t05 = t06.a, t06.b, t06.t03, t06.output, t06.t05
 require, same, CA = a.require, t05.same, t05.CA
@@ -32,7 +33,8 @@ def verify():
     manifest = {n: h for h, n in (line.split("  ") for line in original.read_text().splitlines())}
     require(a.digest(a.T01 / "t01.py") == manifest["fixtures/t01.py"], "T01実行器")
     files = [HERE / n for n in ("t07.py", "test_t07.py", "test_causes.py", "cause_peer.js", "api.json", "cases.js", "expected.json",
-                                "sql/first.sql", "sql/second.sql", "observer/main.go")]
+                                "sql/first.sql", "sql/second.sql", "observer/main.go", "observer/diagnostics.go",
+                                "observer/main_test.go", "remote_t07.py", "test_diagnostics.py")]
     files.extend([ROOT / "stage04_t07_test.go", t06.HERE / "assets.sha256"])
     manifest = HERE / "assets.sha256"
     entries = [line.split("  ", 1) for line in manifest.read_text().splitlines()]
@@ -263,7 +265,7 @@ def drive(session, obs, live, tools, work, private, report):
         output.identity(body, b.DB, t03.LOGIN, report)
         pid = body["rows"][0]["session_id"]
         oid = report["observer_session"]
-        require(pid != oid, "独立セッション")
+        require(pid != oid, "SPID同一")
         obs.request(f"authorize {pid}")
         report.update(product_session=pid)
         require(not session.logs(markers), "照合ログ")
@@ -299,9 +301,28 @@ def build_observer(work):
     return str(exe)
 
 
+def run_product(obs, live, tools, work, env, secret, report):
+    command = [str(b.ROOT / a.BINARY), "--config", str(work / "config.json"), "--api",
+               str(work / "api.json"), "--mcp-server", "t07"]
+    report["phase"] = "起動"
+    with selectors.DefaultSelector() as io, subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
+        report.update(pid=child.pid, forced=False)
+        try:
+            drive(t05.Session(child, io), obs, live, tools, work,
+                  [b.PASSWORD] + ([secret] if live else []), report)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                report["forced"] = True
+            report.update(exit_code=child.wait(), reaped=True)
+            diagnose(obs, report)
+
+
 def run(mode):
+    require(mode in ("live", "offline", "check"), "モード")
     os.umask(0o077)
-    live = mode == "live"
+    live = mode != "offline"
     dest = Path(tempfile.mkdtemp(prefix=f"t07-{mode}-", dir=b.ROOT if live else None)) / "result.json"
     print("結果保存先", dest, flush=True)
     token = secrets.token_hex(16)
@@ -314,18 +335,25 @@ def run(mode):
         report.update(verify())
         with tempfile.TemporaryDirectory(prefix="nyanql-t07-") as tmp:
             work = Path(tmp)
-            tools = fixtures(work, token, live)
+            tools = [] if mode == "check" else fixtures(work, token, live)
             env = {"HOME": tmp, "GIN_MODE": "release"}
             with (b.ROOT / ".t07.lock" if live else work / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if live:
                     require(sys.stdin.isatty() and sys.stderr.isatty(), "対話端末")
+                    report["phase"] = "観測器のビルド"
                     exe = build_observer(work)
                     report.update(observer_sha256=a.digest(Path(exe)), go="go1.27.4", driver="v1.12.0")
-                    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=str(CA))
+                    report["phase"] = "専用CA読込み"
+                    try:
+                        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=str(CA))
+                    except (OSError, ValueError):
+                        raise a.Failure("専用CA読込み失敗") from None
+                    report["phase"] = "非表示入力"
                     secret = b.read_password()
                     env[b.PASSWORD] = secret
-                    obs = t05.observe.Remote([exe, token, str(CA)], env)
+                    report["phase"] = "観測器起動"
+                    obs = remote_t07.Remote([exe, token, str(CA), mode], env, report, read_only=mode == "check")
                 else:
                     obs = Local(work / "offline.sqlite", token)
                 try:
@@ -334,27 +362,17 @@ def run(mode):
                         report["phase"] = "観測側の接続先照合"
                         other = obs.request("identity", timeout=30)
                         oid = other.get("session")
-                        require(other.get("reference_match") is True and type(oid) is int and oid > 0, "観測側照合")
+                        require(other.get("reference_match") is True, "観測側照合不一致")
+                        require(type(oid) is int and 0 < oid <= 32767, "SPID不正")
                         report.update(observer_session=oid, observer_reference_match=True)
-                    command = [str(b.ROOT / a.BINARY), "--config", str(work / "config.json"), "--api",
-                               str(work / "api.json"), "--mcp-server", "t07"]
-                    report["phase"] = "起動"
-                    with selectors.DefaultSelector() as io, subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
-                        report.update(pid=child.pid, forced=False)
-                        try:
-                            drive(t05.Session(child, io), obs, live, tools, work,
-                                  [b.PASSWORD] + ([secret] if live else []), report)
-                        finally:
-                            if child.poll() is None:
-                                child.kill()
-                                report["forced"] = True
-                            report.update(exit_code=child.wait(), reaped=True)
-                            diagnose(obs, report)
+                    if mode != "check":
+                        run_product(obs, live, tools, work, env, secret, report)
                 finally:
                     try:
                         obs.close()
-                    except Exception:
+                    except (Exception, KeyboardInterrupt) as exc:
+                        if live:
+                            report["observer_cleanup_failure"] = t05.failure(exc) if isinstance(exc, (a.Failure, KeyboardInterrupt, subprocess.TimeoutExpired)) else "観測器の終了・後始末失敗"
                         # 元操作の停止理由を保持し、後始末失敗も独立して記録する。
                         report["cleanup"] = "未確認"
                     else:
@@ -364,6 +382,11 @@ def run(mode):
                             report["observer_exit"] = obs.child.returncode
                             report["observer_reaped"] = obs.child.returncode is not None
             require(report["cleanup"] == "確認済み", "後始末未確認")
+            if live:
+                require("observer_first_failure" not in report, "観測器の失敗通知")
+                require(remote_t07.completed_trace(report, mode), "観測器の診断記録不完全")
+            if mode == "check":
+                report["privacy"] = "PASS"
         report.update(status="completed", phase="完了")
     except (Exception, KeyboardInterrupt) as exc:
         last = report["runs"][-1] if report["runs"] else {}
@@ -378,6 +401,6 @@ if __name__ == "__main__":
         raise KeyboardInterrupt
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    if sys.argv[1:] not in (["offline"], ["live"]):
-        sys.exit("offline または live を1つ指定してください。")
+    if sys.argv[1:] not in (["offline"], ["live"], ["check"]):
+        sys.exit("offline、live、check のいずれかを1つ指定してください。")
     sys.exit(run(sys.argv[1]))

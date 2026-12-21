@@ -5,17 +5,20 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	_ "github.com/microsoft/go-mssqldb"
+	mssql "github.com/microsoft/go-mssqldb"
 )
 
 const database = "nyanql_sqlserver_test"
@@ -24,8 +27,32 @@ const timeout = 8 * time.Second
 
 var stopped = errors.New("観測停止")
 
+// sql.Openの設定解析には固定sqlserverドライバと同じコネクタを使う。
+// 初回ConnectがErrBadConnを含んでもdatabase/sqlに再接続させない。
+type observerDriver struct{ mssql.Driver }
+
+func (*observerDriver) OpenConnector(dsn string) (driver.Connector, error) {
+	connector, err := mssql.NewConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return noConnectRetry{connector}, nil
+}
+
+type noConnectRetry struct{ driver.Connector }
+
+func (c noConnectRetry) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if errors.Is(err, driver.ErrBadConn) {
+		return nil, fixedCause(failureCode("connect", err))
+	}
+	return conn, err
+}
+
 type observer struct {
 	conn       *sql.Conn
+	diag       *diagnostics
+	readOnly   bool
 	token      string
 	session    int
 	authorized bool
@@ -39,11 +66,30 @@ func (o *observer) name(route string) string { return "##nyanql_t07_" + o.token 
 func (o *observer) identity(ctx context.Context) (map[string]any, error) {
 	var db, user, version, edition string
 	var level int
+	o.diag.begin("identity_sql")
 	err := o.conn.QueryRowContext(ctx, `SELECT DB_NAME(), ORIGINAL_LOGIN(), @@SPID,
 		CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), compatibility_level
 		FROM sys.databases WHERE database_id=DB_ID()`).Scan(&db, &user, &o.session, &version, &edition, &level)
-	if err != nil || db != database || user != login || o.session <= 0 || version != "17.0.5065.9" || edition != "Standard Developer Edition (64-bit)" || level != 170 {
-		return nil, stopped
+	if !o.diag.finish("identity_sql", err) {
+		return nil, err
+	}
+	o.diag.begin("identity_validate")
+	switch {
+	case db != database:
+		err = fixedCause("db_mismatch")
+	case user != login:
+		err = fixedCause("login_mismatch")
+	case o.session <= 0:
+		err = fixedCause("spid_invalid")
+	case version != "17.0.5065.9":
+		err = fixedCause("version_mismatch")
+	case edition != "Standard Developer Edition (64-bit)":
+		err = fixedCause("edition_mismatch")
+	case level != 170:
+		err = fixedCause("compatibility_mismatch")
+	}
+	if !o.diag.finish("identity_validate", err) {
+		return nil, err
 	}
 	return map[string]any{"session": o.session, "reference_match": true}, nil
 }
@@ -161,17 +207,22 @@ func (o *observer) command(ctx context.Context, fields []string) (map[string]any
 		return nil, stopped
 	}
 	if len(fields) == 1 && fields[0] == "identity" && o.session == 0 {
+		o.diag.event("identity_received", "ok", "")
 		return o.identity(ctx)
 	}
-	if len(fields) != 2 {
+	if o.readOnly || len(fields) != 2 {
 		return nil, stopped
 	}
 	action, arg := fields[0], fields[1]
 	if action == "authorize" && !o.authorized && o.session > 0 {
+		o.diag.begin("independence")
 		product, err := strconv.Atoi(arg)
 		if err != nil || product <= 0 || product == o.session {
-			return nil, stopped
+			err = fixedCause("spid_invalid")
+			o.diag.finish("independence", err)
+			return nil, err
 		}
+		o.diag.finish("independence", nil)
 		o.authorized = true
 		return map[string]any{}, nil
 	}
@@ -180,51 +231,87 @@ func (o *observer) command(ctx context.Context, fields []string) (map[string]any
 	}
 	_, owned := o.owned[arg]
 	if action == "create" && !owned {
-		return o.create(ctx, arg)
+		o.diag.begin("create")
+		result, err := o.create(ctx, arg)
+		o.diag.finish("create", err)
+		return result, err
 	}
 	if action == "rows" && owned {
-		return o.rows(ctx, arg)
+		o.diag.begin("rows")
+		result, err := o.rows(ctx, arg)
+		o.diag.finish("rows", err)
+		return result, err
 	}
 	return nil, stopped
 }
 
-func run() bool {
-	if len(os.Args) != 3 || !regexp.MustCompile("^[a-f0-9]{32}$").MatchString(os.Args[1]) {
-		return false
+func run(args []string, password string, in io.Reader, out io.Writer, d *diagnostics, open func(string, string) (*sql.DB, error)) (success bool) {
+	d.event("startup", "ok", "")
+	d.begin("validate")
+	if len(args) != 3 || !regexp.MustCompile("^[a-f0-9]{32}$").MatchString(args[0]) || args[1] == "" || (args[2] != "live" && args[2] != "check") || password == "" {
+		return d.finish("validate", fixedCause("configuration"))
 	}
-	password := os.Getenv("NYANQL_SQLSERVER_LIVE_PASSWORD")
-	if password == "" {
-		return false
-	}
-	options := url.Values{"database": {database}, "protocol": {"tcp"}, "encrypt": {"true"}, "TrustServerCertificate": {"false"}, "certificate": {os.Args[2]}}
+	d.finish("validate", nil)
+	d.begin("config")
+	options := url.Values{"database": {database}, "protocol": {"tcp"}, "encrypt": {"true"}, "TrustServerCertificate": {"false"}, "certificate": {args[1]}}
 	address := url.URL{Scheme: "sqlserver", Host: "127.0.0.1:11433", User: url.UserPassword(login, password), RawQuery: options.Encode()}
-	pool, err := sql.Open("sqlserver", address.String())
-	if err != nil {
+	dsn := address.String()
+	d.finish("config", nil)
+	d.begin("open")
+	pool, err := open("t07-observer", dsn)
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == args[1] {
+		err = fixedCause("ca_read")
+	}
+	if !d.finish("open", err) {
 		return false
 	}
-	defer pool.Close()
+	defer func() {
+		d.begin("pool_release")
+		if !d.finish("pool_release", pool.Close()) {
+			success = false
+		}
+	}()
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	d.begin("connect")
 	conn, err := pool.Conn(ctx)
 	cancel()
-	if err != nil {
+	if !d.finish("connect", err) {
 		return false
 	}
-	defer conn.Close()
+	defer func() {
+		d.begin("conn_release")
+		if !d.finish("conn_release", conn.Close()) {
+			success = false
+		}
+	}()
 	ctx, cancel = context.WithTimeout(context.Background(), timeout)
+	d.begin("session_setup")
 	_, err = conn.ExecContext(ctx, "SET IMPLICIT_TRANSACTIONS OFF; SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
 	cancel()
-	if err != nil {
+	if !d.finish("session_setup", err) {
 		return false
 	}
-	o := observer{conn: conn, token: os.Args[1], owned: map[string]int{}}
-	scanner := bufio.NewScanner(os.Stdin)
-	encoder := json.NewEncoder(os.Stdout)
+	o := observer{conn: conn, token: args[0], diag: d, readOnly: args[2] == "check", owned: map[string]int{}}
+	scanner := bufio.NewScanner(in)
+	encoder := json.NewEncoder(out)
+	send := func(reply map[string]any) bool {
+		d.begin("respond")
+		return d.finish("respond", encoder.Encode(reply))
+	}
+	cleanup := func() bool {
+		d.begin("cleanup")
+		if !o.cleanup() {
+			return d.finish("cleanup", fixedCause("cleanup_failed"))
+		}
+		return d.finish("cleanup", nil)
+	}
 	for scanner.Scan() {
 		if scanner.Text() == "cleanup" {
-			ok := o.cleanup()
-			return encoder.Encode(map[string]any{"ok": ok}) == nil && ok
+			ok := cleanup()
+			return send(map[string]any{"ok": ok}) && ok
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		reply, err := o.command(ctx, strings.Fields(scanner.Text()))
@@ -235,17 +322,29 @@ func run() bool {
 		} else {
 			reply["ok"] = true
 		}
-		if encoder.Encode(reply) != nil {
+		if !send(reply) {
 			break
 		}
 	}
-	o.cleanup()
+	cleanup()
 	return false
 }
 
 func main() {
-	if !run() {
-		fmt.Fprintln(os.Stderr, "T07観測器を停止しました")
+	// 親が応答を読めなくなった場合も、書込みエラーを処理して所有表の後始末に進む。
+	signal.Ignore(syscall.SIGPIPE)
+	sql.Register("t07-observer", &observerDriver{})
+	fd, err := strconv.Atoi(os.Getenv("T07_DIAGNOSTIC_FD"))
+	if err != nil || fd < 3 {
+		os.Exit(1)
+	}
+	trace := os.NewFile(uintptr(fd), "t07-diagnostics")
+	if trace == nil {
+		os.Exit(1)
+	}
+	ok := run(os.Args[1:], os.Getenv("NYANQL_SQLSERVER_LIVE_PASSWORD"), os.Stdin, os.Stdout, newDiagnostics(trace), sql.Open)
+	trace.Close()
+	if !ok {
 		os.Exit(1)
 	}
 }
