@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"regexp"
@@ -29,6 +30,7 @@ type observer struct {
 	id, spid           int
 	authorized, unsafe bool
 	table              string
+	trace              []diagnostic
 }
 
 func (o *observer) identity(ctx context.Context) (reply, error) {
@@ -43,70 +45,80 @@ func (o *observer) identity(ctx context.Context) (reply, error) {
 }
 
 func (o *observer) state(ctx context.Context) bool {
-	var id, depth, state int
-	return o.c.QueryRowContext(ctx, "SELECT @@SPID,@@TRANCOUNT,XACT_STATE()").Scan(&id, &depth, &state) == nil && id == o.spid && depth == 0 && state == 0
+	_, err := o.stateResult(ctx)
+	return err == nil
 }
 
-func (o *observer) ddl(ctx context.Context, create bool) (err error) {
+func (o *observer) ddl(ctx context.Context, create bool) error {
+	start := time.Now()
 	tx, err := o.c.BeginTx(ctx, nil)
-	if err != nil {
+	if o.finish("begin", start, err) != nil {
 		o.unsafe = true
 		return err
 	}
 	commitStarted := false
 	defer func() {
 		if !commitStarted {
-			if tx.Rollback() != nil || !o.state(ctx) {
+			start := time.Now()
+			if o.finish("rollback", start, tx.Rollback()) != nil || o.endState(ctx, "rollback_state") != nil {
 				o.unsafe = true
 			}
 		}
 	}()
 	name := "[" + o.name + "]"
 	var id sql.NullInt64
-	if !create {
-		var count int64
-		if err = tx.QueryRowContext(ctx, "SELECT COUNT_BIG(*) FROM "+name+" WITH (TABLOCKX,HOLDLOCK)").Scan(&count); err != nil {
+	if create {
+		if err = o.lookupID(ctx, tx, "before_lookup", &id); err != nil {
 			return err
 		}
-	}
-	if err = tx.QueryRowContext(ctx, lookup, o.name).Scan(&id); err != nil {
-		return err
-	}
-	if create {
-		if id.Valid {
-			return mismatch
+		if err = o.check("absent", !id.Valid, "already_exists"); err != nil {
+			return err
 		}
 		o.table = "creation_unconfirmed"
-		if _, err = tx.ExecContext(ctx, "CREATE TABLE "+name+" (row_id INT IDENTITY PRIMARY KEY, logical_id INT NOT NULL, item_value INT NOT NULL)"); err != nil {
+		if err = o.exec(ctx, tx, "create_table", "CREATE TABLE "+name+" (row_id INT IDENTITY PRIMARY KEY, logical_id INT NOT NULL, item_value INT NOT NULL)"); err != nil {
 			return err
 		}
-		if err = tx.QueryRowContext(ctx, lookup, o.name).Scan(&id); err != nil || !id.Valid || id.Int64 == 0 {
-			return mismatch
+		if err = o.lookupID(ctx, tx, "after_lookup", &id); err != nil {
+			return err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO "+name+" (logical_id,item_value) VALUES (100,7)"); err != nil {
+		if err = o.check("id_valid", id.Valid && id.Int64 != 0 && id.Int64 >= -1<<31 && id.Int64 < 1<<31, "invalid_id"); err != nil {
+			return err
+		}
+		if err = o.exec(ctx, tx, "seed", "INSERT INTO "+name+" (logical_id,item_value) VALUES (100,7)"); err != nil {
 			return err
 		}
 	} else {
-		if !id.Valid || int(id.Int64) != o.id {
-			return mismatch
+		var count int64
+		start = time.Now()
+		if err = o.finish("lock", start, oneRow(ctx, tx, "SELECT COUNT_BIG(*) FROM "+name+" WITH (TABLOCKX,HOLDLOCK)", nil, &count)); err != nil {
+			return err
+		}
+		if err = o.lookupID(ctx, tx, "owner_lookup", &id); err != nil {
+			return err
+		}
+		if err = o.check("owner", id.Valid && id.Int64 == int64(o.id), "owner_mismatch"); err != nil {
+			return err
 		}
 		o.table = "owner_verified"
-		if _, err = tx.ExecContext(ctx, "DROP TABLE "+name); err != nil {
+		if err = o.exec(ctx, tx, "drop", "DROP TABLE "+name); err != nil {
 			return err
 		}
 	}
 	commitStarted = true
-	if err = tx.Commit(); err != nil {
+	start = time.Now()
+	if err = o.finish("commit", start, tx.Commit()); err != nil {
 		o.unsafe = true
 		return err
 	}
-	if !o.state(ctx) {
+	if err = o.endState(ctx, "commit_state"); err != nil {
 		o.unsafe = true
-		return mismatch
+		return err
 	}
 	if create {
+		start = time.Now()
 		o.id = int(id.Int64)
 		o.table = "owned"
+		o.finish("register", start, nil)
 	} else {
 		o.table = "drop_committed"
 	}
@@ -167,7 +179,7 @@ func (o *observer) command(ctx context.Context, cmd string) (reply, error) {
 }
 
 func (o *observer) cleanup(ctx context.Context) bool {
-	if o.unsafe {
+	if o.check("safe", !o.unsafe, "tx_unconfirmed") != nil {
 		return false
 	}
 	if o.table == "not_created" {
@@ -180,7 +192,11 @@ func (o *observer) cleanup(ctx context.Context) bool {
 		return false
 	}
 	var id sql.NullInt64
-	if err := o.c.QueryRowContext(ctx, lookup, o.name).Scan(&id); err != nil || id.Valid || !o.state(ctx) {
+	if o.lookupID(ctx, o.c, "final_lookup", &id) != nil || o.check("final_absent", !id.Valid, "table_present") != nil {
+		return false
+	}
+	if o.endState(ctx, "final_state") != nil {
+		o.unsafe = true
 		return false
 	}
 	if o.table == "drop_committed" {
@@ -222,9 +238,14 @@ func run() bool {
 	if err != nil {
 		return false
 	}
-	o := observer{c: conn, name: "##nyanql_t08c_" + os.Args[1], table: "not_created"}
-	out := json.NewEncoder(os.Stdout)
-	scan := bufio.NewScanner(os.Stdin)
+	return serve(db, conn, "##nyanql_t08c_"+os.Args[1], os.Stdin, os.Stdout)
+}
+
+// 親との要求・応答を専有接続上で処理する。模擬ドライバでも同じ応答形式を検査する。
+func serve(db *sql.DB, conn *sql.Conn, name string, input io.Reader, output io.Writer) bool {
+	o := observer{c: conn, name: name, table: "not_created"}
+	out := json.NewEncoder(output)
+	scan := bufio.NewScanner(input)
 	ack, failed := false, false
 	if out.Encode(reply{"ok": true, "ready": true}) == nil {
 		for scan.Scan() {
@@ -237,6 +258,7 @@ func run() bool {
 				break
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), deadline)
+			o.trace = nil
 			response, err := o.command(ctx, cmd)
 			cancel()
 			if err != nil {
@@ -245,19 +267,35 @@ func run() bool {
 			} else {
 				response["ok"] = true
 			}
+			if cmd == "create" {
+				response["trace"] = o.trace
+			}
 			if out.Encode(response) != nil {
 				break
 			}
 		}
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 2*deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*deadline)
+	o.trace = nil
 	clean := o.cleanup(ctx)
 	cancel()
+	start := time.Now()
 	closeErr := conn.Close()
 	freed := (closeErr == nil || errors.Is(closeErr, sql.ErrConnDone)) && db.Stats().InUse == 0
+	if freed {
+		o.finish("release", start, nil)
+	} else {
+		o.finish("release", start, condition("release_failed"))
+	}
+	start = time.Now()
 	closed := db.Close() == nil && db.Stats().OpenConnections == 0
+	if closed {
+		o.finish("pool", start, nil)
+	} else {
+		o.finish("pool", start, condition("pool_failed"))
+	}
 	ok := clean && freed && closed
-	return ack && out.Encode(reply{"ok": ok, "table": o.table, "tx_safe": !o.unsafe, "connection_released": freed, "pool_closed": closed}) == nil && ok
+	return ack && out.Encode(reply{"ok": ok, "trace": o.trace, "table": o.table, "tx_safe": !o.unsafe, "connection_released": freed, "pool_closed": closed}) == nil && ok
 }
 func main() {
 	if !run() {

@@ -1,6 +1,6 @@
 # 段階04 T08-C　通信断・再接続・書込みの再実行防止
 
-**T08-Cの準備・オフライン検証はChatGPT再レビュー済み・受理。固定候補の実DB試験は1回失敗。** 製品と観測器の接続先照合後、観測器の作表で停止した。切断・回復は未実施、所有表の後始末は未確認。Cの結果はChatGPT総合レビュー待ち。段階03は合格、T08-A・Bは指定範囲で合格。T08-C・T08全体・進行中の段階04全体は未判定。[実DB初回の記録](#t08-c-live-01)
+**T08-Cの準備・オフライン検証はChatGPT再レビュー済み・受理。固定候補の実DB試験は1回失敗。** 製品と観測器の接続先照合後、観測器の作表で停止した。切断・回復は未実施、所有表の後始末は未確認。初回失敗記録はChatGPTが受理。観測器の診断改善と再試験準備はChatGPTレビュー待ち。段階03は合格、T08-A・Bは指定範囲で合格。T08-C・T08全体・進行中の段階04全体は未判定。[実DB初回の記録](#t08-c-live-01) ／ [診断改善と再試験条件](#t08-c-diagnostics)
 
 T02-Bの保留項目と一時ログイン・DBユーザーの後始末は残件、段階05は未着手である。[A・Bの総合判定](stage04-t08-ab.md#t08-ab-final) ／ [段階04計画](stage04-test-plan.md)
 
@@ -169,3 +169,96 @@ macOS固有のkqueue、固定ARM64候補の現物、Go通常・raceの実行は�
 | 一時資材・秘密情報 | `fixtures_removed=true`。異常経路でも回収した出力と保存前の記録を検査する設計。原本に秘密検出や出力検査失敗の記録はないが、EOF正常終了時の完了条件に達せず `privacy=未確認`。全体の `cleanup=未確認` |
 
 根本原因は未確定。今回の停止範囲は観測器の作表用Txで、製品の切断処理を評価できる要求には到達していない。次回のレビューへの提案は、観測器のCREATE、所有ID照合、初期INSERT、Commit、Rollback、各状態照合を固定の段階名で区別し、最初の失敗とTx終了確認の成否を別々に残すこと。SQL本文・DB値・例外原文を追加する必要はない。今回の調査は原本とソースの照合までとし、再送・再試験・手動削除は保留する。T02-Bの保留項目と一時ログインの後始末も継続し、T08-C・T08全体・段階04全体は未判定、段階05は未着手とする。
+
+<a id="t08-c-diagnostics"></a>
+
+## 初回失敗記録の受理とT08-C-04〜06の診断改善
+
+**初回失敗記録 `65fba5d990b164aed804285c5589699a4c6e8ed2` はChatGPTレビュー済み・受理。診断改善と再試験準備はChatGPTレビュー待ち。** 作業開始時にHEAD、追跡先、リモート先端がこのコミットに一致し、作業ツリーはクリーンだった。T08-C-01〜03の受理を維持する。実DBは初回1回（成功0・失敗1・中断0・原本欠落0）。原本のSHA-256を再計算し、上記の `4df18a6b779ce3a80cc75e57e4712fd77b6f55bc79b2c785bd399ecf97cdb0c2` と一致した。[初回の時系列・未確認事項](#t08-c-live-01)
+
+ChatGPTは文書4件・1コミットとGitHub先端、C資材18件・参照136件のハッシュ、変更行のリンク・アンカー26件を確認した。LinuxでCのPython回帰17件が成功。報告時刻から全体9.772秒、create要求76ミリ秒を照合した。模擬観測器と実際のPython実行器で、create失敗、製品の強制終了・回収、中継解放、所有ID未確認による診断抑止、cleanup失敗、privacy・cleanup未確認を再現した。旧Go応答に段階を足しただけでは旧Pythonが拒否して同期を失うことも確認した。Mac原本の現物、Go試験および実SQL Serverへの接続はこのLinuxレビューの対象外である。
+
+### 初回の原因をどこまで絞れるか
+
+| 比較対象 | 固定ソースと初回原本から確認したこと |
+| --- | --- |
+| T05・T06・T07 | 作表を専有接続のTxで行い、作表前にNULLを許すOBJECT_IDを読み、CREATE後にIDを取得し、Commit後に所有登録する。これらの作表関数はdeferでRollbackを呼び、その戻り値を初回失敗の原因分類には使わない。T06の元表には明示的な `IDENTITY(1,1)` がある。過去の成功は今回の作表結果を示さない。[T05](../../tools/sqlserver-t05/observer/main.go) ／ [T06](../../tools/sqlserver-t06/observer/main.go) ／ [T07](../../tools/sqlserver-t07/observer/main.go) |
+| T08-A/BとC | A/Bも同一Txで同名表を検査し、作表・ID取得・初期INSERT・Commitを行う。A/BはCommit開始前に限ってRollbackし、失敗すればDDL結果を不明とする。長時間保持用Txには別の寿命を与える。Cの作表用BeginTxにはコマンドの4秒contextを渡し、同期的なDDL・CommitまたはRollback・事後照合から戻った後にcancelする。Cは同じ専有接続でSPID一致・深さ0・XACT_STATE()=0を要求してから所有登録する。[A/B観測器](../../tools/sqlserver-t08/live/observer/main.go) ／ [C観測器](../../tools/sqlserver-t08/disconnect/observer/main.go) |
+| DDL・ID・初期行 | Cでは作表前後とも `sql.NullInt64` でNULLを扱う。実行固有表にINT IDENTITY主キーと必須の論理ID・値を持たせ、採番列を指定せず初期行100/7をINSERTする。IDENTITYのseed・incrementの両方を省く記法は有効で、既定は(1,1)。初回原本に作成後のID、初期行やSQLエラー番号はない。[MicrosoftのIDENTITY仕様](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-transact-sql-identity-property?view=sql-server-ver17) |
+| 固定ドライバ v1.12.0 | Begin時のcontextを接続に保持する。Commitは不良接続・サーバー側でのTx終了を検査し、送信と応答処理のいずれでもエラーとなり得る。Rollbackは既にサーバー側で終了したTxで送信を省く経路も持つ。ドライバの戻り値だけでサーバー内部の実行時刻・応答喪失の有無は決まらない。[固定版のTx処理](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/mssql.go) ／ [固定版のエラー列](https://github.com/microsoft/go-mssqldb/blob/v1.12.0/token.go) |
+
+**修正前の再現。** Macの模擬ドライバで、①初期INSERT失敗＋Rollback失敗、②初期INSERT失敗＋Rollback後の状態照会失敗、③Commit失敗、④Commit成功＋状態照会失敗の4通りが、いずれも初回と同じ `creation_unconfirmed / tx_safe=false`、所有ID未登録、追加SQLなしになった。①②の元の失敗はCREATE、作成後のOBJECT_ID取得・判定でも起こり得る。表状態から、Begin失敗・作表前の照会失敗・既存同名表での停止は今回の組合せに該当しない。旧Pythonは通常の固定失敗を受信して同期を保ち、未定義の段階項目を加えた応答では形式違反・同期未確認となった。初回の76ミリ秒は親のcreate送受信の経過で、4秒の期限超過を示す記録はない。根本原因は未確定のまま、SQL・期限値・製品の通信断処理を維持した。
+
+### 新しい作表・後始末の記録（T08-C-04、05）
+
+Go観測器はcreate・cleanupの各応答に `trace` を返す。下表の順番に照らして処理の到達を判断する。各段階は開始から戻りまでのマイクロ秒 `us` を持ち、失敗時にだけ固定の `cause` が付く。Commit・Rollbackの経過には呼出しから結果が戻るまでを含む。親の要求送信時刻・終了時刻とは別の計測である。
+
+| 分岐 | 段階と観測内容 |
+| --- | --- |
+| 正常作表 | begin → before_lookup → absent → create_table → after_lookup → id_valid → seed → commit → commit_state → register。取得IDは非ゼロの符号付き32ビット整数。最終段階まで成功して初めて所有IDを親に返す。 |
+| 異常 | Begin失敗はTx安全未確認。Begin成功後、Commit前の失敗にだけrollbackを1回行う。Rollback成功時だけrollback_stateに進む。Commit結果不明・Rollback失敗・事後状態不一致は以後のSQLを抑止する。 |
+| 後始末 | safeでTxの安全を確認。所有表はbegin → lock → owner_lookup → owner → drop → commit → commit_state、その後final_lookup → final_absent → final_state。作成未確認・Tx安全確認済みの場合は不存在だけを照合する。接続release、プールpoolの結果は個別に返す。 |
+| 最初の理由 | 正しい失敗応答なら同期を保ち、`observer_first_failure` に最初のコマンド・段階・分類を保存する。create内の後続Rollback等も同じイベント列に残る。要求全体の `reason`、後始末の `cleanup_failure`、終了・回収は別項目。 |
+
+Pythonは既存の1行8,192バイト上限・重複キー拒否・秘密情報検査を適用する。イベントは1〜20件、基本項目はstage・us、usは0〜2⁵³−1の整数。段階ごとの失敗分類、必須の次段階、最終表状態・tx_safe・接続解放・応答okの整合を検査する。状態照会の1行を取得・変換できた場合、matchにSPID一致・深さ0・状態0の3真偽値を保存し、複数が同時に異なる場合も照合する。照会・Scan失敗時に値を補完しない。真偽値を整数として受理しない。完全なJSON受信は `response_received`、診断を含む形式の受理は `response_valid`。応答が欠けた場合、子の内部でどこまで進んだかは不明。受理済みの完全なtraceについてだけ未到達段階を判定する。通信同期を失った場合は新しいSQLコマンドを送らず、子の終了と回収を記録する。
+
+クエリのエラー、行なし、Scan失敗と、取得後のID・SPID・深さ・XACT_STATEの不一致を区別する。エラーは型と標準のエラー判定を使い、deadline、canceled、bad_connection、transport、tx_done、unclassified等の固定値に限定した。SQL Serverエラーは代表のnumber（int32）・state／class（各0〜255）、列がある場合は総数と先頭最大4件の数値だけを記録する。v1.12.0のDONE処理は受信列の最後を代表とする。3621単独から先行原因は確定できない。番号0・列なしのmssql.Errorにはドライバ自身が生成する経路があるため `mssql_unspecified` とする。任意のエラー本文や照会値は転記しない。保存時の秘密検査が詳細を抑止した場合は、安全を確認できる範囲で最初の理由を別記する。ファイルを書けない場合は安全な固定理由だけを端末に示し、終了1とする。[Goの診断分類](../../tools/sqlserver-t08/disconnect/observer/diagnostics.go) ／ [親側の段階検査](../../tools/sqlserver-t08/disconnect/ddl_trace.py) ／ [実行器](../../tools/sqlserver-t08/disconnect/t08c_live.py)
+
+### 初回の一時表について管理者が確認できる範囲
+
+表名は固定の接頭辞 `##nyanql_t08c_` と実行ごとの小文字16進32桁。初回原本には接尾辞も所有object_idもない。名前規則に合う表が見つかっても初回への帰属は証明できない。SQL Serverではtempdbの `GLOBAL_TEMPORARY_TABLE_AUTO_DROP` がON（既定）の場合、作成セッション終了後、参照中の他タスクの最後の文が終わると自動削除される。OFFでは明示的な削除またはインスタンス再起動まで残り得る。初回時の設定、作成の確定、サーバー側での終了・不存在は未観測である。[Microsoftの自動削除設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-scoped-configuration-transact-sql?view=sql-server-ver17) ／ [一時表の寿命](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-transact-sql?view=sql-server-ver17)
+
+後日、現時点の設定と残存件数が判断に必要な場合だけ、メタデータを確認できる管理者が次の2照会を使える。出力は設定値と件数に限定する。0件も過去の作表・Rollback・削除の証明にはならない。今回は照会していない。
+
+```sql
+SELECT value AS auto_drop
+FROM tempdb.sys.database_scoped_configurations
+WHERE name = N'GLOBAL_TEMPORARY_TABLE_AUTO_DROP';
+
+SELECT COUNT_BIG(*) AS matching_tables
+FROM tempdb.sys.tables
+WHERE LEFT(name, LEN(N'##nyanql_t08c_')) COLLATE Latin1_General_100_BIN2 = N'##nyanql_t08c_'
+  AND DATALENGTH(name) = 2 * (LEN(N'##nyanql_t08c_') + 32)
+  AND RIGHT(name, 32) COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[^0-9a-f]%';
+```
+
+### Macのオフライン検証（T08-C-06）
+
+| 証跡 | 診断改善後の結果 |
+| --- | --- |
+| 実DB用Go観測器＋模擬DBドライバ | 正常・異常19条件の実際のcreate／cleanup応答（計38フレーム）をPython実行器でも照合。正常時は初期INSERT・Commit・所有登録と削除・不存在を確認。Begin、事前照会・既存表、CREATE、事後照会・行なし・Scan失敗・NULL／0、INSERT後のRollback・状態、Commit・事後状態の異常を識別。初回と同じ4条件でも、最初の失敗と後続の失敗を別々に取得。複数エラーでは代表3621と列515・3621を照合し、合成秘密値を出力しなかった。 |
+| Python 3.12.14 | T03〜T08の既存101件＋新規7件、計108件成功。新規試験では正しい失敗応答後の同期・後始末、段階の欠落／重複、型・値・エラー列・最終状態の不整合、秘密値、重複キー、過大・欠落応答、期限、保存失敗を検査。模擬観測器プロセスを使った3条件（後始末失敗、応答喪失、不正応答）で、作表要求1回、製品ケース0件、製品回収・中継解放、所有ID未確認で診断0回、観測器回収、最初の理由の保存を確認。 |
+| 固定候補＋Mac内の模擬TLS・TDS | 関連Go試験は通常・race各19件成功（下位ケースを除く）。両実行でD02両経路、D05、D06を予行。各回とも3切断・独立回復3回・4接続世代・最終3行、模擬先が受けた書込みの再送0、最終health、EOF終了・回収・秘密情報検査が成功した。ここでの行観測は模擬先のスナップショットで、実DB用Go観測器のDDLは上段の独立試験で検査した。 |
+| 資材・静的検査 | 更新後のC資材は21件、一覧SHA-256は `4e22447998ef74754264e1bef952f5b8c8cece2b7a04c0b52afeb58466b14961`。固定候補ZIP・本体と参照136件も一致。Go vet・gofmt、Python・JS・Bash・Zsh構文、文書リンクと差分を確認した。 |
+
+検証途中、型変換失敗の模擬ドライバが1行返却後に列数を0と報告し、Go試験が停止した。模擬行の消費状態と列定義を分離して再検証した。Pythonの異常対照で正常応答の真偽値を同じ値に置き換えていた箇所は、不一致を実際に作る条件に訂正した。GoとPythonの連携試験は最初のシステムPythonに既存依存がなく、依存を備えた固定Pythonで再実行し通常・raceとも成功した。Goリンク時の既知のmacOS対象版警告（13.0／12.3）は継続している。[Goの正常・異常対照](../../tools/sqlserver-t08/disconnect/observer/main_test.go) ／ [Pythonの受信・停止・保存試験](../../tools/sqlserver-t08/disconnect/test_ddl_trace.py) ／ [現行の資材一覧](../../tools/sqlserver-t08/disconnect/assets.sha256)
+
+### 再レビュー後にユーザーが行う再試験（未実施）
+
+ChatGPTが今回の診断改善を受理し、再試験が承認された後に、受理された40桁のコミットを使ってMacで1回実施する。固定製品efb9386、同じ候補ZIP・本体、既存の専用DB・ログイン・専用CAと既存の専用SSH待受を使い、DB接続は製品1・観測器1を上限とする。初回原本と資材一覧を照合した後、既存の実行手順がGit・ツールチェーン・固定資材・専用待受を確認する。パスワードは実行器の非表示入力を使う。
+
+```sh
+(
+  set -eu
+  cd /Users/tota/workspace/codex/NyanQL
+  printf '今回の診断改善を受理した40桁のコミットを入力してください。\n'
+  IFS= read -r t08c_reviewed
+  "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -EsB - <<'PY'
+import hashlib
+from pathlib import Path
+base = Path.home() / 'NyanQL-stage04-efb9386'
+first = base / 't08-c-live-v1f3739y'
+if sorted(base.glob('t08-c-live-*')) != [first]:
+    raise SystemExit('初回以外の実行記録あり、または初回記録なし。停止します。')
+for path, expected in (
+    (first / 'result.json', '4df18a6b779ce3a80cc75e57e4712fd77b6f55bc79b2c785bd399ecf97cdb0c2'),
+    (Path('tools/sqlserver-t08/disconnect/assets.sha256'), '4e22447998ef74754264e1bef952f5b8c8cece2b7a04c0b52afeb58466b14961'),
+):
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raise SystemExit('初回原本または受理対象資材の照合失敗。停止します。')
+PY
+  /bin/bash tools/sqlserver-t08/disconnect/run_mac.sh "$t08c_reviewed"
+)
+```
+
+事前確認で停止した場合は停止位置を記録する。実行器が起動した場合は新しい原本の保存先と `T08_C_exit` を報告する。成功には正しいcreate診断・所有登録、対象3切断と3回復・4世代・最終3行、書込みの再送なし、EOF終了0・回収、所有表の削除・不存在確認、専有接続・プール解放、privacy・cleanupの完了を要する。異常時はその要求で停止し、作表や書込みを送り直さない。Commit結果不明、Tx安全未確認、所有未確認、通信同期喪失、後始末未確認はそのまま新しい原本に残し、手動削除や追加実行を行わずレビューする。

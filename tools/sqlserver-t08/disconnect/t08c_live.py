@@ -18,29 +18,31 @@ from pathlib import Path
 from common import HERE, Failure, a, ab, b, now, require, t05, verify
 from control import Observer as BaseObserver
 from remote_t07 import read_reply
+from ddl_trace import validate
 from cases import Session, TOOLS, drive
 from relay import Relay, tunnel_owner
 
 
 class Observer(BaseObserver):
     def receive(self, cmd, timeout):
+        event = self.report["observer_events"][-1]
+        event.update(response_received=False, response_valid=False)
         data = read_reply(self.child.stdout, min(timeout, 12))
+        event["response_received"] = True
         a.inspect_json(data, self.markers)
         require(type(data) is dict and type(data.get("ok")) is bool, "観測器応答形式")
         ok = data.pop("ok")
-        if cmd == "cleanup":
-            require(data.keys() == {"table", "tx_safe", "connection_released", "pool_closed"}
-                    and data["table"] in ("not_created", "owned", "creation_unconfirmed", "owner_verified",
-                                          "drop_committed", "dropped_absent", "creation_absent")
-                    and all(type(data[k]) is bool for k in ("tx_safe", "connection_released", "pool_closed")), "後始末応答形式")
-            self.report["observer_cleanup"] = data
+        reason = None
+        if cmd in ("create", "cleanup"):
+            reason = validate(cmd, data, ok, self.report)
         else:
-            fields = {"startup": {"ready"}, "identity": {"spid", "match"}, "authorize": set(), "create": {"object_id"}}
+            fields = {"startup": {"ready"}, "identity": {"spid", "match"}, "authorize": set()}
             require(data.keys() == (fields.get(cmd, {"rows", "spid"}) if ok else set()), "観測器固定項目")
+        event["response_valid"] = True
         self.sync = True
         if not ok:
             self.rejected = True
-            raise Failure("観測器・" + cmd)
+            raise Failure(reason or "観測器・" + cmd)
         return data
 
     def rows(self, mode):
@@ -180,6 +182,29 @@ def diagnostic_after_stop(report, obs):
     report["diagnostic_skipped"] = skip
 
 
+def save_result(dest, report, markers):
+    # 詳細に秘密値が偶然一致しても、公開できる最初の理由は独立に保持する。
+    reason = report.get("reason", "結果保存未完了")
+    try:
+        a.inspect_private(reason, markers)
+    except Failure:
+        reason = "privacy"
+    try:
+        if b.save(dest, report, markers):
+            return True
+        b.save(dest, {"status": "FAIL", "reason": reason, "privacy": "FAIL",
+                      "record_failure": "詳細記録を抑止"}, markers)
+    except OSError:
+        pass
+    notice = "結果保存未完了 " + reason
+    try:
+        a.inspect_private(notice, markers)
+        print(notice, file=sys.stderr)
+    except Failure:
+        pass
+    return False
+
+
 def run(commit):
     require(re.fullmatch("[a-f0-9]{40}", commit) and platform.system() == "Darwin" and platform.machine() == "arm64", "実行条件")
     os.umask(0o077)
@@ -262,7 +287,7 @@ def run(commit):
     report.update(ended=now(), fixtures_removed=work is None or not work.exists())
     if verified and report["fixtures_removed"]:
         report["cleanup"] = "確認済み"
-    saved = b.save(dest, report, [secret] if secret else [])
+    saved = save_result(dest, report, [secret] if secret else [])
     return 0 if saved and report["status"] == "completed" else 1
 
 

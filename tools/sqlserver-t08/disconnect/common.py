@@ -15,8 +15,8 @@ def verify():
             "16255a5cf9cb7457126646728c4038402300aaf0931c2987dddfddc2a528585b", "受理済みT08-A補完・B一覧")
     hashes = ab.verify()
     manifest = HERE / "assets.sha256"
-    names = ("common.py", "relay.py", "cases.py", "t08c_live.py", "observer/main.go", "observer/main_test.go",
-             "run_mac.sh", "test_disconnect.py", "test_cut_review.py", "offline_peer.py", "first.sql", "second.sql", "health.js", "multi.js",
+    names = ("common.py", "relay.py", "cases.py", "t08c_live.py", "ddl_trace.py", "observer/main.go", "observer/diagnostics.go", "observer/main_test.go",
+             "run_mac.sh", "test_disconnect.py", "test_cut_review.py", "test_ddl_trace.py", "offline_peer.py", "first.sql", "second.sql", "health.js", "multi.js",
              "health.sql", "shared.js")
     root = HERE.parents[2]
     paths = [HERE / n for n in names] + [root / "stage04_t08_disconnect_test.go", HERE.parent / "live/assets.sha256"]
