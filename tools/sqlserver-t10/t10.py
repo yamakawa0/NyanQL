@@ -16,20 +16,7 @@ from pathlib import Path
 from t10data import (CASES, FIELDS, a, b, expected, expand, fingerprint, fixtures,
                      known_row, queries, require, t05, t09, verify)
 from t10observer import Local, Remote, build
-
-
-class Session(t05.Session):
-    def __init__(self, child, io):
-        super().__init__(child, io)
-        self.max_frame = 0
-        self.stderr_size = 0
-
-    def pump(self, deadline):
-        prior = len(self.errors)
-        super().pump(deadline)
-        self.max_frame = max(self.max_frame, len(self.pending))
-        self.stderr_size += len(self.errors) - prior
-        require(self.stderr_size <= a.MAX_STREAM_BYTES, "stderr累計上限")
+from t10stdio import Session
 
 
 def check_reply(result, route, op, key, value, markers):
@@ -53,7 +40,7 @@ def drive(session, obs, work, token, names, live, private, markers, report):
     require(init.get("protocolVersion") == t05.output.PROTOCOL and
             init.get("serverInfo") == {"name": "t10", "version": a.VERSION} and
             type(init.get("capabilities", {}).get("tools")) is dict, "MCP初期化")
-    session.send(b.request("notifications/initialized"))
+    session.send(b.request("notifications/initialized"), time.monotonic() + 30)
     listing = session.request(b.request("tools/list", 2), markers, 30)
     t05.check_tools(listing, names)
     for tool in listing["tools"]:
@@ -64,7 +51,7 @@ def drive(session, obs, work, token, names, live, private, markers, report):
             require(props[field].get("type") == ("integer" if type(default) is int else "string"), "業務引数の型")
         require(props["nyan_mode"].get("type") == "string" and props["nyan_mode"].get("enum") == ["", "checkOnly"], "予約引数の型")
     report.update(initialized=True, schemas_match=True)
-    log = session.logs(markers)
+    log = session.logs()
     require(log and log[0].get("binary_version") == a.VERSION and log[0].get("go_version") == "go1.27.4", "固定ビルド")
     if live:
         report["phase"] = "両接続の照合"
@@ -95,11 +82,11 @@ def drive(session, obs, work, token, names, live, private, markers, report):
                 session.mutation_row = record
                 try:
                     msg = b.request("tools/call", len(report["runs"]) + 3, name=name, arguments=args)
-                    result = session.request_limit(msg, markers, 30)
+                    result = session.request(msg, markers, 30)
                     record["response_received"] = True
                     check_reply(result, route, op, key, expected(case, live), markers)
                     record["response_match"] = True
-                    session.logs(markers)
+                    session.logs()
                     if op == "save":
                         committed.append(known_row(key, case, live))
                     compare_rows(obs, committed, record)
@@ -111,14 +98,7 @@ def drive(session, obs, work, token, names, live, private, markers, report):
                     session.mutation_row = None
                     record["ended"] = a.now()
     report.update(final_count=len(committed), phase="EOF・停止")
-    require(session.child.poll() is None, "EOF前終了")
-    session.child.stdin.close()
-    deadline = time.monotonic() + 8
-    while session.io.get_map():
-        session.pump(deadline)
-    session.child.wait(timeout=max(0, deadline - time.monotonic()))
-    require(not session.pending and session.child.returncode == 0, "EOF終了")
-    require([e.get("msg") for e in session.logs(markers)] == ["mcp_stdio_stopped"], "停止ログ")
+    session.finish()
     report.update(eof=True, stdout_bytes=session.stdout_size, stderr_bytes=session.stderr_size, max_frame=session.max_frame)
 
 def execute(live, commit, dest, verified=None):
@@ -157,7 +137,7 @@ def execute(live, commit, dest, verified=None):
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
                     report.update(pid=child.pid, forced=False)
                     try:
-                        drive(Session(child, io), obs, work, token, names, live, private, markers, report)
+                        drive(Session(child, io, markers), obs, work, token, names, live, private, markers, report)
                     finally:
                         if child.poll() is None:
                             child.kill()

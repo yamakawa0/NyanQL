@@ -94,6 +94,8 @@ class Contract(unittest.TestCase):
         rows = [known_row(101+i, c, True) for i, c in enumerate(CASES)]
         count, digest = fingerprint(rows)
         self.assertEqual((count,digest), (43,"5e93619a56537006912babafd717575e1fbac8e8ce0b53728ae604880958dc27"))
+        both = rows + [known_row(201+i, c, True) for i, c in enumerate(CASES)]
+        self.assertEqual(fingerprint(both), (86, "fa8ed880e794bcd3b386a81cd1923ecb2890984a1fbaa8194061ba90f59da641"))
         for changed in [rows[:-1], rows[1:]+rows[:1], [rows[1]]+rows[1:]]:
             self.assertNotEqual(fingerprint(changed), (count,digest))
         for i in (14,15,16,17):
@@ -205,10 +207,10 @@ class Candidate(unittest.TestCase):
             p.write_text(p.read_text().replace("=/*case_key*/0","=(SELECT CASE WHEN k=201 THEN 101 ELSE k END FROM (SELECT /*case_key*/0 AS k))"))
         sent=[]
         send=t10.Session.send
-        def count(session,message):
+        def count(session,message,deadline):
             if message["method"]=="tools/call":
                 sent.append((message["params"]["name"],message["params"]["arguments"]["case_key"]))
-            return send(session,message)
+            return send(session,message,deadline)
         with tempfile.TemporaryDirectory() as d, patch.object(t10,"queries",redirected), patch.object(t10.Session,"send",count):
             dest=Path(d)/"result.json"
             self.assertEqual(t10.execute(False,None,dest),1)
@@ -217,6 +219,21 @@ class Candidate(unittest.TestCase):
         self.assertEqual((r["diagnostic_count"],r["diagnostic_matches_prior"],r["cleanup"]), (44,True,"確認済み"))
         self.assertTrue(r["reaped"] and r["fixtures_removed"])
         self.assertEqual(r["reason"],"返却行・型・値")
+
+    def test_missing_long_tail(self):
+        def truncate(work, token, live, owner):
+            queries(work, token, live, owner)
+            p = work / "read_nm.sql"
+            p.write_text(p.read_text().replace("[nm] AS cell",
+                "CASE WHEN case_key=116 THEN substr([nm],1,length([nm])-1) ELSE [nm] END AS cell"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(t10, "queries", truncate):
+            dest = Path(tmp) / "result.json"
+            self.assertEqual(t10.execute(False, None, dest), 1)
+            r = json.loads(dest.read_bytes())
+        self.assertEqual(len(r["runs"]), 32)
+        self.assertEqual((r["runs"][-1]["tool"], r["runs"][-1]["key"], r["reason"]), ("a_read", 116, "返却行・型・値"))
+        self.assertEqual((r["diagnostic_count"], r["diagnostic_matches_prior"], r["cleanup"]), (16, True, "確認済み"))
+        self.assertTrue(r["reaped"] and r["fixtures_removed"])
 
     def test_first_cause_on_storage_and_cleanup_failure(self):
         original=t10.Local.close
