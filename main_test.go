@@ -16937,6 +16937,7 @@ type r06Connector struct {
 	meta            []r06Meta
 	extra           [][]driver.Value
 	metaCalls       int
+	t09Exec         func(string, []driver.NamedValue) driver.Result
 	execCalls       int
 	query           string
 	calls           int
@@ -16968,6 +16969,9 @@ func (c *r06Conn) CheckNamedValue(v *driver.NamedValue) error {
 }
 func (c *r06Conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.probe.execCalls++
+	if c.probe.t09Exec != nil {
+		return c.probe.t09Exec(q, args), nil
+	}
 	return c.SQLiteConn.ExecContext(ctx, q, args)
 }
 func (c *r06Conn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
@@ -17587,50 +17591,9 @@ func TestR06PreciseAPIExampleRoutes(t *testing.T) {
 			if err := validateJSONSchemaValue(normalizedMCPInputSchema(schema.Input), decodeTestJSONObject(t, []byte(tc.payload))); (err != nil) != tc.schemaRejected {
 				t.Fatalf("MCP入力スキーマ判定=%v", err)
 			}
-			for _, route := range []string{"JSON-RPC", "内部APIディスパッチ", "nyanCallMe", "MCP HTTP", "MCP stdio", "nyanRunSQL"} {
+			for _, route := range t09PreciseRoutes {
 				t.Run(route, func(t *testing.T) {
-					p := decodeTestJSONObject(t, []byte(tc.payload))
-					want := r06PreciseExampleBody(tc.ok)
-					before := c.calls
-					switch route {
-					case "JSON-RPC":
-						req := httptest.NewRequest("POST", "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"precise","params":`+tc.payload+`}`))
-						req.Header.Set("Content-Type", "application/json")
-						w := httptest.NewRecorder()
-						handleJSONRPCWithSnapshot(snapshot, w, req)
-						frame := map[string]any{"jsonrpc": "2.0", "id": float64(1)}
-						if tc.ok {
-							frame["result"] = map[string]any{"success": true, "result": want["result"]}
-						} else {
-							frame["error"] = map[string]any{"code": float64(-32602), "message": "Invalid params", "data": map[string]any{"message": "Request check failed", "detail": want["error"], "checkResult": want}}
-						}
-						if w.Code != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, w.Body.Bytes()), frame) {
-							t.Fatalf("JSON-RPC応答 %d %s", w.Code, w.Body.String())
-						}
-					case "内部APIディスパッチ":
-						result, err := executeAPIWithSnapshot(snapshot, "precise", p)
-						if err != nil || result.CheckRejected != (!tc.ok) || result.Status != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(result.Body)), want) {
-							t.Fatalf("ディスパッチ結果 CheckRejected=%t Status=%d Body=%s err=%v", result.CheckRejected, result.Status, result.Body, err)
-						}
-					case "nyanCallMe":
-						body, err := runScriptWithSnapshot(snapshot, []string{callMe}, p)
-						if err != nil || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(body)), want) {
-							t.Fatalf("nyanCallMe応答=%s err=%v", body, err)
-						}
-					case "MCP HTTP", "MCP stdio":
-						assertR06PreciseMCP(t, snapshot, route, tc.payload, want, tc.schemaRejected)
-					case "nyanRunSQL":
-						body, err := runScriptWithSnapshot(snapshot, []string{direct}, p)
-						if tc.ok {
-							var rows []any
-							if err != nil || json.Unmarshal([]byte(body), &rows) != nil || !reflect.DeepEqual(rows, want["result"]) {
-								t.Fatalf("直接SQLの行結果=%s err=%v", body, err)
-							}
-						} else if err == nil || !strings.Contains(err.Error(), "精密数値の入力が不正です") || body != "" {
-							t.Fatalf("呼出し元JSによる拒否=%v 本文=%s", err, body)
-						}
-					}
-					assertR06PreciseExampleSQL(t, c, before, "9223372036854775807", r06WideDecimal, tc.ok)
+					checkR06PreciseRoute(t, route, c, snapshot, callMe, direct, tc.payload, r06PreciseExampleBody(tc.ok), tc.schemaRejected)
 				})
 			}
 		})
@@ -21980,6 +21943,180 @@ func TestT06LoadedOutput(t *testing.T) {
 				body := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mutation","arguments":{"route":%q,"step":"insert_one"}}}`, route))
 				if !reflect.DeepEqual(body, errorBody) || !reflect.DeepEqual(p.calls, []string{"Query"}) || p.closed != 1 || p.affected != 0 || p.delivered != 1 {
 					t.Fatal("部分結果・失敗時の呼出し", body, p.calls, p.closed, p.affected)
+				}
+			})
+		}
+	}
+}
+
+var t09PreciseRoutes = []string{"HTTP", "JSON-RPC", "内部APIディスパッチ", "nyanCallMe", "MCP HTTP", "MCP stdio", "nyanRunSQL"}
+
+func checkR06PreciseRoute(t *testing.T, route string, c *r06Connector, snapshot *APIConfigSnapshot, callMe, direct, payload string, want map[string]any, schemaRejected bool) {
+	t.Helper()
+	ok := want["success"] == true
+	p := decodeTestJSONObject(t, []byte(payload))
+	id, amount := p["id"], p["amount"]
+
+	before := c.calls
+	switch route {
+	case "HTTP":
+		req := httptest.NewRequest("POST", "/precise", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handleRequestWithSnapshot(snapshot, w, req)
+		if w.Code != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, w.Body.Bytes()), want) {
+			t.Fatal("HTTP応答不一致")
+		}
+	case "JSON-RPC":
+		req := httptest.NewRequest("POST", "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"precise","params":`+payload+`}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handleJSONRPCWithSnapshot(snapshot, w, req)
+		frame := map[string]any{"jsonrpc": "2.0", "id": float64(1)}
+		if ok {
+			frame["result"] = map[string]any{"success": true, "result": want["result"]}
+		} else {
+			frame["error"] = map[string]any{"code": float64(-32602), "message": "Invalid params", "data": map[string]any{"message": "Request check failed", "detail": want["error"], "checkResult": want}}
+		}
+		if w.Code != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, w.Body.Bytes()), frame) {
+			t.Fatalf("JSON-RPC応答 %d %s", w.Code, w.Body.String())
+		}
+	case "内部APIディスパッチ":
+		result, err := executeAPIWithSnapshot(snapshot, "precise", p)
+		if err != nil || result.CheckRejected != (!ok) || result.Status != int(want["status"].(float64)) || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(result.Body)), want) {
+			t.Fatalf("ディスパッチ結果 CheckRejected=%t Status=%d Body=%s err=%v", result.CheckRejected, result.Status, result.Body, err)
+		}
+	case "nyanCallMe":
+		body, err := runScriptWithSnapshot(snapshot, []string{callMe}, p)
+		if err != nil || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(body)), want) {
+			t.Fatalf("nyanCallMe応答=%s err=%v", body, err)
+		}
+	case "MCP HTTP", "MCP stdio":
+		assertR06PreciseMCP(t, snapshot, route, payload, want, schemaRejected)
+	case "nyanRunSQL":
+		body, err := runScriptWithSnapshot(snapshot, []string{direct}, p)
+		if ok {
+			var rows []any
+			if err != nil || json.Unmarshal([]byte(body), &rows) != nil || !reflect.DeepEqual(rows, want["result"]) {
+				t.Fatalf("直接SQLの行結果=%s err=%v", body, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "精密数値の入力が不正です") || body != "" {
+			t.Fatalf("呼出し元JSによる拒否=%v 本文=%s", err, body)
+		}
+	}
+	assertR06PreciseExampleSQL(t, c, before, id, amount, ok)
+}
+
+type t09PreciseCase struct {
+	Name         string
+	ID, Amount   json.RawMessage
+	StoredID     string `json:"stored_id"`
+	StoredAmount string `json:"stored_amount"`
+}
+
+func t09Cases(t *testing.T) []t09PreciseCase {
+	t.Helper()
+	var cases []t09PreciseCase
+	raw, err := os.ReadFile("tools/sqlserver-t09/cases.json")
+	if err != nil || json.Unmarshal(raw, &cases) != nil || len(cases) != 39 {
+		t.Fatal("T09固定値")
+	}
+	return cases
+}
+
+func TestT09PreciseRoutes(t *testing.T) {
+	c, snapshot := setupR06PreciseExample(t)
+	cases := t09Cases(t)
+	callMe := writeTestScript(t, `nyanCallMe({api:"precise",id:nyanAllParams.id,amount:nyanAllParams.amount});`)
+	direct := writeR06PreciseCaller(t, snapshot.Definitions["precise"].ParamCheck)
+	check := func(t *testing.T, route string, i int) {
+		t.Helper()
+		tc := cases[i]
+		ok := tc.StoredID != ""
+		want := r06PreciseExampleBody(ok)
+		if ok {
+			n, err := strconv.ParseInt(tc.StoredID, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.row = []driver.Value{n, []byte(tc.StoredAmount)}
+			want["result"] = []any{map[string]any{"id": tc.StoredID, "amount": tc.StoredAmount}}
+		}
+		payload := fmt.Sprintf(`{"id":%s,"amount":%s}`, tc.ID, tc.Amount)
+		checkR06PreciseRoute(t, route, c, snapshot, callMe, direct, payload, want, tc.ID[0] != '"' || tc.Amount[0] != '"')
+	}
+	for _, route := range t09PreciseRoutes {
+		for i, tc := range cases {
+			t.Run(route+"/"+tc.Name, func(t *testing.T) {
+				check(t, route, i)
+				if tc.StoredID == "" {
+					check(t, route, 9)
+				}
+			})
+		}
+	}
+}
+
+func TestT09SaveBindings(t *testing.T) {
+	c, snapshot := setupR06PreciseExample(t)
+	api := snapshot.Definitions["precise"]
+	read := func(path string) string {
+		t.Helper()
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(contents)
+	}
+	dir := t.TempDir()
+	sqlPath := filepath.Join(dir, "save.sql")
+	sqlText := strings.NewReplacer("T09_TABLE", "##nyanql_t09_fixture", "T09_OWNER", "51").Replace(read("tools/sqlserver-t09/save.sql"))
+	writeTestFile(t, sqlPath, sqlText)
+	api.SQL = []string{sqlPath}
+	snapshot = newAPIConfigSnapshot(map[string]APIConfig{"sql_save": api}, snapshot.RootPath, [32]byte{})
+	routeJS := read("tools/sqlserver-t09/route.js")
+	for _, route := range []string{"a", "b"} {
+		script := routeJS
+		if route == "b" {
+			script = read(api.ParamCheck) + "\n" + script
+		}
+		// SQLファイルの相対参照を本番と同じ作業先に解決する。
+		script = strings.Replace(script, `"./" + operation + ".sql"`, strconv.Quote(sqlPath), 1)
+		path := writeTestScript(t, script+fmt.Sprintf(`
+preciseOperation(%q,"save",{case_key:nyanAllParams.case_key,id:nyanAllParams.id,amount:nyanAllParams.amount});`, route))
+		for i, tc := range t09Cases(t) {
+			t.Run(route+"/"+tc.Name, func(t *testing.T) {
+				payload := fmt.Sprintf(`{"case_key":%d,"id":%s,"amount":%s}`, i+1, tc.ID, tc.Amount)
+				params := decodeTestJSONObject(t, []byte(payload))
+				before := c.execCalls
+				c.t09Exec = func(q string, args []driver.NamedValue) driver.Result {
+					const bound = "INSERT INTO [##nyanql_t09_fixture] (case_key, precise_id, amount) SELECT @p1, CAST(@p2 AS BIGINT), CAST(@p3 AS DECIMAL(38,18)) WHERE OBJECT_ID(N'tempdb..##nyanql_t09_fixture', N'U') = 51;"
+					if strings.Join(strings.Fields(q), " ") != bound || len(args) != 3 || args[0].Ordinal != 1 || args[0].Value != int64(i+1) || !reflect.DeepEqual(args[1:], []driver.NamedValue{{Ordinal: 2, Value: params["id"]}, {Ordinal: 3, Value: params["amount"]}}) {
+						t.Fatal("保存SQL・別引数の型・値・順序")
+					}
+					return driver.RowsAffected(1)
+				}
+				body, err := runScriptWithSnapshot(snapshot, []string{path}, params)
+				if err != nil || c.calls != 0 {
+					t.Fatal("保存経路", err)
+				}
+				got := decodeTestJSONObject(t, []byte(body))
+				if tc.StoredID != "" {
+					write := map[string]any{}
+					if route == "b" {
+						write["rowsAffected"] = float64(1)
+					}
+					if c.execCalls != before+1 || !reflect.DeepEqual(got, map[string]any{"write": write}) {
+						t.Fatal("保存件数・応答")
+					}
+				} else {
+					want := r06PreciseExampleBody(false)
+					if route == "b" {
+						want["error"] = "呼出元JSの精密数値検証"
+					}
+					if c.execCalls != before || !reflect.DeepEqual(got, want) {
+						t.Fatal("対象Exec前の入力拒否")
+					}
 				}
 			})
 		}
