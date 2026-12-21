@@ -22,17 +22,39 @@ def reply(value):
 
 class CandidateChecks(unittest.TestCase):
     def test_read_rows(self):
-        expected = [{"request_id": 2, "id": key, "label": label} for key, label in offline.SEED[1:]]
+        expected = [{"request_id": 2, "id": key, "label": "右・佐藤'O"} for key in (21, 22, 23)]
         value = {"lane": "right", "direct": expected, "nested": expected}
         offline.check_step(reply(value), [], "read_case", "right", Path("."))
         for changed in [[], expected[:-1], expected + expected[:1], list(reversed(expected)),
                         [dict(expected[0], request_id=1), *expected[1:]]]:
-            with self.subTest(changed=changed), self.assertRaises(offline.a.Failure):
-                offline.check_step(reply(dict(value, direct=changed)), [], "read_case", "right", Path("."))
+            for route in ("direct", "nested"):
+                with self.subTest(route=route, changed=changed), self.assertRaises(offline.a.Failure):
+                    offline.check_step(reply(dict(value, **{route: changed})), [], "read_case", "right", Path("."))
         inconsistent = copy.deepcopy(reply(value))
         inconsistent["content"][0]["text"] = "{}"
         with self.assertRaises(offline.a.Failure):
             offline.check_step(inconsistent, [], "read_case", "right", Path("."))
+
+    def test_sqlite_filter_rows(self):
+        # 本物のSQLiteで片方の条件だけを満たす行を読む。SQLの2Way部分だけを別引数にする。
+        template = (offline.HERE / "lookup.sql").read_text()
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE t08_items(id INTEGER PRIMARY KEY,label TEXT NOT NULL)")
+            conn.executemany("INSERT INTO t08_items VALUES (?,?)", offline.SEED)
+            for lane, ids, normal, no_in, no_label in [
+                    ("left_filter", [10, 24], [10], [10, 11], [10, 24]),
+                    ("right_filter", [23, 21, 22, 11], [21, 22, 23], [21, 22, 23, 24], [11, 21, 22, 23])]:
+                req, _, label = offline.READ_EXPECTED[lane]
+                def select(sql, inputs):
+                    params = {"req": req, "label": label, **{f"id{i}": v for i, v in enumerate(inputs)}}
+                    slots = ",".join(f":id{i}" for i in range(len(inputs)))
+                    sql = sql.replace("/*request_id*/1", ":req").replace("/*ids*/1", slots).replace("/*label*/'x'", ":label")
+                    return [r[1] for r in conn.execute(sql, params)]
+                with self.subTest(lane=lane):
+                    self.assertEqual(select(template, ids), normal)
+                    self.assertEqual(select(template.replace("id IN (/*ids*/1) AND ", ""), ids), no_in)
+                    self.assertEqual(select(template.replace(" AND label=/*label*/'x'", ""), ids), no_label)
+                    self.assertEqual(select(template, [10, 24, 23, 21, 22, 11]), no_in)
 
     def test_durable_rows(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as conn:

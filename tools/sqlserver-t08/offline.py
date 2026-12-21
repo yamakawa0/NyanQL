@@ -17,18 +17,28 @@ import t07
 
 a, b, output, t05 = t07.a, t07.b, t07.output, t07.t05
 MARKERS = ("t08-private-fixture", b.PASSWORD)
-SEED = [(10, "左・山田'O"), (21, "右・佐藤'O"), (22, "右・佐藤'O"), (23, "右・佐藤'O")]
+SEED = [(10, "左・山田'O"), (11, "左・山田'O"), (21, "右・佐藤'O"),
+        (22, "右・佐藤'O"), (23, "右・佐藤'O"), (24, "右・佐藤'O")]
 SAVED = SEED + [(31, "正常一"), (32, "正常二")]
-STEPS = [("read_case", "left"), ("read_case", "right"), ("write_case", "good"),
-         ("write_case", "duplicate"), ("read_case", "left"), ("read_case", "right")]
+# JSの入力配列やDBへの問合せから導出せず、返るべきキーと順序を固定する。
+READ_EXPECTED = {
+    "left": (1, [10], "左・山田'O"),
+    "right": (2, [21, 22, 23], "右・佐藤'O"),
+    "left_filter": (3, [10], "左・山田'O"),
+    "right_filter": (4, [21, 22, 23], "右・佐藤'O"),
+}
+READS = [("read_case", lane) for lane in READ_EXPECTED]
+STEPS = READS + [("write_case", "good"), ("write_case", "duplicate")] + READS
 
 
 def check_step(reply, logs, tool, lane, work):
     if tool == "read_case":
-        selected = SEED[:1] if lane == "left" else SEED[1:]
-        request_id = 1 if lane == "left" else 2
-        rows = [{"request_id": request_id, "id": key, "label": value} for key, value in selected]
-        t05.same(output.tool_body(reply), {"lane": lane, "direct": rows, "nested": rows}, "読取り応答")
+        request_id, keys, label = READ_EXPECTED[lane]
+        rows = [{"request_id": request_id, "id": key, "label": label} for key in keys]
+        body = output.tool_body(reply)
+        a.require(set(body) == {"lane", "direct", "nested"} and body["lane"] == lane, "JSの要求識別")
+        t05.same(body["direct"], rows, "直接SQLの読取り応答")
+        t05.same(body["nested"], rows, "子SQL APIの読取り応答")
         a.require(not logs, "読取りログ")
         return
     sql_files = ["first.sql"]
@@ -47,7 +57,7 @@ def check_step(reply, logs, tool, lane, work):
 
 
 def check_rows(reader, expected):
-    rows = reader.execute("SELECT id,label FROM t08_items ORDER BY id LIMIT 7").fetchall()
+    rows = reader.execute("SELECT id,label FROM t08_items ORDER BY id LIMIT ?", (len(expected) + 1,)).fetchall()
     t05.same(rows, expected, "独立接続の確定行")
 
 
@@ -99,7 +109,8 @@ def rehearse():
     a.require(hashes["t07_manifest_sha256"] == "426efb792824ebc03e9c6878e47e543be69c90ba54bd72cc8e8c6df766a75c39", "T07資材")
     manifest = HERE / "assets.sha256"
     fixtures = ("api.json", "read.js", "write.js", "lookup.sql", "gate.sql", "first.sql", "second.sql")
-    files = [HERE / name for name in (*fixtures, "offline.py", "test_offline.py", "check_faults.py")]
+    files = [HERE / name for name in (*fixtures, "offline.py", "test_offline.py", "check_faults.py",
+                                       "check_http_faults.py", "check_lookup_faults.py")]
     root = HERE.parents[1]
     files.extend((root / "stage04_t08_test.go", t07.HERE / "assets.sha256"))
     entries = [line.split("  ", 1) for line in manifest.read_text().splitlines()]
@@ -119,7 +130,7 @@ def rehearse():
             args = [str(b.ROOT / a.BINARY), "--config", str(work / "config.json"), "--api", str(work / "api.json"), "--mcp-server", "t08"]
             run_candidate(args, work, reader)
     a.require(not work.exists(), "一時資材の削除")
-    print("T08-A SQLite予行成功　stdio逐次6要求・前後12観測・制約違反後の読取り2件・EOF終了0・回収・一時資材削除")
+    print("T08-A SQLite予行成功　stdio逐次10要求・前後20観測・制約違反後の読取り4件・最終8行・EOF終了0・回収・一時資材削除")
 
 
 if __name__ == "__main__":
