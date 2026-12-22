@@ -1,6 +1,6 @@
 # 段階04 T12　NyanQLのAPI実行経路
 
-**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)はChatGPTレビュー待ち。T12-Aは受理済み、Bは方式調査済み・隔離環境未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
+**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー待ち。T12-Aは受理済み、Bは方式調査済み・隔離環境未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
 
 開発指示書第10章T12の合格条件は、現行経路で参照・更新・失敗処理が機能し、公開出力スキーマと実出力が一致すること。開始コミットは `fc0f3aeb28308c410f134d72ebd3e5a752a6fab2`。開始時は `feature/sqlserver`、HEAD・追跡先・リモート先端一致、作業ツリーはクリーン。対象製品は段階03合格時の `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補識別値は `sqlserver-test-efb9386`。[試験計画](stage04-test-plan.md) ／ [作成者回答](clarifications-2026-12-03.md) ／ [段階03の完了判定とソース対応](stage03-summary.md)
 
@@ -125,7 +125,7 @@ Mac上のCodexが `python3 -EsB tools/sqlserver-t12/offline.py offline` を実�
 
 ### 隔離環境・射影の仕様回答を待たずに扱える残存試験
 
-固定製品の入口と既存回帰を突き合わせた。次表は73a3bfeで受理された追加試験計画。paramCheck・outCheckは[今回の実測](#t12-check-sql)へ進んだ。計測用ドライバ、Recorder、一時SQLite、模擬対向のいずれかを使い、SQLは列数固定・一意な明示別名とする。追加の本体Go試験が必要と判断されたら、既存運用どおり `main_test.go` に追記し、過去資材は受理時のGitオブジェクトに照合する。[製品の実行経路](../../main.go) ／ [既存のGo回帰](../../main_test.go) ／ [Aの7経路](#t12-routes)
+固定製品の入口と既存回帰を突き合わせた。次表は73a3bfeで受理された追加試験計画。[paramCheck・outCheckの計測](#t12-check-sql)は受理済み。[Push・スケジュールの計測](#t12-push-schedule)も実施した。計測用ドライバ、Recorder、一時SQLite、模擬対向のいずれかを使い、SQLは列数固定・一意な明示別名とする。追加の本体Go試験が必要と判断されたら、既存運用どおり `main_test.go` に追記し、過去資材は受理時のGitオブジェクトに照合する。[製品の実行経路](../../main.go) ／ [既存のGo回帰](../../main_test.go) ／ [Aの7経路](#t12-routes)
 
 | 経路 | 既存試験で確認した範囲 | 残る差分と計画 |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ Mac上のCodexが `python3 -EsB tools/sqlserver-t12/offline.py offline` を実�
 | 外向きws_client、公開ファイルのチェック | `wsClientRuntime.connectAndListen` は受信をJSへ渡し、そのJSがSQLを呼べる。`TestRegressionWSClientReplyWhitespace` は返信、既存テストは再接続・停止を確認。公開ファイルはチェックJS経由でSQLに達し得て、`TestPublicEndpointOutCheckBlocksFile` が配信抑止を確認。 | ws_clientは模擬メッセージ→JS→引数付きSQL→返信を1例追加する候補。Push購読だけの配送は追加SQL経路に数えない。公開ファイルの入出力チェックは上の共通チェック試験を参照し、専用のSQLマトリクスを増やさない。 |
 | 基本7経路・子孫呼出し | T12-Aの設定・スキーマ・MCP両表現・共有Tx失敗、T07の回復、T09〜T11の代表型は既存証跡。Dの専用Go試験は実SQLの列位置と公開形を記録済み。 | 同じ内部関数に対する再計測は追加不要。固定候補のHTTP・JSON-RPC・MCP HTTPでの入口間照合はC、同一PID・同一プールの実同時要求はDへ残す。 |
 
-計画の順序は、まず入出力チェックの対照を共通化し、次にPush・スケジュール、最後にOAuthとWebSocketの各入口でSQLに届く差分を確認する。各試験で検査用SQL・業務SQL・後続SQLを識別し、期待する呼出し順と回数を計測する。実SQL Serverの通信・確定行をこの計測から推定しない。73a3bfeでは棚卸しと計画までを実施した。今回は入出力チェックの計測のみを実施し、以降の関連経路は未実施。
+計画の順序は、まず入出力チェックの対照を共通化し、次にPush・スケジュール、最後にOAuthとWebSocketの各入口でSQLに届く差分を確認する。各試験で検査用SQL・業務SQL・後続SQLを識別し、期待する呼出し順と回数を計測する。実SQL Serverの通信・確定行をこの計測から推定しない。73a3bfeでは棚卸しと計画までを実施した。017f8e3で入出力チェックの計測を完了し、今回はPush・スケジュールを確認した。OAuth・WebSocketの追加計測は未実施。
 
 当面必要な判断は、Bで既設ARM64ゲストか管理下のホスト隔離を利用できるか、DB専用経路と上限2接続を誰が検証するかである。初回提出（`db1e8b9`）の後、Aの公開入力スキーマ検査について下記の指摘を受けた。Dの実配列射影の実DB記録は総合レビュー受理済み。射影の保証方針はユーザー判断で決定した。T12-CとDの実同時要求は未実施で、T12全体と段階04の合格判定は保留する。
 
@@ -195,7 +195,7 @@ ChatGPTは `492f07c5136a10b3e7025f9c772fab1f8f31ccfb` のT12-A-01を追加修正
 
 ## T12-D　paramCheck・outCheck内のSQL計測
 
-**6要求の期待値と実測が一致し、ChatGPTレビュー待ち。** 開始時の `feature/sqlserver`、HEAD、追跡先、リモート先端は `73a3bfe69df18ac3d4cfbf4219e9063aecf5cf39` で一致し、作業ツリーはクリーンだった。同コミットの射影受理記録、Bの隔離計画と残存試験の整理はChatGPTレビュー受理済み。[案1の決定と対照7ケース](stage04-t12-projection.md#t12-d-projection-policy)
+**6要求の期待値と実測が一致し、017f8e3のChatGPTレビューで受理された。** 開始時の `feature/sqlserver`、HEAD、追跡先、リモート先端は `73a3bfe69df18ac3d4cfbf4219e9063aecf5cf39` で一致し、作業ツリーはクリーンだった。同コミットの射影受理記録、Bの隔離計画と残存試験の整理はChatGPTレビュー受理済み。[案1の決定と対照7ケース](stage04-t12-projection.md#t12-d-projection-policy)
 
 2026年12月23日JST、macOS 26.6 ARM64・Go 1.27.4・go-mssqldb v1.12.0で実施した。`TestT12CheckSQL` は一時ディレクトリの実設定・3 SQL・2 JSをロードし、通常HTTP SQL APIの製品ハンドラにRecorderでJSONを渡す。SQL Server方言で生成したSQL・順序付き別引数を固定ドライバの引数検査後に記録し、同じ文と引数を一時SQLiteで実行する。列メタデータにはINTを与え、実際の返却行と製品によるJSON変換を検査した。製品経路のDB接続は読取り専用、最大1接続。試験セットアップだけが別接続から判定表の1行を書き換える。通常・入力拒否・出力拒否はHTTP入力を同じにし、検査SQLが受け取る判定値だけを変えた。[Go試験と計測ドライバ](../../main_test.go)
 
@@ -242,4 +242,72 @@ go test -mod=readonly -race -count=1 -run "$tests" .
 
 `go vet -mod=readonly ./...`、gofmt、更新した6文書のローカルリンク201件、Git差分を確認した。T12-D資材20件、既存12一覧216エントリーが一致し、過去の `main_test.go` は各受理コミットのGitオブジェクトで照合した。今回の追記後の同ファイルのSHA-256は `d3b7ec03da6b2fd275403b476cf1be9950f2ec5a5d7f70883be20f5c82f7332f`。過去の一覧・原本・期待値を維持した。
 
-**判定。** 入出力検査内のSQLは単体試験・オフライン検証完了、ChatGPTレビュー待ち。製品コード・既定設定・依存・固定候補の変更はなく、実SQL Server、固定候補の外部HTTP、実同時要求は今回未実施。T12-Aは受理済み、Bは計画受理・環境未確定、Cは未実施。T02-Bは保留、段階03とT08〜T11は指定範囲で合格、T12-D・T12・段階04全体は未判定、段階05は未着手。
+**判定。** 入出力検査内のSQLの単体試験・オフライン検証はChatGPTレビュー済み・受理。製品コード・既定設定・依存・固定候補の変更はなく、実SQL Server、固定候補の外部HTTP、実同時要求は今回未実施。T12-Aは受理済み、Bは計画受理・環境未確定、Cは未実施。T02-Bは保留、段階03とT08〜T11は指定範囲で合格、T12-D・T12・段階04全体は未判定、段階05は未着手。
+
+### 017f8e3のレビュー受理
+
+ChatGPTは `017f8e3ccc192dd64d84df2e922115f6609fd2c1` のブランチ先端と変更7ファイルのGitオブジェクトを確認し、追加修正要求なしで受理した。対象はユーザーが決定した案1の保証範囲と利用例、射影19ケース・171応答中の6ケースの所見の維持、製品Goソースの1ファイル化の要否・時期の保留、および上記の入出力検査SQL・異常対照・回復である。製品ソースは3ファイルのままである。[射影の保証範囲と対照7ケース](stage04-t12-projection.md#t12-d-projection-policy)
+
+Linux上の独立検証では、Go試験の固定SQL 3件・JS 2件・設定・期待値からNode.jsとSQLiteで6要求を再構成した。許可、入力拒否、回復、出力拒否、回復、checkOnlyの順にSELECT計14回で、SQL順序・引数・行・公開結果が一致した。合成異常9条件と、入力・業務・出力の各段階で0行、複数行、列欠落、文字列、真偽値、NULL、小数を返した21条件をすべて検出した。T12-AのPython回帰10件とDの射影回帰14件が成功。射影資材20件、既存12一覧216エントリー、当時の `main_test.go` のハッシュおよび案1の対照7ケース・63応答の再集計も一致した。Mac上のGo通常・race計測は前節の証跡に基づく。ChatGPT側でのGo試験再実行、固定Mac候補起動、Mac上の原本照合、実SQL Server接続は未実施。
+
+<a id="t12-push-schedule"></a>
+
+## T12-D　Push・スケジュール内のSQL計測
+
+2026年12月23日JST、開始時の `feature/sqlserver` のHEAD・追跡先・リモート先端は `017f8e3ccc192dd64d84df2e922115f6609fd2c1` で一致し、作業ツリーはクリーン。macOS 26.6 ARM64、Go 1.27.4、go-mssqldb v1.12.0。以下はテストバイナリで製品の設定読込み、JS、SQL Server方言への変換と固定ドライバの引数検査を通したオフライン実測である。表、入力、許可リスト、障害は試験用。SQL・Txは一時SQLiteで実行し、INT列のメタデータは計測器が与えた。[Go試験](../../main_test.go)
+
+### 子APIのPushと親トランザクション
+
+`TestT12PushSQLAfterCommit` は5要求を同一の製品用プール（上限1接続）に順番に渡した。各要求は5秒期限付き。HTTP Recorderから親JSを実行し、`nyanCallMe` が子JSを呼ぶ。子は共有TxでINSERTし、製品が取得した更新件数が厳密に1の場合だけ成功を返す。親は子の `success=true, status=200, result=1` を照合し、要求固有の子IDを一時ファイルに記録する。全5要求でこの印を確認した。子のPushはロード済みの設定にあり、製品の `callNyanAPIInExecution` は適格な子応答を親へ返す前にコールバックを登録する。予約条件の成立はこの経路・子応答・印で確認した。キュー長の直接計測は行っていない。親自身のPushはSQLを呼ばない別のJSで、親IDの履歴から回数を区別した。
+
+| ケース | 親の結果と実測した順序（各段階1回） | 子Pushの実測 | 親自身のPush／HTTP | 別接続で照合した操作後の全行（id/amount） |
+| --- | --- | --- | --- | --- |
+| P01 正常 | Begin → INSERT 1行 → Commit開始 → 成功完了 → Query | 1行、711 | 1回／200、成功、result=1 | 101/711 |
+| P02 親例外 | Begin → INSERT 1行 → Rollback成功。Commit 0回 | Query・Exec 0回 | 0回／500、success=false | 101/711。102は不存在 |
+| P02の直後の回復 | 別要求でP01と同順 | 1行、713 | 1回／200、成功、result=3 | 101/711、103/713 |
+| P03 親が業務失敗を返す | JSの通常戻り値でP01と同順。Rollback 0回 | 1行、714 | 0回／200、success=false、result=4 | 101/711、103/713、104/714 |
+| P04 子Push先のQuery失敗 | P01と同順でCommit成功後にQueryエラーを注入 | 到達1回、再実行0回、Rows生成なし | 1回／200、成功、result=5 | 101/711、103/713、104/714、105/715 |
+
+全行が上記の固定期待値に一致した。ドライバでは実際のCommit呼出しの直前と、SQLiteドライバが成功を返した直後を記録した。親の書込みは各要求で `INSERT INTO notices(id,amount) VALUES(@p1,@p2)` 1回、別引数は順にint64のid、amount。親入力はidが1〜5、amountが11〜15で、子に渡す時に各々100、700を加算した。子Push先は `SELECT amount FROM notices WHERE amount=@p1 AND id=@p2`。PushパラメータのJSONコピー後、float64のamount、idの順に渡る。全引数の名前（空）、Ordinal、型、値、SQL全文を照合した。
+
+5要求合計で子のINSERT 5回、Commit成功4回、Rollback成功1回、子Push先Query 4回（成功3、合成失敗1）。成功した各Queryで列名amount、int64の1行、Rows解放1回を確認。全要求後の製品プール使用中接続は0。確認用の全行SELECTは別のSQLite接続から各要求後に1回実施し、製品のQuery数から除外した。
+
+### スケジュールの許可リストと回復
+
+`TestT12ScheduledSQL` は一時設定からcronジョブdailyをロードし、同じスナップショットとプールで製品入口 `runScheduleScriptWithSnapshot` を3回呼んだ。固定したジョブ名とトリガー種別を渡し、実行期限は5秒。`sql` capabilityと許可ファイル1件を設定し、JSで `nyanRunSQL` が関数、`nyanTx` と `nyanCallMe` が未定義であることを確認した。除外ファイルにも許可ファイルと同一の有効なSQLを書いた。
+
+| ケース | ファイル、固定入力 | 期待値と一致した結果 | 製品のTx・SQL |
+| --- | --- | --- | --- |
+| S01 | allowed.sql、37 | 1列item、int64の37。JSは1行の整数を確認し、結果は `{"item":37,"kind":"number"}` | Begin → Query → Commit開始 → 成功完了 |
+| S02 | excluded.sql、52 | 許可リスト照合で `SQL file is not allowed for this runtime`。ジョブの戻り本文は空 | Begin・Query・Exec・Commit・Rollbackすべて0 |
+| S03 | allowed.sql、83 | 拒否直後に `{"item":83,"kind":"number"}`。前回の入力52の混入なし | S01と同順 |
+
+許可時の変換SQLは `SELECT CAST(@p1 AS INT) AS item WHERE @p2='daily' AND @p3='cron'`。順序付き別引数はint64の37または83、stringのdaily、stringのcron。各回Query 1、Exec 0、Rows解放1、3要求とも終了時の接続使用数0。S02ではSQL能力が有効なまま、許可外ファイルを指定したことによる製品例外を確認した。cronの暦・起動時刻は計測対象外。
+
+### 異常対照と回帰
+
+作業ツリー外のGoオーバーレイで試験用の設定・JS・SQLite・計測記録に異常を注入した。無注入の対照8ケースが成功し、以下の11条件では全件が該当する照合で終了1となった。
+
+| 注入条件 | 実測した不一致 |
+| --- | --- |
+| 子JSでもCommit開始前に対象SELECTを実行 | 子の更新件数1の直後に余分なQuery |
+| QueryとCommit成功完了のイベント順のみ交換 | 呼出し数が同じでもCommit開始 → Query → 成功完了を拒否 |
+| Rollback後に追加Query | Rollback成功の後にQueryを検出 |
+| 子Pushの設定解除／Push先SQLを2回指定 | 正常時の対象Queryが各0回／2回 |
+| 子Pushの金額バインドにidを誤用 | P01の別引数が711、101から101、101に変化 |
+| SQLiteトリガーで金額置換／計測記録の1行を別要求の額に置換 | P01の返却が0行／同じ列・型・1行でも711が713に変化 |
+| ジョブJSが入力に1を加算 | S01の第1引数が37から38に変化 |
+| 除外SQLも許可する設定 | S02でBegin・Query・Commitに到達 |
+| S02で別のJS例外を送出 | ドライバ未到達でも許可リストの固定理由と不一致 |
+
+通常・raceとも関連Go試験16件、配下のサブテスト101件が成功し、最終実行の失敗・スキップは0。新規は2試験・8サブテスト。既存の直接SQLとの比較、親子Pushの通知と応答、共有Tx、R03エラーと期限、制限付きruntime・設定の再読込み、入出力検査SQLを含めた。再現時は既存のオフラインGo環境で以下を実行する。既存Push回帰はループバックの模擬受信先を使う。
+
+```bash
+tests='^Test(T12PushSQLAfterCommit|T12ScheduledSQL|PushSQLMatchesDirectAPIExecution|InternalPushWaitsForParentCommit|RegressionNestedPushAfterCommit|PushChecksPreserveOriginResponse|R03DriverErrorRoutes|RegressionNestedTransaction|R07TransactionPlan|R03SQLBackgroundDeadlines|RestrictedRuntimeSQLAllowlistAndNoTransactionGlobal|ScheduleTimeoutOnlyPreservesFunctions|RuntimeFilePathsPreserveSQLAllowlist|IncludedScheduleHotReloadUpdatesAndStopsWithMount|APIRuntimeTimeoutHotReload|T12CheckSQL)$'
+go test -mod=readonly -count=1 -timeout=3m -run "$tests" .
+go test -mod=readonly -race -count=1 -timeout=3m -run "$tests" .
+```
+
+新規Pushの最初の計測では、SQL照合後の配信段階で試験用Hub未初期化による回収済みpanicのログを確認した。購読者0のHubを用意して再実行し、新規試験で同ログが消えた。関連回帰の初回は通常・raceとも既存試験がループバックにbindできず停止し、同じ試験をローカル模擬接続の許可下で再実行した。リンク時の対象macOS 12.3と生成オブジェクト13.0の警告は従来と同じ。Go vet、gofmt、文書リンク、差分と資材を照合した。射影20件と既存12一覧216エントリーはすべて一致。過去の `main_test.go` は各受理コミットのGitオブジェクトで確認し、開始版の末尾だけに追記した。追記後のSHA-256は `0c2444ac4ddd65341532c2dc7e70aa90cc3bba7b1ff803ccdce42a0e2f5bb71a`。
+
+**判定。** Push・スケジュールのSQLは単体試験・オフライン検証完了、ChatGPTレビュー待ち。今回の計測から実SQL Serverの永続化、物理接続の再利用、固定候補での外部配信は判定しない。T12-Dの射影調査は受理済み、保証方針はユーザー決定済み。入出力検査SQLの単体試験・オフライン検証は受理済み。T12-Aは受理済み、Bは隔離環境未確定、Cは未実施。T02-Bは保留、段階03とT08〜T11は指定範囲で合格、T12-D・T12・段階04全体は未判定、段階05は未着手。

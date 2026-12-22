@@ -24100,3 +24100,324 @@ rows[0].publish === 1 ? {success:true,status:200} : {success:false,status:409,er
 		})
 	}
 }
+
+// T12-D。製品のドライバ境界を計測する。検算用のSQLite接続はこのドライバを通らない。
+type t12BackgroundProbe struct {
+	*t12CheckProbe
+	events    []string
+	writeSQL  string
+	writeArgs []driver.NamedValue
+	failPush  bool
+}
+
+func (p *t12BackgroundProbe) Connect(ctx context.Context) (driver.Conn, error) {
+	c, err := p.t12CheckProbe.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &t12BackgroundConn{c.(*t12CheckConn), p}, nil
+}
+
+type t12BackgroundConn struct {
+	*t12CheckConn
+	probe *t12BackgroundProbe
+}
+
+func (c *t12BackgroundConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.SQLiteConn.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.probe.events = append(c.probe.events, "begin")
+	return &t12BackgroundTx{tx, c.probe}, nil
+}
+
+type t12BackgroundTx struct {
+	driver.Tx
+	probe *t12BackgroundProbe
+}
+
+func (tx *t12BackgroundTx) Commit() error {
+	tx.probe.events = append(tx.probe.events, "commit-start")
+	err := tx.Tx.Commit()
+	if err == nil {
+		tx.probe.events = append(tx.probe.events, "commit-ok")
+	}
+	return err
+}
+
+func (tx *t12BackgroundTx) Rollback() error {
+	err := tx.Tx.Rollback()
+	if err == nil {
+		tx.probe.events = append(tx.probe.events, "rollback-ok")
+	}
+	return err
+}
+
+const t12ChildInsert = "INSERT INTO notices(id,amount) VALUES(@p1,@p2)"
+const t12ChildPush = "SELECT amount FROM notices WHERE amount=@p1 AND id=@p2"
+const t12ScheduledSelect = "SELECT CAST(@p1 AS INT) AS item WHERE @p2='daily' AND @p3='cron'"
+
+func (c *t12BackgroundConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	p := c.probe
+	p.events = append(p.events, "exec")
+	p.writeSQL = query
+	p.writeArgs = append([]driver.NamedValue(nil), args...)
+	result, err := c.r06Conn.ExecContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	return &t12BackgroundResult{result, p}, nil
+}
+
+type t12BackgroundResult struct {
+	driver.Result
+	probe *t12BackgroundProbe
+}
+
+func (r *t12BackgroundResult) RowsAffected() (int64, error) {
+	n, err := r.Result.RowsAffected()
+	if err == nil {
+		r.probe.events = append(r.probe.events, fmt.Sprintf("affected=%d", n))
+	}
+	return n, err
+}
+
+func (c *t12BackgroundConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	p := c.probe
+	p.events = append(p.events, "query")
+	if p.failPush && query == t12ChildPush {
+		p.queries = append(p.queries, &t12CheckQuery{sql: query, args: append([]driver.NamedValue(nil), args...)})
+		p.events = append(p.events, "push-error")
+		return nil, errors.New("T12 Push先の合成Query失敗")
+	}
+	return c.t12CheckConn.QueryContext(ctx, query, args)
+}
+
+func t12BackgroundPool(t *testing.T, path string) *t12BackgroundProbe {
+	t.Helper()
+	p := &t12BackgroundProbe{t12CheckProbe: &t12CheckProbe{r06Connector: &r06Connector{sqlitePath: path}}}
+	pool := sql.OpenDB(p)
+	pool.SetMaxOpenConns(1)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() {
+		db, dbType = oldDB, oldType
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return p
+}
+
+func t12BackgroundArgs(values ...any) []driver.NamedValue {
+	args := make([]driver.NamedValue, len(values))
+	for i, v := range values {
+		args[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return args
+}
+
+func t12BackgroundQuery(t *testing.T, call *t12CheckQuery, sqlText string, args []driver.NamedValue, column string, value int) {
+	t.Helper()
+	if call.sql != sqlText || !reflect.DeepEqual(call.args, args) {
+		t.Fatalf("QueryのSQL・引数: %q %#v、期待 %q %#v", call.sql, call.args, sqlText, args)
+	}
+	if column == "" {
+		if call.closed != 0 || len(call.values) != 0 || len(call.columns) != 0 {
+			t.Fatal("失敗QueryにRowsあり")
+		}
+		return
+	}
+	if call.closed != 1 || !reflect.DeepEqual(call.columns, []string{column}) || !reflect.DeepEqual(call.values, [][]driver.Value{{int64(value)}}) {
+		t.Fatalf("Queryの返却行・解放: 列=%v 行=%#v 解放=%d、期待 %s=%d 解放1", call.columns, call.values, call.closed, column, value)
+	}
+}
+
+func TestT12PushSQLAfterCommit(t *testing.T) {
+	resetJavascriptInclude(t)
+	oldHub := hub
+	hub = NewHub()
+	t.Cleanup(func() { hub = oldHub })
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notices.db")
+	observer, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	if _, err := observer.Exec("CREATE TABLE notices(id INTEGER PRIMARY KEY,amount INT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	p := t12BackgroundPool(t, path)
+	writeTestFile(t, filepath.Join(dir, "api.json"), `{
+"parent":{"script":"parent.js","push":"parent_event"},
+"child":{"script":"child.js","push":"child_event"},
+"child_event":{"sql":["notice.sql"]},
+"parent_event":{"script":"parent_event.js"}}`)
+	writeTestFile(t, filepath.Join(dir, "insert.sql"), "INSERT INTO notices(id,amount) VALUES(/*id*/0,/*amount*/0)")
+	writeTestFile(t, filepath.Join(dir, "notice.sql"), "SELECT amount FROM notices WHERE amount=/*amount*/0 AND id=/*id*/0")
+	writeTestFile(t, filepath.Join(dir, "child.js"), `
+const r = nyanRunSQL("./insert.sql", {id:nyanAllParams.id,amount:nyanAllParams.amount});
+if(r.rowsAffected !== 1) throw new Error("子の更新件数");
+({success:true,status:200,result:r.rowsAffected});`)
+	writeTestFile(t, filepath.Join(dir, "parent.js"), `
+const id = nyanAllParams.id + 100, amount = nyanAllParams.amount + 700;
+const child = nyanCallMe({api:"child",id,amount});
+if(child.success !== true || child.status !== 200 || child.result !== 1) throw new Error("子のPush予約条件");
+nyanWriteTextFile("./child-returned", String(id));
+if (nyanAllParams.mode === "rollback") throw new Error("parent-rollback");
+({success:nyanAllParams.mode !== "business-failure",status:200,result:nyanAllParams.id});`)
+	writeTestFile(t, filepath.Join(dir, "parent_event.js"), `nyanWriteTextFile("./parent-events", nyanGetFile("./parent-events") + String(nyanAllParams.id) + ","); ({ok:true});`)
+	writeTestFile(t, filepath.Join(dir, "parent-events"), "")
+	cfg := loadTestAPIConfig(t, filepath.Join(dir, "api.json"))
+	var committed [][2]int
+	parentEvents := ""
+	for _, tc := range []struct {
+		name, mode            string
+		input                 int
+		childPush, parentPush bool
+	}{
+		{"P01", "commit", 1, true, true}, {"P02", "rollback", 2, false, false}, {"recover", "commit", 3, true, true},
+		{"P03", "business-failure", 4, true, false}, {"P04", "push-error", 5, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			id, amount := 100+tc.input, 710+tc.input
+			p.events, p.queries, p.execCalls = nil, nil, 0
+			p.failPush = tc.mode == "push-error"
+			body := fmt.Sprintf(`{"mode":%q,"id":%d,"amount":%d}`, tc.mode, tc.input, 10+tc.input)
+			req := httptest.NewRequest(http.MethodPost, "/parent", strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			res := httptest.NewRecorder()
+			handleRequestWithSnapshot(cfg.Snapshot, res, req)
+			wantEvents := []string{"begin", "exec", "affected=1"}
+			if tc.childPush {
+				wantEvents = append(wantEvents, "commit-start", "commit-ok", "query")
+				committed = append(committed, [2]int{id, amount})
+			} else {
+				wantEvents = append(wantEvents, "rollback-ok")
+			}
+			if p.failPush {
+				wantEvents = append(wantEvents, "push-error")
+			}
+			if !reflect.DeepEqual(p.events, wantEvents) || p.execCalls != 1 {
+				t.Fatalf("Tx・SQL順序=%v、期待%v Exec=%d", p.events, wantEvents, p.execCalls)
+			}
+			if p.writeSQL != t12ChildInsert || !reflect.DeepEqual(p.writeArgs, t12BackgroundArgs(int64(id), int64(amount))) {
+				t.Fatalf("子の書込みSQL・引数: %q %#v", p.writeSQL, p.writeArgs)
+			}
+			if tc.childPush {
+				if len(p.queries) != 1 {
+					t.Fatalf("子Push Query=%d", len(p.queries))
+				}
+				column := "amount"
+				if p.failPush {
+					column = ""
+				}
+				t12BackgroundQuery(t, p.queries[0], t12ChildPush, t12BackgroundArgs(float64(amount), float64(id)), column, amount)
+			} else if len(p.queries) != 0 {
+				t.Fatal("Rollback後の子Push")
+			}
+			returned, err := os.ReadFile(filepath.Join(dir, "child-returned"))
+			if err != nil || string(returned) != strconv.Itoa(id) {
+				t.Fatalf("子の正常応答を親が確認できず: %q %v", returned, err)
+			}
+			if tc.parentPush {
+				parentEvents += strconv.Itoa(tc.input) + ","
+			}
+			marks, err := os.ReadFile(filepath.Join(dir, "parent-events"))
+			if err != nil || string(marks) != parentEvents {
+				t.Fatalf("親自身のPush=%q、期待%q err=%v", marks, parentEvents, err)
+			}
+			got := decodeTestJSONObject(t, res.Body.Bytes())
+			if tc.mode == "rollback" {
+				if res.Code != 500 || got["success"] != false {
+					t.Fatalf("親例外の応答=%d %s", res.Code, res.Body.Bytes())
+				}
+			} else {
+				want := map[string]any{"success": tc.mode != "business-failure", "status": float64(200), "result": float64(tc.input)}
+				if res.Code != 200 || !reflect.DeepEqual(got, want) {
+					t.Fatalf("起点応答=%d %s、期待%v", res.Code, res.Body.Bytes(), want)
+				}
+			}
+			rows, err := observer.QueryContext(ctx, "SELECT id,amount FROM notices ORDER BY id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var gotRows [][2]int
+			for rows.Next() {
+				var row [2]int
+				if err := rows.Scan(&row[0], &row[1]); err != nil {
+					t.Fatal(err)
+				}
+				gotRows = append(gotRows, row)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotRows, committed) || db.Stats().InUse != 0 {
+				t.Fatalf("確定行=%v、期待%v 使用中=%d", gotRows, committed, db.Stats().InUse)
+			}
+			t.Logf("順序=%v 親Push累計=%s HTTP=%d 確定行=%v", p.events, marks, res.Code, gotRows)
+		})
+	}
+}
+
+func TestT12ScheduledSQL(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	p := t12BackgroundPool(t, filepath.Join(dir, "job.db"))
+	writeTestFile(t, filepath.Join(dir, "api.json"), `{"daily":{"type":"schedule","script":"job.js","trigger":{"type":"cron","value":"0 0 1 1 *"},"runtime":{"capabilities":["sql"],"sqlFiles":["./allowed.sql"],"timeout":5}}}`)
+	// 同文の有効なファイルを二つ用意し、許可リストだけを相違点にする。
+	for _, file := range []string{"allowed.sql", "excluded.sql"} {
+		writeTestFile(t, filepath.Join(dir, file), `SELECT CAST(/*item*/0 AS INT) AS item WHERE /*job*/'x'='daily' AND /*trigger*/'x'='cron'`)
+	}
+	writeTestFile(t, filepath.Join(dir, "job.js"), `
+if (typeof nyanRunSQL !== "function" || typeof nyanTx !== "undefined" || typeof nyanCallMe !== "undefined") throw new Error("制限付きruntimeの契約");
+const p = nyanAllParams;
+const rows = nyanRunSQL(p.file,{item:p.item,job:p.nyan_job_name,trigger:p.nyan_schedule_trigger_type});
+if (!Array.isArray(rows) || rows.length !== 1 || !Number.isInteger(rows[0].item)) throw new Error("返却行とJS型");
+({item:rows[0].item,kind:typeof rows[0].item});`)
+	cfg := loadTestAPIConfig(t, filepath.Join(dir, "api.json"))
+	job, ok := cfg.Snapshot.Schedules["daily"]
+	if !ok {
+		t.Fatal("ジョブ設定なし")
+	}
+	for _, tc := range []struct {
+		name, file string
+		item       int
+	}{
+		{"S01", "allowed.sql", 37}, {"S02", "excluded.sql", 52}, {"S03", "allowed.sql", 83},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.events, p.queries, p.execCalls = nil, nil, 0
+			body, err := runScheduleScriptWithSnapshot(cfg.Snapshot, job, map[string]any{"nyan_job_name": job.name, "nyan_schedule_trigger_type": job.trigger.Type, "item": tc.item, "file": "./" + tc.file})
+			if tc.name == "S02" {
+				if len(p.events) != 0 || len(p.queries) != 0 {
+					t.Fatalf("許可外SQLがドライバに到達: %v", p.events)
+				}
+				if err == nil || !strings.HasPrefix(err.Error(), "script execution error: SQL file is not allowed for this runtime at ") || body != "" {
+					t.Fatalf("許可リストの拒否理由: %v 本文=%q", err, body)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(p.events, []string{"begin", "query", "commit-start", "commit-ok"}) || len(p.queries) != 1 {
+					t.Fatalf("ジョブのTx・SQL順序=%v", p.events)
+				}
+				t12BackgroundQuery(t, p.queries[0], t12ScheduledSelect, t12BackgroundArgs(int64(tc.item), "daily", "cron"), "item", tc.item)
+				if !reflect.DeepEqual(decodeTestJSONObject(t, []byte(body)), map[string]any{"item": float64(tc.item), "kind": "number"}) {
+					t.Fatalf("ジョブ結果=%s", body)
+				}
+			}
+			if p.execCalls != 0 || db.Stats().InUse != 0 {
+				t.Fatalf("Exec=%d 接続使用中=%d", p.execCalls, db.Stats().InUse)
+			}
+			t.Logf("順序=%v 結果=%q エラー=%v", p.events, body, err)
+		})
+	}
+}
