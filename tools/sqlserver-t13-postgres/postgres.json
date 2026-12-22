@@ -1,0 +1,7 @@
+{
+  "engine": "SELECT current_database() AS db, current_user AS role, current_setting('server_version_num')::int AS version, current_setting('cluster_name') AS cluster, pg_backend_pid() AS pid, inet_server_addr() IS NULL AS local_socket",
+  "bind": "SELECT CAST(/*text*/'x' AS text) AS first_value, CAST(/*n*/0 AS integer) AS n, CAST(/*text*/'x' AS text) AS repeated",
+  "native": "SELECT lpad((/*n*/0)::text,3,'0') AS \"formatted\"",
+  "returning": "INSERT INTO items(id,label) VALUES (/*id*/0,/*label*/'x') RETURNING id,label",
+  "types": "SELECT unicode_text,empty_text,missing,n,whole,amount,flag,stamp,zoned,ordinary,json_bytes,json_text,doc,docb FROM typed"
+}

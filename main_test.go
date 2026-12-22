@@ -50,6 +50,7 @@ import (
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
 	"github.com/gorilla/websocket"
+	"github.com/lib/pq"
 	"github.com/mattn/go-sqlite3"
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
@@ -25631,11 +25632,11 @@ func t13OpenObservation(driver, path, action string) (*sql.DB, error) {
 	}
 	switch driver {
 	case "sqlite3":
-		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rwc"}
+		mode := "rwc"
 		if action == "read" {
-			uri.RawQuery = "mode=ro"
+			mode = "ro"
 		}
-		path = uri.String()
+		path = t13SQLiteURI(path, mode)
 	case "duckdb":
 		if action == "read" {
 			path += "?access_mode=read_only"
@@ -25648,7 +25649,11 @@ func t13OpenObservation(driver, path, action string) (*sql.DB, error) {
 
 func TestT13SQLiteReadOnly(t *testing.T) {
 	dir := t.TempDir()
-	for i, name := range []string{"plain.db", "日本語 空白#値?100%.db"} {
+	names := []string{"plain.db", "日本語 空白#100%.db"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "日本語 空白#値?100%.db")
+	}
+	for i, name := range names {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(dir, name)
 			if pool, err := t13OpenObservation("sqlite3", path, "read"); err == nil {
@@ -25699,7 +25704,267 @@ func TestT13SQLiteReadOnly(t *testing.T) {
 		t.Fatal("通常ファイル以外を受理")
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) != len(names) {
 		t.Fatal("誤ったファイル名への作成", err)
 	}
 }
+
+// ドライブ付き絶対パスだけWindows区切りとして解釈し、Unixのファイル名を維持する。
+func t13SQLiteURI(path, mode string) string {
+	slashPath := filepath.ToSlash(path)
+	if len(path) >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') &&
+		(('A' <= path[0] && path[0] <= 'Z') || ('a' <= path[0] && path[0] <= 'z')) {
+		slashPath = "/" + strings.ReplaceAll(path, `\`, "/")
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "mode=" + mode}).String()
+}
+
+func TestT13SQLiteURI(t *testing.T) {
+	for _, tc := range []struct{ input, path, escaped string }{
+		{`C:\Temp\fixture.db`, "/C:/Temp/fixture.db", "/C:/Temp/fixture.db"},
+		{"d:/tmp/猫 #%25.db", "/d:/tmp/猫 #%25.db", "/d:/tmp/%E7%8C%AB%20%23%2525.db"},
+		{"/tmp/猫 #?%.db", "/tmp/猫 #?%.db", "/tmp/%E7%8C%AB%20%23%3F%25.db"},
+		{"/:/fixture.db", "/:/fixture.db", "/:/fixture.db"},
+	} {
+		for _, mode := range []string{"ro", "rwc"} {
+			raw := t13SQLiteURI(tc.input, mode)
+			u, err := url.Parse(raw)
+			if err != nil || raw != "file://"+tc.escaped+"?mode="+mode ||
+				u.Scheme != "file" || u.Host != "" || u.Path != tc.path || u.Fragment != "" ||
+				u.EscapedPath() != tc.escaped || u.Query().Get("mode") != mode {
+				t.Errorf("URI変換 %q (%s): %q, %v", tc.input, mode, raw, err)
+			}
+		}
+	}
+}
+
+// T13-Bオフライン計測。ここから末尾までを各製品コミットのテストに重ねる。
+type t13PGCall struct {
+	Method string
+	SQL    string
+	Args   []any
+	Types  []string
+}
+
+type t13PGProbe struct {
+	path   string
+	actual []t13PGCall
+}
+
+func (p *t13PGProbe) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (p *t13PGProbe) Connect(context.Context) (driver.Conn, error) {
+	c, err := p.Driver().Open(p.path)
+	if err != nil {
+		return nil, err
+	}
+	return &t13PGConn{c.(*sqlite3.SQLiteConn), p}, nil
+}
+
+type t13PGConn struct {
+	*sqlite3.SQLiteConn
+	probe *t13PGProbe
+}
+
+func (c *t13PGConn) record(method, query string, args []driver.NamedValue) {
+	call := t13PGCall{method, query, []any{}, []string{}}
+	for _, arg := range args {
+		call.Args = append(call.Args, arg.Value)
+		call.Types = append(call.Types, fmt.Sprintf("%T", arg.Value))
+	}
+	c.probe.actual = append(c.probe.actual, call)
+}
+func (c *t13PGConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.record("Exec", query, args)
+	r, err := c.SQLiteConn.ExecContext(ctx, query, args)
+	var e sqlite3.Error
+	if errors.As(err, &e) && e.ExtendedCode == sqlite3.ErrConstraintPrimaryKey {
+		return nil, &pq.Error{Code: "23505", Constraint: "items_pkey", Message: `duplicate key value violates unique constraint "items_pkey"`}
+	}
+	return r, err
+}
+
+type t13PGRow struct {
+	cols   []string
+	values []driver.Value
+}
+
+func (r *t13PGRow) Columns() []string { return r.cols }
+func (r *t13PGRow) Close() error      { return nil }
+func (r *t13PGRow) Next(dest []driver.Value) error {
+	if r.values == nil {
+		return io.EOF
+	}
+	copy(dest, r.values)
+	r.values = nil
+	return nil
+}
+func (c *t13PGConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.record("Query", query, args)
+	switch query {
+	case "SELECT current_database() AS db, current_user AS role, current_setting('server_version_num')::int AS version, current_setting('cluster_name') AS cluster, pg_backend_pid() AS pid, inet_server_addr() IS NULL AS local_socket":
+		return &t13PGRow{[]string{"db", "role", "version", "cluster", "pid", "local_socket"}, []driver.Value{"t13_fixture", "t13_product", int64(140012), "t13_offline", int64(41), true}}, nil
+	case "SELECT unicode_text,empty_text,missing,n,whole,amount,flag,stamp,zoned,ordinary,json_bytes,json_text,doc,docb FROM typed":
+		stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+		return &t13PGRow{strings.Split("unicode_text empty_text missing n whole amount flag stamp zoned ordinary json_bytes json_text doc docb", " "), []driver.Value{
+			"猫🌸", "", nil, int64(-2), int64(9007199254740991), []byte("1.2500"), true, stamp, stamp, []byte("ab"), []byte(`{"k":1}`), `{"k":1}`, []byte("[1]"), []byte(`{"k": 1}`),
+		}}, nil
+	case `SELECT lpad(($1)::text,3,'0') AS "formatted"`:
+		// SQLite側にだけ互換式を渡す。記録には製品が発行したSQLを保持する。
+		query = `SELECT printf('%03d',$1) AS "formatted"`
+	}
+	return c.SQLiteConn.QueryContext(ctx, query, args)
+}
+
+// 固定lib/pqが選んだ宛先を採取し、ソケット作成前に打ち切る。
+type t13PGDial struct{ network, address string }
+
+func (d *t13PGDial) Dial(network, address string) (net.Conn, error) {
+	d.network, d.address = network, address
+	return nil, errors.New("T13オフライン終端")
+}
+func (d *t13PGDial) DialTimeout(network, address string, _ time.Duration) (net.Conn, error) {
+	return d.Dial(network, address)
+}
+func TestT13PostgresSocket(t *testing.T) {
+	if os.Getenv("T13_PQ_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestT13PostgresSocket$")
+		cmd.Env = []string{"T13_PQ_CHILD=1", "HOME=" + t.TempDir()}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("隔離した宛先照合: %v %s", err, out)
+		}
+		return
+	}
+	conn, err := pq.NewConnector("host=/tmp/t13-offline port=55431 user=t13_product password=synthetic dbname=t13_fixture sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := new(t13PGDial)
+	conn.Dialer(d)
+	if _, err = conn.Connect(context.Background()); err == nil || d.network != "unix" || d.address != "/tmp/t13-offline/.s.PGSQL.55431" {
+		t.Fatal("Unixソケットの選択不一致")
+	}
+}
+
+// 各業務応答を親へ返す直前に、その要求が発行した全SQLを固定計画と照合する。
+type t13PGOutput struct {
+	probe        *t13PGProbe
+	writer       io.Writer
+	plan         [][]t13PGCall
+	next, offset int
+}
+
+func (w *t13PGOutput) Write(frame []byte) (int, error) {
+	var header struct{ ID int }
+	if err := json.Unmarshal(frame, &header); err != nil {
+		return 0, err
+	}
+	if header.ID >= 3 {
+		if w.next >= len(w.plan) || header.ID != 3+w.next {
+			return 0, errors.New("計測要求順")
+		}
+		got, err := json.Marshal(w.probe.actual[w.offset:])
+		want, err2 := json.Marshal(w.plan[w.next])
+		if err != nil || err2 != nil || !bytes.Equal(got, want) {
+			return 0, errors.New("計測SQL・引数不一致")
+		}
+		w.next++
+		w.offset = len(w.probe.actual)
+	}
+	return w.writer.Write(frame)
+}
+
+// 専用テストバイナリ。通常のgo testから製品やDBを起動しない。
+func TestT13PostgresPeer(t *testing.T) {
+	if os.Getenv("T13_PG_PEER") != "offline" {
+		t.Skip("オフライン親実行器からのみ使用")
+	}
+	dir, err := filepath.Abs("..")
+	if err != nil || !strings.HasPrefix(filepath.Base(dir), "t13-pg-offline-") {
+		t.Fatal("模擬資材の場所")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || json.Unmarshal(data, &config) != nil || config.DatabaseType != "postgres" ||
+		config.DBHost != "/tmp/t13-offline" || config.DBPort != "55431" ||
+		config.DBName != "t13_fixture" || config.DBUsername != "t13_product" || config.DBPassword != "synthetic" {
+		t.Fatal("模擬設定")
+	}
+	if err := setupLogger(dir); err != nil {
+		t.Fatal("ログ初期化")
+	}
+	path := filepath.Join(dir, "fixture.db")
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		t.Fatal("模擬行ストア")
+	}
+	probe := &t13PGProbe{path: t13SQLiteURI(path, "rw"), actual: []t13PGCall{}}
+	db = sql.OpenDB(probe)
+	db.SetMaxOpenConns(1)
+	dbType = "postgres"
+	loaded, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal("試験API設定")
+	}
+	setAPISnapshot(loaded.Snapshot)
+	name, api, err := selectMCPStdioServer(loaded.Snapshot, "t13")
+	if err != nil {
+		t.Fatal("stdio設定")
+	}
+	serviceLog(slog.LevelInfo, "starting", "binary_version", buildVersion, "go_version", runtime.Version())
+	output := &t13PGOutput{probe: probe, writer: os.Stdout}
+	expected, err := os.ReadFile(filepath.Join(dir, "expected.json"))
+	if err != nil || json.Unmarshal(expected, &output.plan) != nil {
+		t.Fatal("固定計画")
+	}
+	if err = serveMCPStdio(os.Stdin, output, loaded.Snapshot, name, api); err != nil || output.next != len(output.plan) {
+		t.Fatal("stdio処理")
+	}
+	if db.Stats().InUse != 0 || db.Close() != nil {
+		t.Fatal("模擬接続の解放")
+	}
+	trace, err := json.Marshal(probe.actual)
+	if err != nil || os.WriteFile(filepath.Join(dir, "trace.json"), trace, 0600) != nil {
+		t.Fatal("計測記録")
+	}
+	serviceLog(slog.LevelInfo, "mcp_stdio_stopped")
+	os.Exit(0) // 親が読むstdoutには製品のMCPフレームだけを出す。
+}
+
+// 通常SQL APIのRETURNINGを同じドライバで通し、自動スキーマと実際のHTTP応答を照合する。
+func TestT13PostgresHTTP(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rows.db")
+	observer, err := sql.Open("sqlite3", t13SQLiteURI(path, "rwc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	if _, err = observer.Exec("CREATE TABLE items(id INTEGER PRIMARY KEY,label TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	probe := &t13PGProbe{path: t13SQLiteURI(path, "rw")}
+	pool := sql.OpenDB(probe)
+	defer pool.Close()
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "postgres"
+	defer func() { db, dbType = oldDB, oldType }()
+	resetJavascriptInclude(t)
+	file := filepath.Join(dir, "returning.sql")
+	writeTestFile(t, file, "INSERT INTO items(id,label) VALUES (/*id*/0,/*label*/'x') RETURNING id,label")
+	setTestSQLFiles(t, map[string]APIConfig{"returning": {SQL: []string{file}}})
+	response := httptest.NewRecorder()
+	handleRequest(response, httptest.NewRequest(http.MethodGet, "/returning?id=12&label=戻り", nil))
+	got := decodeTestJSONObject(t, response.Body.Bytes())
+	want := decodeTestJSONObject(t, []byte(`{"success":true,"status":200,"result":[{"id":12,"label":"戻り"}]}`))
+	schema, err := generateSQLOutputSchema([]string{file})
+	if err != nil || response.Code != http.StatusOK || !reflect.DeepEqual(got, want) || validateJSONSchemaValue(schema, got) != nil {
+		t.Fatal("RETURNINGの公開応答・スキーマ")
+	}
+	if len(probe.actual) != 1 || probe.actual[0].Method != "Query" || probe.actual[0].SQL != "INSERT INTO items(id,label) VALUES ($1,$2) RETURNING id,label" || pool.Stats().InUse != 0 {
+		t.Fatal("RETURNINGの実行方式・接続返却")
+	}
+	var label string
+	if err := observer.QueryRow("SELECT label FROM items WHERE id=12").Scan(&label); err != nil || label != "戻り" {
+		t.Fatal("RETURNING後の独立観測")
+	}
+}
+
+// T13-Bオフライン計測の末尾。
