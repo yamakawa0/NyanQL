@@ -255,7 +255,7 @@ def inventory():
                      "e1429144ebe29bbfb95edf59771b3f4378764146384adfe5416618a7cad3b832"),
         "binary": field(asset, root / "extracted/release_package/NyanQL",
                         "d06e0872a9407f3ad01ba40bf6b03cfd265e22b78c3af57f79917d1439f8aa02"),
-        "port_18081_listeners": field(lambda: listeners(read("/usr/sbin/netstat", "-an", "-p", "tcp"), 18081)),
+        "port_18081_listeners": field(lambda: listeners(read("/usr/sbin/netstat", "-anl", "-p", "tcp"), 18081)),
         "port_18081_visible": field(scoped_listener, 18081),
         "db_loopback_ssh_visible": field(scoped_listener, 11433, True),
         "application_firewall": field(firewall, "--getglobalstate", {

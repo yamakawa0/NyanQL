@@ -18,6 +18,7 @@ PORTS = "Hardware Port: Wi-Fi\nDevice: en1\nEthernet Address: 02:00:00:00:00:01"
 TABLE = "Active Internet connections (including servers)\nProto Recv-Q Send-Q Local Address Foreign Address (state)\n"
 LISTEN = "tcp46 0 0 *.18081 *.* LISTEN"
 ESTABLISHED = "tcp4 0 0 192.0.2.19.18081 192.0.2.22.9999 ESTABLISHED"
+LONG_IPV6 = "2001:db8:1234:5678:9abc:def0:1111:2222"
 
 
 class InventoryTest(unittest.TestCase):
@@ -82,6 +83,28 @@ class InventoryTest(unittest.TestCase):
                 actual = mac.field(mac.listeners, table, 18081)
                 self.assertIs(type(actual), type(expected))
                 self.assertEqual(actual, expected)
+
+    def test_long_ipv6_on_unrelated_connection(self):
+        for side in ("local", "peer"):
+            for count in (0, 1):
+                for host, expected in ((LONG_IPV6, count), (LONG_IPV6[:16], "unknown:invalid"),
+                                       ("fe80::1234:5678%fixture0", count)):
+                    with self.subTest(side=side, count=count, expected=expected):
+                        local, peer = (host, "::1") if side == "local" else ("::1", host)
+                        row = f"tcp6 0 0 {local}.40000 {peer}.41000 ESTABLISHED"
+                        table = TABLE + (LISTEN + "\n" if count else "") + row
+                        self.assertEqual(mac.field(mac.listeners, table, 18081), expected)
+
+    def test_incomplete_long_listing(self):
+        incomplete_host = "fe80:1234:5678:9abc:def0:1111:2222:333%fixture0"[:39]
+        self.assertTrue(incomplete_host.endswith("%"))
+        for suffix in (f"tcp6 0 0 {incomplete_host}.40000 ::1.41000 ESTABLISHED",
+                       "Some tcp sockets may have been created.",
+                       "Some tcp sockets may have been deleted.",
+                       "Some tcp sockets may have been created or deleted"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(mac.field(mac.listeners, TABLE + LISTEN + "\n" + suffix, 18081),
+                                 "unknown:invalid")
 
     def test_review_media(self):
         wifi = {"wifi": 1, "ethernet": 0}
@@ -179,7 +202,8 @@ class InventoryTest(unittest.TestCase):
             ("/usr/bin/uname", "-m"): "arm64",
             ("/sbin/ifconfig", "-a"): LOOP + EN + V4 + V6 + "\n\tether 02:00:00:00:00:01",
             ("/usr/sbin/networksetup", "-listallhardwareports"): PORTS,
-            ("/usr/sbin/netstat", "-an", "-p", "tcp"): TABLE + LISTEN,
+            ("/usr/sbin/netstat", "-anl", "-p", "tcp"):
+                TABLE + LISTEN + f"\ntcp6 0 0 {LONG_IPV6}.40000 fe80::1%fixture0.41000 ESTABLISHED",
             ("/usr/sbin/lsof", "-nP", "-a", "-iTCP:18081", "-sTCP:LISTEN", "-Fpcn"):
                 "p883\ncprivate-process\nf2\nn*:18081",
             ("/usr/sbin/lsof", "-nP", "-a", "-iTCP:11433", "-sTCP:LISTEN", "-Fpcn"):
@@ -195,8 +219,11 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual([result[k] for k in ("port_18081_visible", "port_18081_listeners", "db_loopback_ssh_visible")],
                          [1, 1, 1])
         self.assertEqual(set(call.args for call in read.call_args_list), set(entries))
+        self.assertEqual([call.args for call in read.call_args_list if call.args[0] == "/usr/sbin/netstat"],
+                         [("/usr/sbin/netstat", "-anl", "-p", "tcp")])
         text = json.dumps(result)
-        for marker in ("private-process", "883", "192.0.2.19", "2001:db8", "02:00:", "127.0.0.1", "en1", "lo0"):
+        for marker in ("private-process", "883", "192.0.2.19", "2001:db8", "02:00:", "127.0.0.1", "en1", "lo0",
+                       "fixture0", "Active Internet connections", "ESTABLISHED"):
             self.assertNotIn(marker, text)
         with patch.object(mac, "read", return_value="private-token-fixture"):
             self.assertEqual(mac.field(mac.firewall, "--getglobalstate", {}), "unknown:invalid")
