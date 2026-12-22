@@ -59,6 +59,105 @@ class InventoryTest(unittest.TestCase):
             with patch.object(mac, "read", return_value=raw):
                 self.assertEqual(mac.field(mac.scoped_listener, 11433, True), expected)
 
+    def test_review_port_table(self):
+        cases = [
+            ("P01", TABLE + LISTEN, 1),
+            ("P02", TABLE + LISTEN.replace("tcp46", "tcp4"), 1),
+            ("P03", TABLE + "tcp6 0 0 ::1.18081 *.* LISTEN", 1),
+            ("P04", TABLE + "tcp4 0 0 127.0.0.1.18081 *.* LISTEN\ntcp6 0 0 ::1.18081 *.* LISTEN", 2),
+            ("P05", TABLE + ESTABLISHED, 0),
+            ("P06", TABLE.replace(" (including servers)", "") + ESTABLISHED, "unknown:incomplete"),
+            ("P07", TABLE.replace("including", "excluding") + ESTABLISHED, "unknown:incomplete"),
+            ("P08", TABLE + "tcp4 0 0 192.0.2.19 *.* LISTEN", "unknown:invalid"),
+            ("P09", TABLE + "tcp4 0 0 *.65536 *.* LISTEN", "unknown:invalid"),
+            ("P10", TABLE + "tcp4 0 0 .18081 *.* LISTEN", "unknown:invalid"),
+            ("P11", TABLE + ESTABLISHED + "\ntcp46 0 0 *.18081", "unknown:invalid"),
+            ("P12", TABLE, "unknown:incomplete"),
+            ("P13", TABLE.replace("(state)", "(state) unexpected") + ESTABLISHED, "unknown:incomplete"),
+            ("P14", TABLE + "tcp4 0 0 *.abc *.* LISTEN", "unknown:invalid"),
+            ("P15", TABLE + "tcp4 0 0 *.18081 *.* garbage", "unknown:invalid"),
+        ]
+        for name, table, expected in cases:
+            with self.subTest(case=name):
+                actual = mac.field(mac.listeners, table, 18081)
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual, expected)
+
+    def test_review_media(self):
+        wifi = {"wifi": 1, "ethernet": 0}
+        wired = {"wifi": 0, "ethernet": 1}
+        for name, status, medium, expected in (
+                ("M01", "status: active", "Wi-Fi", wifi),
+                ("M02", "status: active", "Ethernet", wired),
+                ("M03", "status:  active", "Wi-Fi", wifi),
+                ("M04", "status:\tactive", "Ethernet", wired),
+                ("M05", "status: active  ", "Wi-Fi", wifi),
+                ("M06", "status: active", "Wi-Fi 2", "unknown:incomplete"),
+                ("M07", "status: active", "USB Wi-Fi", "unknown:incomplete"),
+                ("M08", "status: active", "Unrecognized", "unknown:incomplete"),
+                ("M09", "status:", "Wi-Fi", "unknown:invalid"),
+                ("M10", "status: active typo", "Ethernet", "unknown:invalid")):
+            with self.subTest(case=name):
+                raw = LOOP + EN.replace("status: active", status) + V4
+                info = mac.field(mac.interfaces, raw)
+                if expected == "unknown:invalid":
+                    self.assertEqual(info, expected)
+                else:
+                    self.assertEqual((info["en_active"], info["nonloop_active_ipv4"]), (1, 1))
+                ports = mac.hardware(PORTS.replace("Wi-Fi", medium))
+                self.assertEqual(mac.field(mac.active_media, raw, ports), expected)
+        with self.subTest(case="M11"):
+            self.assertEqual(mac.field(mac.active_media, LOOP + EN + V4, [("Wi-Fi", "en1"), ("Ethernet", "en1")]),
+                             "unknown:invalid")
+
+    def test_port_formats_and_incomplete_rows(self):
+        spaced = TABLE.replace(" ", "\t  ")
+        for protocol, local, foreign, state, expected in (
+                ("tcp6", "fe80::1%en1.18081", "*.*", "LISTEN", 1),
+                ("tcp6", "2001:db8::1.65535", "*.1", "ESTABLISHED", 0),
+                ("tcp4", "*.*", "*.*", "CLOSED", 0),
+                ("tcp4", "*.1", "*.*", "LISTEN", 0),
+                ("tcp4", "*.65535", "*.*", "LISTEN", 0),
+                ("tcp4", "*.18081", "192.0.2.22", "ESTABLISHED", "unknown:invalid"),
+                ("tcp6", "2001:db8:1234:56.18081", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp6", "fe80::1%.18081", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp6", "fe80::1%en1%en2.18081", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp4", "::1.18081", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp6", "192.0.2.19.18081", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp4", "192.0.2.19.", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp4", "192.0.2.19.private-fixture", "*.*", "LISTEN", "unknown:invalid"),
+                ("tcp4", "*.18081", "*.-1", "ESTABLISHED", "unknown:invalid"),
+                ("tcp4", "*.*", "*.*", "LISTEN", "unknown:invalid")):
+            with self.subTest(protocol=protocol, state=state, expected=expected):
+                row = f"{protocol} 0 0 {local} {foreign} {state}"
+                self.assertEqual(mac.field(mac.listeners, spaced + row, 18081), expected)
+
+    def test_media_status_and_duplicate_devices(self):
+        raw = LOOP + EN + V4
+        wifi = {"wifi": 1, "ethernet": 0}
+        ports = mac.hardware(PORTS + "\n\n" + PORTS)
+        self.assertEqual(mac.active_media(raw, ports), wifi)
+        conflict = mac.hardware(PORTS + "\n\n" + PORTS.replace("Wi-Fi", "Ethernet"))
+        self.assertEqual(mac.field(mac.active_media, raw, conflict), "unknown:invalid")
+        for status in ("", "status: inactive", "status: associated"):
+            with self.subTest(status=status):
+                modified = raw.replace("status: active", status)
+                info = mac.interfaces(modified)
+                self.assertEqual((info["nonloop_up_ipv4"], info["en_active"]), (1, 0))
+                self.assertEqual(mac.active_media(modified, ports), {"wifi": 0, "ethernet": 0})
+        no_up = raw.replace("UP,RUNNING", "RUNNING")
+        self.assertEqual(mac.interfaces(no_up)["en_active"], 0)
+        self.assertEqual(mac.active_media(no_up, ports), {"wifi": 0, "ethernet": 0})
+        both = raw + EN.replace("en1:", "en2:").replace(": active", ":\tactive") + V6
+        self.assertEqual(mac.interfaces(both)["en_active"], 2)
+        self.assertEqual(mac.active_media(both, ports + [("USB Ethernet", "en2")]), {"wifi": 1, "ethernet": 1})
+        for status in ("status: active\n\tstatus: active", "status: active\n\tstatus:",
+                       "status: unexpected", "status: active extra"):
+            with self.subTest(status=status):
+                modified = raw.replace("status: active", status)
+                self.assertEqual(mac.field(mac.interfaces, modified), "unknown:invalid")
+                self.assertEqual(mac.field(mac.active_media, modified, ports), "unknown:invalid")
+
     def test_command_failure_channels(self):
         cases = [(FileNotFoundError(), "missing_command"), (PermissionError(), "permission"),
                  (subprocess.TimeoutExpired("private fixture", 12), "unavailable"),

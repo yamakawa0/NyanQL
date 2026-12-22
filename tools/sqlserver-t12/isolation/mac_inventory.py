@@ -49,13 +49,10 @@ def match(value, pattern):
     return value
 
 
-def interfaces(raw):
+def interface_records(raw):
     if not raw.strip():
         raise Unknown("empty")
     blocks = re.split(r'\n(?=\S)', raw)
-    counts = dict.fromkeys(("interfaces", "up", "loopback_up", "nonloop_up_ipv4",
-                            "nonloop_up_ipv6", "nonloop_active_ipv4", "nonloop_active_ipv6",
-                            "tunnel_up", "bridge_up", "apple_peer_up", "en_active"), 0)
     seen = set()
     for block in blocks:
         header = re.fullmatch(r'([\w.-]+): flags=[0-9a-fA-F]+<([^>]*)> mtu \d+.*',
@@ -64,11 +61,16 @@ def interfaces(raw):
             raise Unknown("invalid")
         seen.add(header[1])
         flags = header[2].split(",")
-        status = re.findall(r'(?m)^\s*status:\s*(\S+)\s*$', block)
-        if len(status) > 1 or any(s not in {"active", "inactive", "associated"} for s in status):
-            raise Unknown("invalid")
+        status = None
         families = set()
         for line in block.splitlines()[1:]:
+            line = line.strip()
+            if re.match(r'status\b', line):
+                value = re.fullmatch(r'status:[ \t]+(active|inactive|associated)', line)
+                if not value or status is not None:
+                    raise Unknown("invalid")
+                status = value[1]
+                continue
             fields = line.split()
             if not fields or fields[0] not in {"inet", "inet6"}:
                 continue
@@ -82,6 +84,14 @@ def interfaces(raw):
             if parsed.version != (6 if family == "inet6" else 4):
                 raise Unknown("invalid")
             families.add(parsed.version)
+        yield header[1], flags, status, families
+
+
+def interfaces(raw):
+    counts = dict.fromkeys(("interfaces", "up", "loopback_up", "nonloop_up_ipv4",
+                            "nonloop_up_ipv6", "nonloop_active_ipv4", "nonloop_active_ipv6",
+                            "tunnel_up", "bridge_up", "apple_peer_up", "en_active"), 0)
+    for name, flags, status, families in interface_records(raw):
         counts["interfaces"] += 1
         if "UP" not in flags:
             continue
@@ -91,13 +101,12 @@ def interfaces(raw):
             continue
         for family in families:
             counts["nonloop_up_ipv" + str(family)] += 1
-            if status == ["active"]:
+            if status == "active":
                 counts["nonloop_active_ipv" + str(family)] += 1
-        name = header[1]
         counts["tunnel_up"] += bool(re.fullmatch(r'(utun|gif|stf|ipsec)\d+', name))
         counts["bridge_up"] += bool(re.fullmatch(r'bridge\d+', name))
         counts["apple_peer_up"] += bool(re.fullmatch(r'(awdl|llw)\d+', name))
-        counts["en_active"] += bool(re.fullmatch(r'en\d+', name) and status == ["active"])
+        counts["en_active"] += bool(re.fullmatch(r'en\d+', name) and status == "active")
     if not counts["loopback_up"]:
         raise Unknown("incomplete")
     return counts
@@ -120,36 +129,72 @@ def hardware(raw):
 
 
 def active_media(raw, ports):
-    active = set()
-    for block in re.split(r'\n(?=\S)', raw):
-        if re.search(r'(?m)^\s*status: active$', block) and 'UP' in block.split('<', 1)[1].split('>', 1)[0].split(','):
-            active.add(block.split(':', 1)[0])
-    devices = {name: port for port, name in ports}
-    for name in active:
-        if re.fullmatch(r'en\d+', name) and not re.search(r'Wi-Fi|AirPort|Ethernet',
-                                                           devices.get(name, ""), re.I):
+    devices = {}
+    for port, name in ports:
+        label = port.casefold()
+        if name in devices and devices[name] != label:
+            raise Unknown("invalid")
+        devices[name] = label
+
+    counts = {"wifi": 0, "ethernet": 0}
+    for name, flags, status, _ in interface_records(raw):
+        if "UP" not in flags or "LOOPBACK" in flags or status != "active":
+            continue
+        label = devices.get(name, "")
+        if label in ("wi-fi", "airport"):
+            counts["wifi"] += 1
+        elif re.fullmatch(r'(?:(?:built-in|thunderbolt|usb) )?ethernet|ethernet adapter \(en[0-9]+\)', label):
+            counts["ethernet"] += 1
+        elif not label and re.fullmatch(r'(?:awdl|llw|bridge|utun|gif|stf|ipsec)[0-9]+', name):
+            continue
+        else:
             raise Unknown("incomplete")
-    return {key: sum(name in active and bool(re.search(pattern, port, re.I)) for port, name in ports)
-            for key, pattern in (("wifi", r'^Wi-Fi$|^AirPort$'), ("ethernet", r'Ethernet'))}
+    return counts
+
+
+def endpoint_port(endpoint, protocol):
+    host, separator, service = endpoint.rpartition(".")
+    if not separator or not host:
+        raise Unknown("invalid")
+    if host != "*":
+        address, scoped, zone = host.partition("%")
+        if scoped and not re.fullmatch(r'[a-zA-Z0-9_-]+', zone):
+            raise Unknown("invalid")
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise Unknown("invalid")
+        if (scoped and ip.version != 6) or protocol not in (f"tcp{ip.version}", "tcp46"):
+            raise Unknown("invalid")
+    if service == "*":
+        return None
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', service) or int(service) > 65535:
+        raise Unknown("invalid")
+    return int(service)
 
 
 def listeners(raw, port):
     lines = raw.splitlines()
-    if len(lines) < 3 or not lines[0].startswith("Active Internet connections") or not re.match(
-            r'^Proto\s+Recv-Q\s+Send-Q\s+Local Address\s+Foreign Address\s+\(state\)', lines[1]):
+    if (len(lines) < 3 or lines[0].split() != "Active Internet connections (including servers)".split()
+            or lines[1].split() != "Proto Recv-Q Send-Q Local Address Foreign Address (state)".split()):
         raise Unknown("incomplete")
     count = 0
     for line in lines[2:]:
         parts = line.split()
-        if len(parts) != 6 or not re.fullmatch(r'tcp(?:4|6|46)', parts[0]) or not parts[1].isdigit() or not parts[2].isdigit():
+        if len(parts) != 6:
             raise Unknown("invalid")
-        endpoint = parts[3].rsplit('.', 1)
-        if len(endpoint) != 2 or (not endpoint[1].isdigit() and endpoint[1] != '*'):
+        protocol, recv_queue, send_queue, local, foreign, state = parts
+        if protocol not in ("tcp4", "tcp6", "tcp46") or not all(
+                re.fullmatch(r'[0-9]+', queue) for queue in (recv_queue, send_queue)):
             raise Unknown("invalid")
-        if parts[5] not in {"LISTEN", "CLOSED", "SYN_SENT", "SYN_RCVD", "SYN_RECEIVED", "ESTABLISHED",
-                            "CLOSE_WAIT", "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"}:
+        local_port = endpoint_port(local, protocol)
+        endpoint_port(foreign, protocol)
+        if state == "LISTEN" and local_port is None:
             raise Unknown("invalid")
-        count += parts[5] == "LISTEN" and endpoint[1] == str(port)
+        if state not in {"LISTEN", "CLOSED", "SYN_SENT", "SYN_RCVD", "SYN_RECEIVED", "ESTABLISHED",
+                         "CLOSE_WAIT", "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"}:
+            raise Unknown("invalid")
+        count += state == "LISTEN" and local_port == port
     return count
 
 
