@@ -1,6 +1,6 @@
 # 段階04 T12　NyanQLのAPI実行経路
 
-**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はb18c56fのレビューで受理済み。T12-Aは受理済み、Bでは既存Macのアプリ別受信制御を優先調査する。[B-1のMac確認器の指摘2件と取得範囲での調査](stage04-t12-environment.md#b1-accepted)は再レビュー受理。Mac・Windowsのユーザー実測は取得範囲で受理。T12-B1-03修正とMac管理者手順は受理済み。PF無効のため既存PF方式は採用保留。[HTTP通信のGo補完](#t12-http-pipe)はレビュー待ち。隔離環境は未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
+**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はb18c56fのレビューで受理済み。T12-Aは受理済み、Bでは既存Macのアプリ別受信制御を優先調査する。[B-1のMac確認器の指摘2件と取得範囲での調査](stage04-t12-environment.md#b1-accepted)は再レビュー受理。Mac・Windowsのユーザー実測は取得範囲で受理。T12-B1-03修正とMac管理者手順は受理済み。PF無効のため既存PF方式は採用保留。Mac・Windowsの実測転記と隔離案比較は受理済み。[HTTP補完の指摘2件](#t12-http-review)は修正済み・再レビュー待ち。隔離環境は未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
 
 開発指示書第10章T12の合格条件は、現行経路で参照・更新・失敗処理が機能し、公開出力スキーマと実出力が一致すること。開始コミットは `fc0f3aeb28308c410f134d72ebd3e5a752a6fab2`。開始時は `feature/sqlserver`、HEAD・追跡先・リモート先端一致、作業ツリーはクリーン。対象製品は段階03合格時の `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補識別値は `sqlserver-test-efb9386`。[試験計画](stage04-test-plan.md) ／ [作成者回答](clarifications-2026-12-03.md) ／ [段階03の完了判定とソース対応](stage03-summary.md)
 
@@ -407,6 +407,8 @@ Linux側ではGo通常・race・オーバーレイ、実WebSocket通信、固定
 
 ## HTTP SQL・JSON-RPC・MCP HTTPの通信処理を通すGo試験
 
+以下の12要求は4245ab9提出時の記録。初期化完了通知を含む13要求と異常対照の結果は[再レビュー提出記録](#t12-http-review)に示す。
+
 開始は `4b840f15923b5e39352a7a3fd21e771ed81b8013`。macOS 26.6 arm64、Go 1.27.4。試験クライアントの `http.Transport` は指定の試験用宛先だけを受け取り、`net.Pipe` の対向端を試験用Listenerに渡す。環境プロキシ・DNS・外部へのダイヤル・リダイレクト追跡は使用しない。製品の `newConfiguredHTTPServer`、`http.Server.Serve`、`newServiceHTTPHandler` を通し、HTTP/1.1の要求送信から本文を最後まで読み閉じるところまで確認した。OSのTCP待受けは0。試験のserverInfoは設定上の合成識別値である。[Go試験](../../main_test.go) ／ [製品HTTP入口](../../main.go)
 
 T12-Aの設定・SQL・JS・公開入力スキーマを読み込んだ。初期行はキー1「日本語」、キー2「O'Brien」。業務接続は一時SQLiteを読取り専用で開く。SQL Server方言で変換し、ドライバ境界でSQL、別引数の型・値・序数、列名、Rows解放を照合した。列型は計測器が `id=INT`、`label=NVARCHAR` を与え、行値はSQLiteのQueryから取得した。[設定](../../tools/sqlserver-t12/api.json) ／ [検索SQL](../../tools/sqlserver-t12/lookup.sql) ／ [固定入力スキーマ](../../tools/sqlserver-t12/input_schemas.json)
@@ -433,4 +435,68 @@ T12-Aの設定・SQL・JS・公開入力スキーマを読み込んだ。初期�
 
 **検証中の訂正。** 最初の2行検索でHTTP 500を検出した。既存の整数専用計測RowsがlabelにもINTを返していたため、試験用接続でT08の列別メタデータを再利用した。未登録RPCの期待本文は製品ソースと照合し、SQL files not foundに訂正した。MCP子API、直接SQLの引数については、int64と置いた初期の試験期待が各経路で不一致となり、float64の型・値・序数を照合して再実行した。製品の処理・固定SQLを変更する必要はなかった。
 
-**検証結果。** 新規Go 3件と関連既存13件は通常・raceで各16件成功、失敗・スキップ0。T12-AのPython 10件、T12-D射影14件、隔離確認器12件をMacで再実行し、36件成功、失敗・スキップ0。標準のGo起動時にツールチェーン取得用ロックを開けなかったため、既存のGo 1.27.4とモジュールキャッシュを明示してオフラインで実行した。リンク時にGoオブジェクトの対象macOS 13.0とリンク対象12.3の差の警告が出た。今回の実行環境は26.6で、古いmacOS上の互換性は今回の検証範囲外。go vet、gofmt、固定候補ZIPと本体のSHA-256、現行確認資材3件と過去236エントリーを照合。main_test.goの過去値は各受理時のGitオブジェクトと照合し、開始時点の本文もそのまま維持した。HTTP補完試験と方式の再比較はChatGPTレビュー待ち。B-2、B-3、C、Dの固定候補実同時要求は未実施で、T12全体・段階04全体は未判定。
+**検証結果。** 新規Go 3件と関連既存13件は通常・raceで各16件成功、失敗・スキップ0。T12-AのPython 10件、T12-D射影14件、隔離確認器12件をMacで再実行し、36件成功、失敗・スキップ0。標準のGo起動時にツールチェーン取得用ロックを開けなかったため、既存のGo 1.27.4とモジュールキャッシュを明示してオフラインで実行した。リンク時にGoオブジェクトの対象macOS 13.0とリンク対象12.3の差の警告が出た。今回の実行環境は26.6で、古いmacOS上の互換性は今回の検証範囲外。go vet、gofmt、固定候補ZIPと本体のSHA-256、現行確認資材3件と過去236エントリーを照合。main_test.goの過去値は各受理時のGitオブジェクトと照合し、開始時点の本文もそのまま維持した。4245ab9提出時の状態はHTTP補完試験・方式再比較のChatGPTレビュー待ち。B-2、B-3、C、Dの固定候補実同時要求は未実施で、T12全体・段階04全体は未判定。
+
+<a id="t12-http-review"></a>
+
+## T12-HTTP-01・02の修正と再検証
+
+開始コミットは `4245ab95dfd35656d7f109c4526d92ca2df8eb82`。開始時のfeature/sqlserver、追跡先、GitHub先端は一致し、作業ツリーはクリーンだった。ChatGPTはB1-03と管理者向け読取り手順の受理記録、Macの動的3範囲外・PF無効の実測転記、Windows実測記録、既存PF方式の採用保留、4方式の比較と採用条件を追加修正要求なしで受理した。Application Firewallは優先検討対象で、方式採用・隔離実証は保留。HTTPではnet.Pipeの基本構成、HTTP SQL・JSON-RPCの正常系、2要求の逆順応答、変換SQL・別引数・Rows解放・接続返却の計測方式が受理対象である。[Macの実測](stage04-t12-environment.md#b1-04) ／ [隔離方式の比較](stage04-t12-isolation.md#b1-alternatives)
+
+**ChatGPTの独立検証。** Linux・Python 3.12.16で変更6ファイルとGitオブジェクトの一致、main_test.goの既存部分維持と445行の追加を確認。T12-A 10件、T12-D射影14件、隔離確認器12件の計36件成功、スキップ0。固定SQLによるSQLite再現7件の期待行、MCPの正常・不正引数3条件と入力スキーマ、資材239エントリー、ローカルリンク・アンカー198件を照合した。JSONの誤受理はソースレビューとPythonによる解析順の再現で確認した。以下のGo実測はCodexがMacで実施したものであり、ChatGPT側のGo 1.27.4再実行はない。
+
+### T12-HTTP-01　受信本文の構文と期待値の比較
+
+開始コミットのGoソースを一時オーバーレイで実行した。同じ不正JSON試験の応答だけを差し替え、受信処理と期待値比較のどちらが最初のエラーを返したかを記録した。旧試験の判定は3条件とも通過した。
+
+| 対向の応答 | 修正前（比較用期待値は空文字列） | 修正後の実測 |
+| --- | --- | --- |
+| `{` | 受信本文の解析がSyntaxError。意図した検出 | 同じ受信側のSyntaxErrorを検出、受信1・後続0 |
+| `{}` | 本文の解析は成功。空の期待値のSyntaxErrorを誤受理 | 本文の解析は成功、固定RPC期待値との不一致で停止。受信1・後続0 |
+| 正常な固定JSON-RPC応答 | 本文の解析は成功。空の期待値のSyntaxErrorを誤受理 | 正しい固定期待値との完全一致を2回確認。対向が2要求を受信し、両ハンドラが終了 |
+| 正常な固定JSON-RPC応答＋意図的に空の期待値 | 上記の誤受理条件 | 期待値の解析失敗に分類。受信本文の構文異常は検出せず、受信1・後続0 |
+
+不正JSONの判定には受信本文の解析段階と `*json.SyntaxError` の両方を要求する。ヘッダー受信前の期限、ヘッダーを受信した後の本文読取り期限、宣言長に満たない本文のEOFをそれぞれ照合した。要求ID違い、返却値違い、別の拒否理由、拒否応答への成功値混入も対向の受信は各1件。11条件のうち正常2応答が1条件、停止が10条件で、異常後の追加要求・再送はいずれも0件だった。[Go試験と受信・比較処理](../../main_test.go)
+
+### T12-HTTP-02　初期化完了通知
+
+MCP 2025-11-25では、初期化成功後にクライアントがIDなしの `notifications/initialized` を送り、以降のHTTP要求には交渉済みの版を指定する。Streamable HTTPで受理した通知の応答はHTTP 202・本文0バイト。製品の `handleMCPNotification`、既存のstdio試験とT12-A予行の通知送信も照合した。[MCP Lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) ／ [MCP Transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) ／ [製品の通知処理](../../main.go) ／ [T12-A予行](../../tools/sqlserver-t12/offline.py)
+
+修正前のGo試験では、対向でinitialize、tools/list、tools/call 3回を受信し、完了通知は0件のまま成功した。修正後は以下の13通信を受信した。MCPの受信順はHTTP対向の記録を各応答の直後に検査した。
+
+| 順 | 経路と結果 | 通信 | Query |
+| --- | --- | ---: | ---: |
+| 1〜3 | HTTP SQLの2行、0行、入力拒否 | 3 | 2 |
+| 4〜5 | JSON-RPCの正常、未登録メソッド | 2 | 1 |
+| 6 | MCP initialize。要求ID、protocolVersion、capabilities、serverInfoが固定期待値と一致 | 1 | 0 |
+| 7 | 初期化完了通知を1回受信。IDなし・本文はjsonrpcとmethodの2項目。POST、交渉済み版2025-11-25、指定Origin、Acceptの2媒体型、Content-Typeを照合。HTTP 202で本文を最後まで読み、0バイト、Close成功 | 1 | 0 |
+| 8〜11 | tools/list、子SQL APIの正常応答、入力拒否、直後の直接SQLによる回復。公開スキーマ、両MCP表現と固定値が一致 | 4 | 2 |
+| 12〜13 | JSON-RPC並行2要求。両到達後にR、Lの順で解放。ID・行値とも一致 | 2 | 2 |
+| 計 | HTTP SQL 3、JSON-RPC 4、MCP HTTP 6 | 13 | 7 |
+
+通知のExecと使用中DB接続はいずれも0。全13通信ではExec 0、Rows解放7、各要求後の使用中接続0。HTTP接続・Serveを回収し、プール終了後の残存接続0を確認した。
+
+| 通知に関する異常対照 | 対向で最後に受信したもの／停止理由 |
+| --- | --- |
+| 通知応答HTTP 200 | 通知1回。ステータス不一致で停止 |
+| HTTP 202＋空白1バイト | 通知1回。本文長不一致で停止 |
+| 通知の送信漏れ | initialize直後にtools/listが到着し、順序不一致で停止 |
+| 通知の重複 | 2通目の通知で停止。tools/list未送信 |
+| 通知とtools/listを交換 | tools/listの到着時に停止。後に予定した通知は未送信 |
+| initialize応答の能力値を変更 | initializeの期待値不一致で停止。通知は未送信 |
+
+6条件とも同じ送信・判定ループを使用し、後続のtools/call受信0、業務Query・Exec 0、使用中DB接続0を確認した。順序異常は試験側が実際の受信履歴から検出した。製品に通知順の強制を追加したという判定は行わない。
+
+### Macでの回帰・反復結果
+
+| 検証 | 結果 |
+| --- | --- |
+| Go 1.27.4 darwin/arm64、通常・race | 前回の関連16件と既存のstdioライフサイクル試験1件。各17件成功、失敗・スキップ0 |
+| 並行HTTP・異常停止・接続回収の反復 | TestT12PipeHTTPとTestT12PipeFailuresを追加で通常・race各10反復。各モードで親試験20実行、サブテスト170実行成功。停止残り・間欠失敗なし |
+| 修正後のコードに対する差し替え確認 | 一時オーバーレイで不正JSONケースの本文を再び差し替えた。空オブジェクトでは期待値不一致、正常RPCでは対向受信2件となり、どちらも不正JSON試験が期待どおり失敗した。送信ループを常に1回にした対照でも正常2応答試験が受信1件で失敗した |
+| Python | T12-A 10件、T12-D射影14件、隔離確認器12件。36件成功、失敗・スキップ0 |
+| 静的検査・同一性 | go vet、gofmt、git diff --checkに問題なし。14一覧239エントリーのSHA-256一致。過去のmain_test.goは各一覧の受理時Gitオブジェクトで照合。関連5文書のローカルリンク204件（うちアンカー112件）を確認 |
+
+修正前の誤通過と意図した差し替え対照の失敗を上に記録した。最終回帰は全件成功。Macのリンク時には従来同様にGoオブジェクトとリンク対象macOSの版の差を示す警告が出た。試験ではOS上のTCP待受け、固定候補のHTTP起動、実SQL Server接続を行っていない。
+
+**T12-HTTP-01・02修正済み、HTTP補完試験はChatGPT再レビュー待ち。** B-2・B-3・Cと固定候補の実同時要求は未実施。段階03とT08〜T11は指定範囲で合格、T12-AとT12-Dの既存追加経路は受理済み。射影調査は受理済みで案1に決定した。T02-Bの残件と本体1ファイル化は保留、T12-D・T12・段階04全体は未判定、段階05は未着手。
