@@ -1,8 +1,8 @@
-# 段階04 T13-B-1　PostgreSQL回帰試験の準備とオフライン検証
+# 段階04 T13-B　PostgreSQL回帰試験
 
-**B-1はChatGPTレビュー待ち。実PostgreSQL試験は未承認・未実施・未判定。** 既存PostgreSQL用の設定、2Way SQL、公開応答、確定行をR08の対象とする。今回の比較対象は基準版 `f92cf355f44ee687e35422d23a89cde369c69414` と固定製品 `efb9386a678aeb4180381e5455aa9d9f6e10e0a8` のGitソース。将来の実DB比較には保管済み基準バイナリと固定候補 `sqlserver-test-efb9386` を用いる。[T13の進捗とAの正式比較](stage04-t13.md) ／ [実行器と固定期待値](../../tools/sqlserver-t13-postgres/pg_offline.py)
+**B-1はChatGPTレビュー受理済み。B-2は実DB試験資材作成・オフライン検証完了、ChatGPTレビュー待ち。** 専用クラスタの環境選定・利用承認は完了。実PostgreSQL比較は資材受理後に実施予定で、B全体は未判定。[B-2の実施条件](#t13-b2) 既存PostgreSQL用の設定、2Way SQL、公開応答、確定行をR08の対象とする。今回の比較対象は基準版 `f92cf355f44ee687e35422d23a89cde369c69414` と固定製品 `efb9386a678aeb4180381e5455aa9d9f6e10e0a8` のGitソース。将来の実DB比較には保管済み基準バイナリと固定候補 `sqlserver-test-efb9386` を用いる。[T13の進捗とAの正式比較](stage04-t13.md) ／ [実行器と固定期待値](../../tools/sqlserver-t13-postgres/pg_offline.py)
 
-## Macの読取り専用調査と環境候補
+## B-1で行ったMacの読取り専用調査と当時の環境候補
 
 macOS 26.6 ARM64で一般ユーザーから確認した。Homebrewの `postgres`、`initdb`、`pg_ctl`、`psql`、`pg_config`、`createdb`、`pg_isready` は7件とも14.12。共有ディレクトリに初期化用のpostgres.bkiなどがある。`pg_isready` も版表示だけを使用した。一時領域の空きは調査時約7 GiB。実行ファイル名だけを集計した時点でpostgres/postmasterに該当するプロセスが7件あった。クラスタ数、実行中サーバーの版、用途、接続先や負荷は未確認。既存サービスの設定・認証・データを調べる必要はない。
 
@@ -68,4 +68,91 @@ python3 -B -m unittest discover -s tools/sqlserver-t13-postgres
 
 B一覧7件のSHA-256は `8bafb9373b332e877bd98845189905dc6dcecfc3a3bb82b6dbd885f87cd6834e`。今回のA一覧11件、受理コミット1803966のA一覧11件と既存14一覧239エントリーを照合した。既存の受理時点のmain_test.goは各Gitオブジェクトから検証する。[B資材一覧](../../tools/sqlserver-t13-postgres/assets.sha256)
 
-次の判断は、ChatGPTの準備レビュー後、第一候補の一時クラスタ構築と実DB比較を承認するかどうか。現時点で既存サービスの調査拡大・変更、外部接続、配布候補の再作成は不要。T13-C・D、段階05には着手していない。
+B-1提出時は第一候補の利用承認を待っていた。12月23日に以下のとおり決定した。T13-C・D、段階05には着手していない。
+
+<a id="t13-b2"></a>
+
+## T13-B-2　正式比較に使う資材と実施条件
+
+**2026年12月23日、ユーザーは旧版互換性試験に限り、開発用Macの既設PostgreSQL 14.12の専用一時クラスタを選定し、構築・初期化・実DB比較・停止・削除と、その範囲内の検証を承認した。** PostgreSQL 14の公式サポート終了日は2026年11月12日、最終マイナー版は14.25。サポート終了を認識したうえでのユーザー判断である。追加費用は発生させない。実行開始の残る条件はB-2資材のChatGPTレビュー受理。同じ目的・対象・範囲の再承認は不要。[PostgreSQL公式のサポート期間](https://www.postgresql.org/support/versioning/)
+
+### 受理した前回の証跡
+
+ChatGPTはコミット `3aecab62906b255ab3266e1cbdb17dc02a2e4d4e` のA-01・02の受理記録、A-03のURI修正、B-1の準備・Go単体・オフライン検証を追加修正要求なしで受理した。Aは指定Macで合格。Windows実ファイルでの操作はT14へ引き継ぐ。
+
+ChatGPTのLinux独立検証ではGitHubの12変更ファイル、差分とGitオブジェクト、B-1の7資材・更新後Aの11資材・受理時Aの11資材・既存14一覧239エントリー、ローカルリンク130件（アンカー73件）が一致した。Python回帰59件とT12-D異常対照の追加5反復が成功。SQLite 3.55.0の4実ファイルでSELECT成功、主DBのUPDATEをSQLITE_READONLYで拒否、元値維持、意図しない作成0件を確認した。先のMacでのT12-D期限不一致の根本原因は未確定。
+
+Linuxでは13群・23起動・70業務要求、正常61（回復9を含む）・期待拒否9、Query 45・Exec 29の計画を独立に展開した。固定SQL74文のうちPostgreSQL固有の6文を除く68文をSQLiteで検算し、Txを再構成して70要求後の期待行を確認した。MCP両表現の変更210条件、SQL・方式・引数の変更296条件、接続先情報の変更142条件の合計648条件を**判定器への合成入力**として拒否。Go通常・race、Mac固定候補・Mac原本、Windows実機、実PostgreSQLの直接確認・再実行はこのLinuxレビューの対象外。
+
+### 専用クラスタと所有確認
+
+- 実行器は一般ユーザーのMac ARM64、レビュー対象のブランチ・HEAD・追跡先とクリーンな作業ツリーを確認する。結果保管ディレクトリを非待機で排他ロックし、実行ごとに0700の新しい結果ディレクトリと短い作業ルートを作る。過去の原本・データを再利用しない。
+- Homebrewの固定導入先で4ツールの実体・14.12の版を確認し、実行時ハッシュを記録する。データ、Unixソケット、ホームを分離し、所有UID・実体・モード・デバイス／inodeを確認する。初期化はUTF-8・Cロケール。サーバーは親の直接の子として起動し、UTC、空のlisten_addresses、専用Unixソケットだけ、ポート番号55431、ランダムなクラスタ名を指定する。同じ番号でもソケットのディレクトリは回ごとに異なる。既存サービスの探索・起動・停止は行わない。
+- 全体20分、管理コマンド30秒、SQL文10秒、MCP要求20秒、観測器応答15秒の期限を区別する。空き1 GiB以上、専用領域1 GiB以下を管理操作・業務要求の境界で確認し最小空きと最大観測使用量を記録する。これらは境界での監視であり、OSのディスククォータではない。
+- 管理・製品・観測プロセスに渡す環境を組み立て直す。既存ホーム、PGDATA、PGHOST、PGPORT、PGSERVICE、PGPASSFILE等を継承しない。HBAはUnixのSCRAM-SHA-256だけを許可する。固定lib/pq v1.10.9にはSCRAM認証処理がある。資格情報は回ごとの乱数からDSNと互換の英数字で生成する。初期化・管理用ファイルと製品設定は0600。管理SQLと観測器設定はstdinで渡し、SQLログ・コマンド引数・結果原本に秘密値を残さない。[PostgreSQL 14の認証](https://www.postgresql.org/docs/14/auth-password.html)
+- 2版×13群に別の専用DBを作り、各DBに管理所有のfixtureスキーマと2表、群固有の製品・観測ロールを用意する。既定DBと専用DBのPUBLICのCONNECT／TEMP等、publicスキーマの権限を明示的に取り消す。製品はfixtureのUSAGE、2表のSELECT、itemsのINSERT／UPDATE／DELETEのみ。観測ロールはUSAGE・SELECTのみ。search_pathはfixture,pg_catalog。ロール属性、他DBへのCONNECT、TEMP・CREATE、各表の権限を管理側で照合する。[PG14の既定権限](https://www.postgresql.org/docs/14/ddl-priv.html) ／ [スキーマと検索パス](https://www.postgresql.org/docs/14/ddl-schemas.html)
+- 初期化直後のpg_controldataのsystem identifierを起点にする。ローカル所有、直系子のPID・postmaster.pid、ソケットの実体を再確認し、各管理SQLの前に同じ管理セッションでdata_directory・system identifier・クラスタ・DB・ロール・版・接続方式等を照合する。DB・スキーマ・items・typedの所有とOIDを記録する。[クラスタ管理](../../tools/sqlserver-t13-postgres/live/cluster.py) ／ [DB・ロール・観測接続の準備](../../tools/sqlserver-t13-postgres/live/fixture.py)
+
+### 配布バイナリの比較とB08の接続先照合
+
+保管済み基準版（v1.0.25）、固定候補（sqlserver-test-efb9386）、ZIPのSHA-256を[正式比較時の値](stage04-t13.md)と再照合した。B-1の計測器入りバイナリは使用しない。B-2のGo観測器だけを固定lib/pq・Go 1.27.4からオフラインでビルドし、その実行時ハッシュを別に記録する。
+
+1. 起動前に当該製品ロールのセッションが0件であることを確認。MCP初期化・版・ツール一覧の照合後、管理側から当該DB・製品ロールのUnix接続の正のバックエンドPIDを一つだけ取得する。保持した観測専有接続でもDB・ロール・スキーマ・表OID・クラスタ・版・ソケットとPIDを確認する。
+2. 毎起動の要求ID 3で、**その製品プロセス**の直接SQLからDB・ロール・スキーマ・版・OID・ソケット・PIDと観測側との相違を照合する。成立した場合だけセッションのapplication_nameに要求固有の識別値を設定し、SQL結果 `[{"ok":1}]`（10バイト）を返す。MCP両表現を検査し、管理側で同じPIDの識別値も再確認する。誤った成功応答だけでは進まない。B08のmaxBytes=10、maxRows=1の設定は該当群でそのまま適用する。
+3. 各版の接続確認は23要求。業務は別集計の70要求で、ID 4から各起動内で順番に送る。期待値は上のB01〜B08表を使う。実測DB名・ロール・PID等は個別に妥当性を確認した後、その接続先一致の判定を版間で比較する。各要求の送信状態・有効な応答受信・固定応答・更新イベント／原因、独立専有接続で読んだ全確定行を対応付ける。各版の固定期待値に先に合致することを要求する。
+4. 各版の最初の群では、独立した固定lib/pqで14列の列名・DB型・ScanType・実際のGo型・値を検査する。別の製品権限の計測接続で既存キー1の違反、pq.Errorの23505・制約名・固定メッセージ一致とRollbackを照合し、初期行の維持を再確認して閉じる。これらは固定候補の公開応答や業務70要求とは別の証跡。B-1のQuery 45・Exec 29もオフラインのドライバ境界での計測である。[Go観測器](../../tools/sqlserver-t13-postgres/live/observer/main.go)
+
+### 停止・後始末・未実施事項
+
+最初の異常で新しい業務要求を止め、送信済み・送信不明の書込みを再送しない。結果には版・群・ケース・経路・要求ID、未送信／不明／送信済み、stdoutの到着と有効応答受信を区別して記録する。公開応答の不一致では固定フィールドと差の種類、観測値では未知の値を伏せた行集合を残す。可能な場合だけ製品回収後・観測器同期確認後に独立した診断読取りを1回行う。
+
+製品と観測器の終了／回収、管理用子プロセスの終了、秘密ファイル削除、クラスタ停止・ソケット解放・専用領域削除を個別に記録する。所有を再確認した直系のpostgresだけにfast shutdownを要求する。終了0・PIDファイル消失・ソケット領域が空・停止後のsystem identifier一致を確認してからデータを削除する。初期化や所有、停止を確認できない場合はデータを残す。結果のfirst_failureとcleanup_failure、privacyとcleanupを独立に扱う。権限制限や所有不明時は原本と専用領域名を保持し、停止箇所と残存物を報告する。既存クラスタの一括停止・掃除は行わない。
+
+**今回の実PostgreSQL比較は0回。** 実際の認証、起動後の実設定・権限、両PID、Scan値と制約違反、70要求×2の公開応答と確定行、実サーバーの停止・削除はレビュー後に初めて確認する。現在のユーザー作業は不要。T13-B全体、T13全体、段階04全体は未判定。T13-C・D、段階05は未着手。T02-B、T12の隔離実証、製品Goソース1ファイル化の保留も継続する。
+
+### B-2のMacオフライン実測
+
+| 検証 | 実測結果 |
+| --- | --- |
+| B-2親実行器、OSパイプと模擬製品 | 各版13群・23起動、接続先照合23要求、業務70要求。正常61（回復9を含む）、期待拒否9、要求直後の行照合70。両版間の差異0。ここでのPID・DB行・応答は試験用の合成値。 |
+| B08の接続先照合 | 固定SQLの判断式をSQLiteで独立に評価。正常時だけ10バイトの結果と識別値の設定が成立した。DB・ロール・スキーマ・版・ソケット・OID・PID等14項目を一つずつ変更すると0行、識別値の設定0回。模擬製品が正しい応答だけを返して識別値を設定しない場合、識別値不一致で業務0件。 |
+| 送信・応答・観測 | 両版で同じ誤った結果、更新件数違い、部分成功、違反原因の欠落、Rollback対象の残存、回復失敗、秘密値混入を検出。応答なしの期限超過では送信済み、送信途中の切断では送信不明を記録。模擬製品の受信履歴で後続の業務要求と再送0件。 |
+| 管理と後始末 | 既存PG環境変数の除外、所有者・PID・ソケット・system identifier・接続方式の相違、容量・期限の超過、観測器の同期喪失を確認。所有未確認時の停止・削除を抑止し、停止失敗／削除失敗を区別。平文資格情報の削除とクラスタ削除を別に判定し、最初の失敗理由と後始末結果を分離した。管理用の実行ファイル・ソケット・SQLの応答は模擬。 |
+| 回帰 | Python既存59件とB-2の18件、計77件成功。B-2の18件は最終資材で3反復成功。Go関連は通常・raceとも16トップレベル、サブテスト込み各76件成功。B-1計測バイナリの通常・race予行でも、各版23起動、正常61、期待拒否9、回復9、Query 45、Exec 29が一致。 |
+| 静的検査とビルド | 観測器を通常・race付きでビルド。実行器の専用ビルド処理でも、既取得のGo 1.27.4・lib/pq v1.10.9でコンパイルした。go vet、gofmt、Python構文、流用するJS・JSONの構文を確認。 |
+
+PostgreSQL 14.12のソース照合で、`unix_socket_directories` は一般ロールによる設定値の参照が制限されることが分かった。製品・観測ロールへの権限追加は不要。ディレクトリの設定値と実体は管理側で照合し、両クライアントはその専用パスを指定する。各セッションではサーバー・クライアントのIPアドレスがともにNULLであることを、クラスタ名・DB・OID・PIDと合わせて検査する。修正後に模擬対照と観測器ビルドを再実施した。[PostgreSQL 14.12の設定定義](https://github.com/postgres/postgres/blob/REL_14_12/src/backend/utils/misc/guc.c)
+
+検証中、既設ツールが版に付ける `(Homebrew)` を判定できず、事前確認で停止した。固定版14.12と実体パスの照合を維持し、この配布元表記を扱うよう修正した。新しいPython試験のモジュール名が既存試験と衝突したため、B-2側を改名して再実行した。既定のGo起動ではツールチェーンのキャッシュに書き込めず、既取得の1.27.4とモジュールキャッシュを明示して検証した。
+
+B-2一覧はB-1の受理済み一覧と新規6ファイルの計7件。SHA-256は `a837428dbd2f9ca197557dfc3a22b5f4066bf6bbb4493a63052d1ce21acb993a`。B-1一覧7件、更新後と受理時のA一覧各11件、既存14一覧239エントリーを照合する。[B-2資材一覧](../../tools/sqlserver-t13-postgres/live/assets.sha256) ／ [比較実行器](../../tools/sqlserver-t13-postgres/live/compare_live.py) ／ [業務・接続先の回帰](../../tools/sqlserver-t13-postgres/live/test_pg_sessions.py) ／ [管理・観測器の回帰](../../tools/sqlserver-t13-postgres/live/test_control.py)
+
+### 追試手順
+
+リポジトリのルートで行うB-2のオフライン回帰は次の1行。PostgreSQLサービスを必要としない。
+
+```sh
+python3 -B -m unittest discover -s tools/sqlserver-t13-postgres/live
+```
+
+次のコマンドは**B-2資材のChatGPTレビュー受理後**に、ローカルCodexが実比較を行うためのもの。入力するのは受理対象の完全なGitコミットハッシュ。プロセスの終了コードと表示された新規 `t13-b-live-*/result.json` を対にして確認する。
+
+```sh
+(
+  set -eu
+  cd "$HOME/workspace/codex/NyanQL"
+  printf 'ChatGPTが受理したB-2コミットの完全ハッシュを入力してください\n'
+  IFS= read -r reviewed
+  module_cache=/private/tmp/nyanql-t07-go.WAnSJckb/modules
+  "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -B \
+    tools/sqlserver-t13-postgres/live/compare_live.py \
+    --reviewed-commit "$reviewed" \
+    --baseline /private/tmp/nyanql-t13.maonaZ05/baseline \
+    --go "$module_cache/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin/go" \
+    --module-cache "$module_cache"
+)
+t13_b_exit=$?
+printf 'T13_B_exit=%s\n' "$t13_b_exit"
+```
+
+終了時の停止・削除は実行器が行う。異常時は結果の最後の群・要求、送信状態、確定行、回収・停止・削除の各判定を確認する。資材欠落、実行環境の権限制限、所有不一致があれば、対象と停止位置を記録し、必要な対応をユーザーに報告する。結果原本はGit管理外の保管先に残す。
