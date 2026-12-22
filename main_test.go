@@ -23916,3 +23916,187 @@ func TestT12DStopsBeforeRoutes(t *testing.T) {
 		t.Fatal("接続先正常対照")
 	}
 }
+
+// SQL Server用に変換されたSQLと固定ドライバの引数検査を通った値で、SQLiteの実際のSELECTを行う。
+type t12CheckQuery struct {
+	sql     string
+	args    []driver.NamedValue
+	columns []string
+	values  [][]driver.Value
+	closed  int
+}
+
+type t12CheckProbe struct {
+	*r06Connector
+	queries []*t12CheckQuery
+}
+
+func (p *t12CheckProbe) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := p.r06Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &t12CheckConn{conn.(*r06Conn), p}, nil
+}
+
+type t12CheckConn struct {
+	*r06Conn
+	probe *t12CheckProbe
+}
+
+func (c *t12CheckConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	call := &t12CheckQuery{sql: query, args: append([]driver.NamedValue(nil), args...)}
+	c.probe.queries = append(c.probe.queries, call)
+	rows, err := c.SQLiteConn.QueryContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	call.columns = append([]string(nil), rows.Columns()...)
+	return &t12CheckRows{r06SQLiteIntRows{rows}, call}, nil
+}
+
+type t12CheckRows struct {
+	r06SQLiteIntRows
+	call *t12CheckQuery
+}
+
+func (r *t12CheckRows) Next(dst []driver.Value) error {
+	err := r.Rows.Next(dst)
+	if err == nil {
+		r.call.values = append(r.call.values, append([]driver.Value(nil), dst...))
+	}
+	return err
+}
+
+func (r *t12CheckRows) Close() error {
+	err := r.Rows.Close()
+	if err == nil {
+		r.call.closed++
+	}
+	return err
+}
+
+func TestT12CheckSQL(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.db")
+	fixture, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := fixture.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := fixture.Exec("CREATE TABLE policy(input_ok INT, output_ok INT); INSERT INTO policy VALUES(1,1)"); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &t12CheckProbe{r06Connector: &r06Connector{sqlitePath: (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}).String()}}
+	pool := sql.OpenDB(probe)
+	pool.SetMaxOpenConns(1)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() {
+		db, dbType = oldDB, oldType
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	writeTestFile(t, filepath.Join(dir, "api.json"), `{"checked":{"sql":["business.sql"],"paramCheck":"input.js","outCheck":"output.js"}}`)
+	writeTestFile(t, filepath.Join(dir, "input.sql"), `SELECT input_ok AS allowed FROM policy WHERE /*tag*/'x' = 'entry' AND /*ticket*/0 = 17`)
+	writeTestFile(t, filepath.Join(dir, "business.sql"), `SELECT CAST(/*base*/0 AS INT) + CAST(/*increment*/0 AS INT) AS display_id`)
+	writeTestFile(t, filepath.Join(dir, "output.sql"), `SELECT output_ok AS publish FROM policy WHERE /*seen*/0 IN (107,108) AND /*channel*/'x' = 'web'`)
+	writeTestFile(t, filepath.Join(dir, "input.js"), `
+const rows = nyanRunSQL("./input.sql", {tag: nyanAllParams.tag, ticket: nyanAllParams.ticket});
+if (!Array.isArray(rows) || rows.length !== 1 || ![0,1].includes(rows[0].allowed)) throw new Error("入力検査の行または型");
+rows[0].allowed === 1 ? {success:true,status:200,result:"input-ok"} : {success:false,status:403,error:"input-denied"};`)
+	writeTestFile(t, filepath.Join(dir, "output.js"), `
+const business = JSON.parse(nyanAllParams.nyan_output.body).result;
+if (!Array.isArray(business) || business.length !== 1 || !Number.isInteger(business[0].display_id)) throw new Error("業務結果の行または型");
+const rows = nyanRunSQL("./output.sql", {seen: business[0].display_id, channel: nyanAllParams.channel});
+if (!Array.isArray(rows) || rows.length !== 1 || ![0,1].includes(rows[0].publish)) throw new Error("出力検査の行または型");
+rows[0].publish === 1 ? {success:true,status:200} : {success:false,status:409,error:"output-denied"};`)
+	cfg, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		inputSQL  = "SELECT input_ok AS allowed FROM policy WHERE @p1 = 'entry' AND @p2 = 17"
+		bodySQL   = "SELECT CAST(@p1 AS INT) + CAST(@p2 AS INT) AS display_id"
+		outputSQL = "SELECT output_ok AS publish FROM policy WHERE @p1 IN (107,108) AND @p2 = 'web'"
+		allowed   = `{"success":true,"status":200,"result":[{"display_id":107}]}`
+	)
+	for _, tc := range []struct {
+		name                    string
+		inputOK, outputOK, base int
+		checkOnly               bool
+		queries, status         int
+		body                    string
+	}{
+		{"allow", 1, 1, 7, false, 3, 200, allowed},
+		{"input_denied", 0, 1, 7, false, 1, 403, `{"success":false,"status":403,"error":"input-denied"}`},
+		{"recover_input", 1, 1, 7, false, 3, 200, allowed},
+		{"output_denied", 1, 0, 7, false, 3, 409, `{"success":false,"status":409,"error":"output-denied"}`},
+		{"recover_output", 1, 1, 8, false, 3, 200, `{"success":true,"status":200,"result":[{"display_id":108}]}`},
+		{"check_only", 1, 0, 7, true, 1, 200, `{"success":true,"status":200,"result":"input-ok"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 同じHTTP入力に対し、別接続で用意した判定行だけを変えて許可と拒否を比較する。
+			if _, err := fixture.Exec("UPDATE policy SET input_ok=?, output_ok=?", tc.inputOK, tc.outputOK); err != nil {
+				t.Fatal(err)
+			}
+			params := map[string]any{"tag": "entry", "ticket": 17, "base": tc.base, "increment": 100, "channel": "web"}
+			if tc.checkOnly {
+				params["nyan_mode"] = "checkOnly"
+			}
+			body, err := json.Marshal(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/checked", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			res := httptest.NewRecorder()
+			probe.queries = nil
+			handleRequestWithSnapshot(cfg.Snapshot, res, req)
+
+			if len(probe.queries) != tc.queries || probe.execCalls != 0 {
+				t.Fatalf("Query=%d（期待%d）, Exec=%d（期待0）", len(probe.queries), tc.queries, probe.execCalls)
+			}
+			want := []struct {
+				sql           string
+				first, second any
+				column        string
+				value         int
+			}{
+				{inputSQL, "entry", int64(17), "allowed", tc.inputOK},
+				{bodySQL, float64(tc.base), float64(100), "display_id", tc.base + 100},
+				{outputSQL, int64(tc.base + 100), "web", "publish", tc.outputOK},
+			}
+			for i, got := range probe.queries {
+				step := want[i]
+				args := []driver.NamedValue{{Ordinal: 1, Value: step.first}, {Ordinal: 2, Value: step.second}}
+				if got.sql != step.sql || !reflect.DeepEqual(got.args, args) || got.closed != 1 {
+					t.Fatalf("Query %d: SQL=%q 引数=%#v (%T, %Tを期待) Rows解放=%d、期待SQL=%q 引数=%#v", i+1, got.sql, got.args, step.first, step.second, got.closed, step.sql, args)
+				}
+				if !reflect.DeepEqual(got.columns, []string{step.column}) || !reflect.DeepEqual(got.values, [][]driver.Value{{int64(step.value)}}) {
+					t.Fatalf("Query %d の返却列=%v 行=%#v、期待列=%s 値=%d (int64)", i+1, got.columns, got.values, step.column, step.value)
+				}
+			}
+			if stats := pool.Stats(); stats.InUse != 0 || stats.Idle != 1 {
+				t.Fatalf("要求終了時に接続未返却: %+v", stats)
+			}
+			if tc.status >= 400 && bytes.Contains(res.Body.Bytes(), []byte("display_id")) {
+				t.Fatalf("HTTP=%d JSON=%s に非公開の業務結果が混入", res.Code, res.Body.Bytes())
+			}
+			got := decodeTestJSONObject(t, res.Body.Bytes())
+			if res.Code != tc.status || !reflect.DeepEqual(got, decodeTestJSONObject(t, []byte(tc.body))) {
+				t.Fatalf("HTTP=%d JSON=%s、期待HTTP=%d JSON=%s", res.Code, res.Body.Bytes(), tc.status, tc.body)
+			}
+			t.Logf("Query=%d Exec=0 Rows解放=%d 接続使用中=0 HTTP=%d JSON=%s", tc.queries, tc.queries, res.Code, res.Body.Bytes())
+		})
+	}
+}
