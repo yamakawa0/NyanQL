@@ -1,13 +1,13 @@
 # 段階04 T12　NyanQLのAPI実行経路
 
-**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はレビュー待ち。T12-Aは受理済み、Bは計画受理・Windows検証端末候補あり・隔離環境未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
+**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はb18c56fのレビューで受理済み。T12-Aは受理済み、Bは既存Mac・Windows実機が第一候補で[B-1の準備・オフライン検証](stage04-t12-environment.md)がレビュー待ち、隔離環境未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
 
 開発指示書第10章T12の合格条件は、現行経路で参照・更新・失敗処理が機能し、公開出力スキーマと実出力が一致すること。開始コミットは `fc0f3aeb28308c410f134d72ebd3e5a752a6fab2`。開始時は `feature/sqlserver`、HEAD・追跡先・リモート先端一致、作業ツリーはクリーン。対象製品は段階03合格時の `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補識別値は `sqlserver-test-efb9386`。[試験計画](stage04-test-plan.md) ／ [作成者回答](clarifications-2026-12-03.md) ／ [段階03の完了判定とソース対応](stage03-summary.md)
 
 | 区分 | 第10章・既存計画との対応 | 到達点 |
 | --- | --- | --- |
 | A | 7経路のR04入力・R05実行と応答・R06型・R07 Tx、スキーマと実出力 | 設定をロードしてGoのハンドラ・内部呼出し・JS・ドライバ境界を計測。固定候補ではstdioと一時SQLiteを予行した。 |
-| B | 固定バイナリのHTTP・JSON-RPC・MCP HTTPを安全に起動する前提 | [既設ゲストとホスト隔離の比較、採用条件、実施順](stage04-t12-isolation.md)は計画レビュー受理済み。環境と隔離実証は保留。 |
+| B | 固定バイナリのHTTP・JSON-RPC・MCP HTTPを安全に起動する前提 | [既設ゲストとホスト隔離の比較、採用条件、実施順](stage04-t12-isolation.md)は計画レビュー受理済み。B-1の確認資材を準備した。B-2・B-3は未実施。 |
 | C | 候補ZIPと実SQL Serverで、入口ごとの型・応答・失敗・確定行を検証 | 下記の実施条件と期待結果を設計。Bの実証と承認後に実施する。 |
 | D | T08からの固定候補の実同時要求、条件付き射影と実配列射影、関連経路、総合判定 | 実配列射影の19ケース・7経路・171応答の構成と位置観測方法は受理済み。T12-D-01・02および実DB調査結果も受理。実DBでは値欠落4、スキーマ不適合4、両方2の計6ケースに所見あり。固定候補の外部HTTP・実同時要求は未実施。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live)。T02-Bの保留項目は独立して保留する。 |
 
@@ -109,7 +109,7 @@ Mac上のCodexが `python3 -EsB tools/sqlserver-t12/offline.py offline` を実�
 
 固定製品は `fmt.Sprintf(":%d", config.Port)` をHTTP・HTTPSの起動に使う。現行設定にはbind先ホストの指定がない。クライアントのlocalhost指定、ポート番号の変更、Origin・Basic認証・TLSは、いずれも起動時から外部到達を遮断する根拠にならない。GoのRecorderは待受けを伴わず、固定候補のHTTP配線を検証するにはBが必要である。[製品の起動・設定](../../main.go)
 
-[隔離方式の比較と実施計画](stage04-t12-isolation.md)に、Macで確認できた候補の実行形式、既設環境を確認できた範囲、資源、遮断機能と権限の制約を記録した。第一候補は仮想NICのない既設macOS ARM64ゲスト。模擬DBならゲスト内でBを実施でき、Cにはゲストから既存ホストトンネルへのDB専用中継が要る。第二候補は管理者が全非ループバック経路を確認できる場合のホスト隔離。いずれも環境未確定で、製品起動前に無害な応答器を使った正・負対照が必要である。
+[隔離方式の比較と実施計画](stage04-t12-isolation.md)は受理済み。ユーザー確認で、流用できる既設macOS ARM64ゲストはない。第一候補は既存Macの専用ポートを管理下で隔離し、Windows実機から外部着信を検証する方式。B-1の一般権限調査と確認資材は準備完了、Windows実測と方式採用は保留する。B-2で無害な応答器による正・負対照と復元を実証した後、B-3で固定候補と一時DBによる3入口・実同時要求を予行する。[B-1の実測と手順](stage04-t12-environment.md)
 
 <a id="t12-remaining"></a>
 
@@ -125,7 +125,7 @@ Mac上のCodexが `python3 -EsB tools/sqlserver-t12/offline.py offline` を実�
 
 ### 隔離環境・射影の仕様回答を待たずに扱える残存試験
 
-固定製品の入口と既存回帰を突き合わせた。次表は73a3bfeで受理された追加試験計画。[paramCheck・outCheckの計測](#t12-check-sql)は受理済み。[Push・スケジュールの計測](#t12-push-schedule)まで受理済み。OAuth・WebSocketの追加計測は[今回の記録](#t12-oauth-websocket)を参照。計測用ドライバ、Recorder、一時SQLite、模擬対向のいずれかを使い、SQLは列数固定・一意な明示別名とする。追加の本体Go試験が必要と判断されたら、既存運用どおり `main_test.go` に追記し、過去資材は受理時のGitオブジェクトに照合する。[製品の実行経路](../../main.go) ／ [既存のGo回帰](../../main_test.go) ／ [Aの7経路](#t12-routes)
+固定製品の入口と既存回帰を突き合わせた。次表は73a3bfeで受理された追加試験計画。[paramCheck・outCheckの計測](#t12-check-sql)は受理済み。[Push・スケジュールの計測](#t12-push-schedule)まで受理済み。OAuth・WebSocketの[追加計測](#t12-oauth-websocket)も受理済み。計測用ドライバ、Recorder、一時SQLite、模擬対向のいずれかを使い、SQLは列数固定・一意な明示別名とする。追加の本体Go試験が必要と判断されたら、既存運用どおり `main_test.go` に追記し、過去資材は受理時のGitオブジェクトに照合する。[製品の実行経路](../../main.go) ／ [既存のGo回帰](../../main_test.go) ／ [Aの7経路](#t12-routes)
 
 | 経路 | 既存試験で確認した範囲 | 残る差分と計画 |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ Mac上のCodexが `python3 -EsB tools/sqlserver-t12/offline.py offline` を実�
 
 計画の順序は、まず入出力チェックの対照を共通化し、次にPush・スケジュール、最後にOAuthとWebSocketの各入口でSQLに届く差分を確認する。各試験で検査用SQL・業務SQL・後続SQLを識別し、期待する呼出し順と回数を計測する。実SQL Serverの通信・確定行をこの計測から推定しない。73a3bfeでは棚卸しと計画までを実施した。017f8e3で入出力チェックの計測を完了し、f4a982fでPush・スケジュールを確認した。今回はOAuth・WebSocketの3入口をオフライン計測した。
 
-当面必要な判断は、Bで既設ARM64ゲストか管理下のホスト隔離を利用できるか、DB専用経路と上限2接続を誰が検証するかである。初回提出（`db1e8b9`）の後、Aの公開入力スキーマ検査について下記の指摘を受けた。Dの実配列射影の実DB記録は総合レビュー受理済み。射影の保証方針はユーザー判断で決定した。T12-CとDの実同時要求は未実施で、T12全体と段階04の合格判定は保留する。
+当面必要な判断は、Bで管理下のホスト隔離を実証できるか、DB専用経路と上限2接続を誰が検証するかである。初回提出（`db1e8b9`）の後、Aの公開入力スキーマ検査について下記の指摘を受けた。Dの実配列射影の実DB記録は総合レビュー受理済み。射影の保証方針はユーザー判断で決定した。T12-CとDの実同時要求は未実施で、T12全体と段階04の合格判定は保留する。
 
 <a id="t12-a-01"></a>
 
@@ -358,7 +358,7 @@ O03は公開要求の中で `SQL file is not allowed for this runtime` を受け
 | W02 | item=86、label=west → Query 1、total=90 | 同じ形でtotal=90。受信順と入力に対応し、結果はJSON数値。 |
 | C01 | 同じws_client接続へitem=23、tag=red → Query 1、reply=51 | ループバック対向が実際に受信したテキスト返信は `{"tag":"red","reply":51}` と同値。 |
 | C02 | item=41、tag=blue → Query 1、reply=89 | 同じ対向で `{"tag":"blue","reply":89}` と同値。2通目までのQuery累計2。 |
-| C03 | 返信後にクライアントの停止を要求 | runtimeのdoneと対向のハンドラ終了を待ち、停止状態、接続・接続予定・ダイヤル取消し参照の解放、対向での接続終了を確認。接続試行1、追加SQL 0。 |
+| C03 | 返信後にクライアントの停止を要求 | runtimeのdoneと対向のハンドラ終了を待ち、停止状態、接続・接続予定・ダイヤル取消し参照の解放、対向での接続終了を確認。模擬対向のHTTPハンドラ到達1回、WebSocket接続確立1回、同じ接続で返信2件。停止完了まで対向への追加到達なし、停止後の追加SQL 0。ハンドラ到達前に失敗したTCP接続試行の総数は未観測。 |
 
 W01・W02は製品の `executeWebSocketAPIMessage` から直接SQL APIを呼んだ。合成Basic認証と同じ設定を使用し、各回Query 1、明示Tx 0、Exec 0、Rows解放1、接続使用中0。表中のstatusは応答JSONの値で、外部HTTPステータスではない。WebSocketのアップグレード、Pushとの共用、不正入力・チェックは既存回帰の範囲である。
 
@@ -390,4 +390,15 @@ go test -mod=readonly -race -count=20 -timeout=2m -run '^TestT12(WebSocketAPISQL
 
 開始版の `main_test.go` のSHA-256は `0c2444ac4ddd65341532c2dc7e70aa90cc3bba7b1ff803ccdce42a0e2f5bb71a`。その全バイトを保持して末尾に追記した。追記後は `e98860f14884cbf2d79a4c37755a6252858bb4ff13b41947b253ab2af0b95492`。過去のテストソースは各受理コミットのGitオブジェクトを使い、射影20件・既存12一覧216エントリーがすべて一致した。
 
-**判定。** 上記3経路の単体試験・オフライン検証はChatGPTレビュー待ち。今回の結果は固定候補の外部HTTP、実SQL Server、外部IdP・外部WebSocketサービス、Windows実機での実測を含まない。T12-A、Dの射影調査・入出力検査SQL・Push・スケジュールは受理済み。射影はユーザー決定の案1、製品3ファイルの統合要否と時期は保留。Bは方式比較・計画受理、Windows検証端末候補あり・隔離環境未確定。Cは未実施、T02-Bは保留。段階03とT08〜T11の指定範囲での合格を維持し、T12-D・T12・段階04全体は未判定、段階05は未着手。
+**判定。** 上記3経路の単体試験・オフライン検証はb18c56fのChatGPTレビューで受理された。今回の結果は固定候補の外部HTTP、実SQL Server、外部IdP・外部WebSocketサービス、Windows実機での実測を含まない。T12-A、Dの射影調査・入出力検査SQL・Push・スケジュールは受理済み。射影はユーザー決定の案1、製品3ファイルの統合要否と時期は保留。Bは方式比較・計画受理、Windows検証端末候補あり・隔離環境未確定。Cは未実施、T02-Bは保留。段階03とT08〜T11の指定範囲での合格を維持し、T12-D・T12・段階04全体は未判定、段階05は未着手。
+
+### b18c56fのレビュー受理とC03の観測範囲
+
+ChatGPTは `b18c56fb64381cf039e898fe6187a50fbd0b0a04` を追加のコード修正要求なしで受理した。OAuthのO01〜O04（認証SQL・業務SQL、拒否時の業務未到達、許可外SQLのDB未到達、直後の回復）、受信APIのW01・W02、外向きクライアントのC01〜C03、合成異常13条件と関連回帰が対象。principalの契約は文字列の会員識別値である。C03の計数点は模擬HTTPハンドラの入口であり、上表をその観測範囲に訂正した。[試験実装](../../main_test.go)
+
+| 検証者・環境 | 証跡と範囲 |
+| --- | --- |
+| Codex・Mac（受理対象の前回計測） | 製品Go経路、SQLite、Recorder、外向きクライアントと実ループバック対向、Goオーバーレイ13条件。通常・raceとも最上位18成功、失敗0、既存OAuth 2件は明示スキップ。WebSocketの新規2試験はrace各20回成功。今回の文書訂正に伴うGo再実行はない。 |
+| ChatGPT・Linux（独立レビュー） | GitHubのコミットと差分5ファイル（414行追加・10行削除）、既存部分を保持した `main_test.go` 末尾312行追加、固定製品のGoソース3ファイルとgo.mod・go.sumの一致を確認。過去資材236エントリーが一致。固定したJS・SQL・設定をNode.jsとSQLiteで再構成し、OAuth 4条件、WebSocket受信2条件、外向きメッセージ2条件が期待どおり。独自のJS異常対照15件、T12-A Python回帰10件、D射影Python回帰14件が成功。射影19ケースの既存集計、変更行のローカルリンク36件、Go対象20試験とスキップ2件の理由も確認した。 |
+
+Linux側ではGo通常・race・オーバーレイ、実WebSocket通信、固定Mac候補の起動、実SQL Server接続を再実行していない。Dの追加SQL試験は入出力検査、Push、スケジュール、OAuth、WebSocket両方向まで受理済み。固定候補での実同時要求、T12-Cは未実施。[B-1の調査結果と次の判定条件](stage04-t12-environment.md)

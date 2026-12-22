@@ -1,0 +1,3 @@
+26d43fafdd77bcd77bd210250dae8dc785ec59f8a968c9d8546427e45c4c3eb9  tools/sqlserver-t12/isolation/mac_inventory.py
+abc77dbf169cef57af31ea98f109777cdf16f79a44e68f267d3763371d34018f  tools/sqlserver-t12/isolation/test_inventory.py
+fca1fda44f55f9e346cc069fa1692b37a68d0c80c90c8d24cf923f7adfc3a95f  tools/sqlserver-t12/isolation/windows_inventory.ps1
