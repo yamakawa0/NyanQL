@@ -1,0 +1,12 @@
+{
+  "lookup": {"sql":["lookup.sql"]},
+  "array_a": {"sql":["array_a.sql"]},
+  "array_b": {"sql":["array_b.sql"]},
+  "insert_row": {"sql":["insert.sql"]},
+  "via_api": {"script":"via_api.js","paramCheck":"input.js","outCheck":"output.js"},
+  "via_sql": {"script":"via_sql.js"},
+  "grandchild": {"script":"child.js"},
+  "rollback": {"script":"rollback.js"},
+  "t12": {"type":"mcp","transport":"stdio","tools":["via_api","via_sql","rollback"]},
+  "t12_http": {"type":"mcp","transport":"streamable_http","allowedOrigins":["https://client.example"],"tools":["via_api","via_sql","rollback"]}
+}

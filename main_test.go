@@ -22673,3 +22673,234 @@ func TestT11PublicLimitErrors(t *testing.T) {
 		}
 	}
 }
+
+// T12の専有接続でJSON変換前の列を位置順に採取する。対象は値が既知の1行以下のSELECT。
+func t12OrderedProjection(ctx context.Context, conn *sql.Conn, query string, args []any) ([]string, []any, error) {
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !rows.Next() {
+		return names, nil, rows.Err()
+	}
+	values, dest := make([]any, len(names)), make([]any, len(names))
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return nil, nil, err
+	}
+	if rows.Next() {
+		return nil, nil, errors.New("射影の行数超過")
+	}
+	return names, values, rows.Err()
+}
+
+func t12Detail(t *testing.T, snapshot *APIConfigSnapshot, name string) map[string]any {
+	t.Helper()
+	w := httptest.NewRecorder()
+	handleNyanDetailWithSnapshot(snapshot, w, httptest.NewRequest("GET", "/nyan/"+name, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("API詳細 %s HTTP %d", name, w.Code)
+	}
+	return decodeTestJSONObject(t, w.Body.Bytes())
+}
+
+func TestT12ArrayProjection(t *testing.T) {
+	probe := &r06Connector{}
+	r08UseProbe(t, probe)
+	cfg, err := loadAPIConfigFile("tools/sqlserver-t12/api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, api := range []string{"array_a", "array_b"} {
+		param := "v"
+		if api == "array_b" {
+			param = "ids"
+		}
+		detail := t12Detail(t, cfg.Snapshot, api)
+		input, output := detail["inputSchema"].(map[string]any), detail["outputSchema"].(map[string]any)
+		fields := input["properties"].(map[string]any)
+		if !reflect.DeepEqual(fields[param], map[string]any{}) || validateJSONSchemaValue(input, map[string]any{}) == nil {
+			t.Fatal("射影パラメータの公開定義", input)
+		}
+		for _, tc := range []struct {
+			name           string
+			ids            []int
+			projection, in string
+			columns        []string
+			values         []driver.Value
+			jsonRow        string
+			fits           bool
+		}{
+			{"empty", []int{}, "NULL", "NULL", []string{"actual"}, []driver.Value{nil}, `{"actual":null}`, true},
+			{"one", []int{1}, "@p1", "@p2", []string{"actual"}, []driver.Value{int64(1)}, `{"actual":1}`, true},
+			{"two", []int{1, 2}, "@p1,@p2", "@p3,@p4", []string{"", "actual"}, []driver.Value{int64(1), int64(2)}, `{"":1,"actual":2}`, false},
+			{"three", []int{1, 2, 3}, "@p1,@p2,@p3", "@p4,@p5,@p6", []string{"", "", "actual"}, []driver.Value{int64(1), int64(2), int64(3)}, `{"":2,"actual":3}`, false},
+			{"same_name", []int{1, 2}, "@p1,@p2", "@p3,@p4", []string{"actual", "actual"}, []driver.Value{int64(1), int64(2)}, `{"actual":2}`, true},
+			{"no_match", []int{10}, "@p1", "@p2", []string{"actual"}, []driver.Value{int64(10)}, `{"actual":10}`, true},
+		} {
+			t.Run(api+"/"+tc.name, func(t *testing.T) {
+				q := "SELECT " + tc.projection + " AS actual"
+				bind := append([]int(nil), tc.ids...)
+				values := tc.values
+				if api == "array_b" {
+					q += " WHERE 1 IN (" + tc.in + ")"
+					bind = append(bind, tc.ids...)
+					if tc.name == "empty" || tc.name == "no_match" {
+						values = nil
+					}
+				}
+				q += ";"
+				probe.row, probe.columns = values, tc.columns
+				probe.meta = make([]r06Meta, len(tc.columns))
+				for i := range probe.meta {
+					probe.meta[i].name = "INT"
+				}
+				payload, err := json.Marshal(map[string]any{param: tc.ids})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if validateJSONSchemaValue(input, decodeTestJSONObject(t, payload)) != nil {
+					t.Fatal("入力スキーマ")
+				}
+				req := httptest.NewRequest("POST", "/"+api, bytes.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				before, closed, execs := probe.calls, probe.closed, probe.execCalls
+				handleRequestWithSnapshot(cfg.Snapshot, w, req)
+				if w.Code != 200 || probe.calls != before+1 || probe.closed != closed+1 || probe.execCalls != execs || strings.TrimSpace(probe.query) != q || len(probe.args) != len(bind) {
+					t.Fatalf("HTTP=%d SQL=%q 引数数=%d", w.Code, probe.query, len(probe.args))
+				}
+				args := make([]any, len(bind))
+				for i, n := range bind {
+					args[i] = float64(n) // HTTP JSONの数値はfloat64で取り込まれる。
+					if probe.args[i] != (driver.NamedValue{Ordinal: i + 1, Value: args[i]}) {
+						t.Fatalf("引数%d 型%T", i+1, probe.args[i].Value)
+					}
+				}
+				want := []any{}
+				if values != nil {
+					want = append(want, decodeTestJSONObject(t, []byte(tc.jsonRow)))
+				}
+				body := decodeTestJSONObject(t, w.Body.Bytes())
+				if !reflect.DeepEqual(body, map[string]any{"success": true, "status": float64(200), "result": want}) || (validateJSONSchemaValue(output, body) == nil) != tc.fits {
+					t.Fatalf("固定行またはスキーマ判定の差異 %v", body)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+				defer cancel()
+				conn, err := db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				names, raw, err := t12OrderedProjection(ctx, conn, q, args)
+				closeErr := conn.Close()
+				if err != nil || closeErr != nil || !reflect.DeepEqual(names, tc.columns) || len(raw) != len(values) || db.Stats().InUse != 0 {
+					t.Fatal("変換前の列順・行取得・接続返却", err, closeErr)
+				}
+				for i := range values {
+					if raw[i] != values[i] {
+						t.Fatalf("変換前の列%dの値", i+1)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 自動生成列の型は自由。明示スキーマだけが値の型・NULLにも制約を課す。
+func TestT12PublishedSchemaControls(t *testing.T) {
+	probe := &r06Connector{columns: []string{"id", "label"}, meta: []r06Meta{{name: "INT"}, {name: "NVARCHAR"}}, row: []driver.Value{int64(1), "日本語"}}
+	r08UseProbe(t, probe)
+	cfg, err := loadAPIConfigFile("tools/sqlserver-t12/api.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	automatic := t12Detail(t, cfg.Snapshot, "lookup")["outputSchema"].(map[string]any)
+	req := httptest.NewRequest("POST", "/lookup", strings.NewReader(`{"ids":[1]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handleRequestWithSnapshot(cfg.Snapshot, w, req)
+	want := map[string]any{"id": float64(1), "label": "日本語"}
+	wantRows := []any{want}
+	httpBody := decodeTestJSONObject(t, w.Body.Bytes())
+	if w.Code != 200 || !reflect.DeepEqual(httpBody, map[string]any{"success": true, "status": float64(200), "result": wantRows}) || validateJSONSchemaValue(automatic, httpBody) != nil {
+		t.Fatal("自動スキーマ・HTTP公開応答", httpBody)
+	}
+	for _, transport := range []string{"t12_http", "t12"} {
+		t.Run(transport, func(t *testing.T) {
+			send := r08MCPClient(t, cfg.Snapshot, transport)
+			tools := send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)["tools"].([]any)
+			defs := map[string]map[string]any{}
+			for _, item := range tools {
+				tool := item.(map[string]any)
+				defs[tool["name"].(string)] = tool
+			}
+			if len(tools) != 3 || defs["rollback"] == nil || defs["via_sql"] == nil || defs["via_api"] == nil {
+				t.Fatal("ツール一覧")
+			}
+			if _, ok := defs["via_sql"]["outputSchema"]; ok {
+				t.Fatal("未宣言の出力スキーマ")
+			}
+			explicit := defs["via_api"]["outputSchema"].(map[string]any)
+			input := defs["via_api"]["inputSchema"].(map[string]any)
+			if validateJSONSchemaValue(input, map[string]any{"ids": []any{1}}) != nil || validateJSONSchemaValue(input, map[string]any{"ids": []any{"1"}}) == nil || validateJSONSchemaValue(input, map[string]any{"ids": []any{1}, "legacy": "x"}) == nil {
+				t.Fatal("明示入力スキーマ優先順位")
+			}
+			// 入力スキーマ違反はSQL到達前で止まり、直後の正常要求は通る。
+			before, beforeExec := probe.calls, probe.execCalls
+			rejected := send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"via_api","arguments":{"ids":["1"]}}}`)
+			expectedError := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Tool arguments did not match the input schema"}}}
+			if !reflect.DeepEqual(rejected, expectedError) || probe.calls != before || probe.execCalls != beforeExec {
+				t.Fatal("入力不正時の固定エラーまたは対象SQL回数")
+			}
+			for index, tool := range []string{"via_api", "via_sql"} {
+				reply := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":{"ids":[1]}}}`, 4+index, tool))
+				body := map[string]any{"rows": wantRows}
+				blocks := reply["content"].([]any)
+				if reply["isError"] == true || len(blocks) != 1 || blocks[0].(map[string]any)["type"] != "text" || !reflect.DeepEqual(body, reply["structuredContent"]) || !reflect.DeepEqual(body, decodeTestJSONObject(t, []byte(blocks[0].(map[string]any)["text"].(string)))) {
+					t.Fatalf("%sのJS公開応答", tool)
+				}
+			}
+			// 宣言と外形検査とを分ける。outCheck自体は成功を返す固定JS。
+			func() {
+				old := probe.row
+				defer func() { probe.row = old }()
+				probe.row = []driver.Value{int64(1), nil}
+				result := send(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"via_api","arguments":{"ids":[1]}}}`)
+				invalid := map[string]any{"rows": []any{map[string]any{"id": float64(1), "label": nil}}}
+				content := result["content"].([]any)
+				if result["isError"] == true || !reflect.DeepEqual(result["structuredContent"], invalid) ||
+					len(content) != 1 || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(content[0].(map[string]any)["text"].(string))), invalid) ||
+					validateJSONSchemaValue(explicit, invalid) == nil {
+					t.Fatal("受信した型不一致と公開スキーマを区別できない")
+				}
+			}()
+			for _, tc := range []struct {
+				name           string
+				rows           any
+				auto, declared bool
+			}{
+				{"正常", wantRows, true, true}, {"0行", []any{}, true, true},
+				{"型違い", []any{map[string]any{"id": "1", "label": "日本語"}}, true, false},
+				{"NULL", []any{map[string]any{"id": nil, "label": "日本語"}}, true, false},
+				{"欠落", []any{map[string]any{"id": 1}}, false, false},
+				{"余分", []any{map[string]any{"id": 1, "label": "日本語", "extra": 0}}, false, false},
+				{"形状", map[string]any{}, false, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					a := map[string]any{"success": true, "status": 200, "result": tc.rows}
+					b := map[string]any{"rows": tc.rows}
+					if (validateJSONSchemaValue(automatic, a) == nil) != tc.auto || (validateJSONSchemaValue(explicit, b) == nil) != tc.declared {
+						t.Fatal("公開スキーマの適合判定")
+					}
+				})
+			}
+		})
+	}
+}
