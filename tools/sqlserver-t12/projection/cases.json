@@ -1,0 +1,21 @@
+[
+  {"id": "array_a-empty", "api": "array_a", "params": {"v": []}, "query": "SELECT NULL AS actual;", "args": [], "columns": ["actual"], "rows": [[null]]},
+  {"id": "array_a-1", "api": "array_a", "params": {"v": [1]}, "query": "SELECT @p1 AS actual;", "args": [1], "columns": ["actual"], "rows": [[1]]},
+  {"id": "array_a-1_2", "api": "array_a", "params": {"v": [1, 2]}, "query": "SELECT @p1,@p2 AS actual;", "args": [1, 2], "columns": [null, "actual"], "rows": [[1, 2]]},
+  {"id": "array_a-1_2_3", "api": "array_a", "params": {"v": [1, 2, 3]}, "query": "SELECT @p1,@p2,@p3 AS actual;", "args": [1, 2, 3], "columns": [null, null, "actual"], "rows": [[1, 2, 3]]},
+  {"id": "array_a-10", "api": "array_a", "params": {"v": [10]}, "query": "SELECT @p1 AS actual;", "args": [10], "columns": ["actual"], "rows": [[10]]},
+  {"id": "array_b-empty", "api": "array_b", "params": {"ids": []}, "query": "SELECT NULL AS actual WHERE 1 IN (NULL);", "args": [], "columns": ["actual"], "rows": []},
+  {"id": "array_b-1", "api": "array_b", "params": {"ids": [1]}, "query": "SELECT @p1 AS actual WHERE 1 IN (@p2);", "args": [1, 1], "columns": ["actual"], "rows": [[1]]},
+  {"id": "array_b-1_2", "api": "array_b", "params": {"ids": [1, 2]}, "query": "SELECT @p1,@p2 AS actual WHERE 1 IN (@p3,@p4);", "args": [1, 2, 1, 2], "columns": [null, "actual"], "rows": [[1, 2]]},
+  {"id": "array_b-1_2_3", "api": "array_b", "params": {"ids": [1, 2, 3]}, "query": "SELECT @p1,@p2,@p3 AS actual WHERE 1 IN (@p4,@p5,@p6);", "args": [1, 2, 3, 1, 2, 3], "columns": [null, null, "actual"], "rows": [[1, 2, 3]]},
+  {"id": "array_b-10", "api": "array_b", "params": {"ids": [10]}, "query": "SELECT @p1 AS actual WHERE 1 IN (@p2);", "args": [10, 10], "columns": ["actual"], "rows": []},
+  {"id": "in_only-empty", "api": "in_only", "params": {"ids": []}, "query": "SELECT 1 AS hit WHERE 1 IN (NULL);", "args": [], "columns": ["hit"], "rows": []},
+  {"id": "in_only-1_2", "api": "in_only", "params": {"ids": [1, 2]}, "query": "SELECT 1 AS hit WHERE 1 IN (@p1,@p2);", "args": [1, 2], "columns": ["hit"], "rows": [[1]]},
+  {"id": "in_only-10", "api": "in_only", "params": {"ids": [10]}, "query": "SELECT 1 AS hit WHERE 1 IN (@p1);", "args": [10], "columns": ["hit"], "rows": []},
+  {"id": "distinct_names-control", "api": "distinct_names", "params": {}, "query": "SELECT 11 AS first_col, 22 AS second_col;", "args": [], "columns": ["first_col", "second_col"], "rows": [[11, 22]]},
+  {"id": "same_name-control", "api": "same_name", "params": {}, "query": "SELECT 11 AS actual, 22 AS actual;", "args": [], "columns": ["actual", "actual"], "rows": [[11, 22]]},
+  {"id": "expressions-control", "api": "expressions", "params": {}, "query": "SELECT 10+1, 20+2;", "args": [], "columns": [null, null], "rows": [[11, 22]]},
+  {"id": "quoted-control", "api": "quoted", "params": {}, "query": "SELECT 11 AS \"q\"\"x\", 22 AS [b]]x];", "args": [], "columns": ["q\"x", "b]x"], "rows": [[11, 22]]},
+  {"id": "conditional-true", "api": "conditional", "params": {"extra": true}, "query": "SELECT 11 AS first_col , 22 AS second_col ;", "args": [], "columns": ["first_col", "second_col"], "rows": [[11, 22]]},
+  {"id": "conditional-false", "api": "conditional", "params": {"extra": null}, "query": "SELECT 11 AS first_col ;", "args": [], "columns": ["first_col"], "rows": [[11]]}
+]

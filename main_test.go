@@ -22904,3 +22904,1015 @@ func TestT12PublishedSchemaControls(t *testing.T) {
 		})
 	}
 }
+
+// T12-Dの試験SQLは合成値のSELECTのみ。Columnsの順序を保ち、行mapにする前に照合する。
+const t12DDir = "tools/sqlserver-t12/projection"
+
+type t12DCase struct {
+	ID, API, Query string
+	Params         map[string]any
+	Args           []any
+	Columns        []*string // nil は別名を指定していない式。実列名を予測しない。
+	Rows           [][]any
+}
+
+func t12DFixtures(t *testing.T) (*APIConfigSnapshot, []t12DCase) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(t12DDir, "cases.json"))
+	var cases []t12DCase
+	if err != nil || json.Unmarshal(data, &cases) != nil || len(cases) != 19 {
+		t.Fatal("固定ケース一覧")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"api.json", "array_a.sql", "array_b.sql", "in_only.sql", "distinct_names.sql", "same_name.sql", "expressions.sql", "conditional.sql", "quoted.sql", "via_api.js", "via_sql.js", "input.js", "out.js"} {
+		source := t12DDir
+		if name == "array_a.sql" || name == "array_b.sql" {
+			source = filepath.Dir(source)
+		}
+		body, err := os.ReadFile(filepath.Join(source, name))
+		if err != nil {
+			t.Fatal("固定資材読取り")
+		}
+		writeTestFile(t, filepath.Join(dir, name), string(body))
+	}
+	cfg, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal("射影設定ロード")
+	}
+	return cfg.Snapshot, cases
+}
+
+type t12DColumn struct {
+	Position               int
+	Name, DBType, ScanType string
+	Nullable               *bool
+	Length                 *int64
+	Precision, Scale       *int64
+}
+type t12DValue struct {
+	GoType string
+	Value  any
+	Known  bool
+}
+type t12DRaw struct {
+	Columns            []t12DColumn
+	Rows               [][]t12DValue
+	ExtraRow, ExtraSet bool
+	RowsErr, Close     string
+}
+
+type t12DRows interface {
+	Columns() ([]string, error)
+	ColumnTypes() ([]*sql.ColumnType, error)
+	Next() bool
+	Scan(...any) error
+	Err() error
+	NextResultSet() bool
+	Close() error
+}
+
+func t12DValueOf(v any) t12DValue {
+	result := t12DValue{GoType: fmt.Sprintf("%T", v)}
+	if v == nil {
+		result.Known = true
+		return result
+	}
+	if text, ok := v.(string); ok {
+		switch text {
+		case "0", "1", "2", "3", "10", "11", "22":
+			result.Value = text
+			result.Known = true
+		}
+		return result
+	}
+	var n float64
+	switch x := reflect.ValueOf(v); x.Kind() {
+	case reflect.Int, reflect.Int16, reflect.Int32, reflect.Int64:
+		n = float64(x.Int())
+	case reflect.Float32, reflect.Float64:
+		n = x.Float()
+	default:
+		return result
+	}
+	switch n {
+	case 0, 1, 2, 3, 10, 11, 22:
+		result.Value = n
+		result.Known = true
+	}
+	return result
+}
+
+// 列名は固定SELECTのメタデータ。未命名列にドライバが付ける名前を予測しない。
+var t12DName = regexp.MustCompile(`^[^\x00-\x1f\x7f]{0,128}$`)
+var t12DType = regexp.MustCompile(`^[A-Za-z0-9_.*\[\]{} ]{0,40}$`)
+
+func t12DRead(rows t12DRows) (raw t12DRaw, err error) {
+	raw.RowsErr, raw.Close = "未取得", "未実施"
+	defer func() {
+		if rows.Err() != nil {
+			raw.RowsErr = "異常"
+			if err == nil {
+				err = errors.New("Rows.Err")
+			}
+		} else {
+			raw.RowsErr = "正常"
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			raw.Close = "異常"
+			if err == nil {
+				err = errors.New("Rows.Close")
+			}
+		} else {
+			raw.Close = "正常"
+		}
+	}()
+	names, e := rows.Columns()
+	if e != nil || len(names) == 0 || len(names) > 8 {
+		return raw, errors.New("列情報")
+	}
+	types, e := rows.ColumnTypes()
+	if e != nil || len(types) != len(names) {
+		return raw, errors.New("ColumnTypes")
+	}
+	for i, ct := range types {
+		st := ""
+		if ct.ScanType() != nil {
+			st = ct.ScanType().String()
+		}
+		if !t12DName.MatchString(names[i]) || names[i] != ct.Name() || !t12DType.MatchString(st) || !t12DType.MatchString(ct.DatabaseTypeName()) {
+			return raw, errors.New("未確認の列メタデータ")
+		}
+		col := t12DColumn{Position: i + 1, Name: names[i], DBType: ct.DatabaseTypeName(), ScanType: st}
+		if n, ok := ct.Nullable(); ok {
+			col.Nullable = &n
+		}
+		if n, ok := ct.Length(); ok {
+			col.Length = &n
+		}
+		if p, s, ok := ct.DecimalSize(); ok {
+			col.Precision, col.Scale = &p, &s
+		}
+		raw.Columns = append(raw.Columns, col)
+	}
+	raw.Rows = [][]t12DValue{}
+	for rows.Next() {
+		if len(raw.Rows) > 0 {
+			raw.ExtraRow = true
+			return raw, errors.New("追加行")
+		}
+		values, dest := make([]any, len(names)), make([]any, len(names))
+		for i := range values {
+			dest[i] = &values[i]
+		}
+		if rows.Scan(dest...) != nil {
+			return raw, errors.New("Scan")
+		}
+		line := make([]t12DValue, len(names))
+		for i, v := range values {
+			line[i] = t12DValueOf(v)
+		}
+		raw.Rows = append(raw.Rows, line)
+	}
+	if rows.Err() != nil {
+		return raw, errors.New("Rows.Err")
+	}
+	if rows.NextResultSet() {
+		raw.ExtraSet = true
+		return raw, errors.New("追加結果セット")
+	}
+	return raw, nil
+}
+
+func t12DQuery(ctx context.Context, conn *sql.Conn, q string, args []any) (t12DRaw, error) {
+	rows, err := conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return t12DRaw{RowsErr: "未取得", Close: "未実施"}, errors.New("Query")
+	}
+	return t12DRead(rows)
+}
+
+type t12DComparison struct {
+	ColumnCount, Aliases, RowCount, PositionValues bool
+	DuplicateNames                                 bool
+	EarlierSameNamePositions                       []int
+}
+
+func t12DCompare(c t12DCase, r t12DRaw) (t12DComparison, []any) {
+	m := t12DComparison{ColumnCount: len(c.Columns) == len(r.Columns), RowCount: len(c.Rows) == len(r.Rows)}
+	m.Aliases, m.PositionValues = m.ColumnCount, m.RowCount && m.ColumnCount
+	last := map[string]int{}
+	for i, col := range r.Columns {
+		if i >= len(c.Columns) || (c.Columns[i] != nil && *c.Columns[i] != col.Name) {
+			m.Aliases = false
+		}
+		if prev, ok := last[col.Name]; ok {
+			m.DuplicateNames = true
+			if len(r.Rows) > 0 {
+				m.EarlierSameNamePositions = append(m.EarlierSameNamePositions, prev+1)
+			}
+		}
+		last[col.Name] = i
+	}
+	projected := []any{}
+	for i, line := range r.Rows {
+		row := map[string]any{}
+		if i >= len(c.Rows) || len(line) != len(r.Columns) || len(line) != len(c.Rows[i]) {
+			m.PositionValues = false
+		}
+		for j, v := range line {
+			if !v.Known || i >= len(c.Rows) || j >= len(c.Rows[i]) || !reflect.DeepEqual(v.Value, c.Rows[i][j]) {
+				m.PositionValues = false
+			}
+			if j < len(r.Columns) {
+				row[r.Columns[j].Name] = v.Value
+			}
+		}
+		projected = append(projected, row)
+	}
+	return m, projected
+}
+
+type t12DRoute struct {
+	Name                                                string
+	ConfirmedLostPositions                              []int
+	OutputSchema                                        map[string]any
+	Rows                                                any
+	ShapeMatch, ValuesMatch, SchemaChecked, SchemaMatch bool
+}
+
+// 固定合成値だけを記録する。数値文字列も型の相違として判定できる。
+func t12DSafeBody(v any) bool {
+	if v == nil {
+		return true
+	}
+	rows, ok := v.([]any)
+	if !ok || len(rows) > 2 {
+		return false
+	}
+	for _, item := range rows {
+		row, ok := item.(map[string]any)
+		if !ok || len(row) > 8 {
+			return false
+		}
+		for k, value := range row {
+			if !t12DName.MatchString(k) || !t12DValueOf(value).Known {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func t12DJSON(value any) string { b, _ := json.Marshal(value); return string(b) }
+
+// stdioは1行全体を消費する。大きなtools/listで改行だけがパイプに残るのを防ぐ。
+func t12DClient(t *testing.T, ctx context.Context, s *APIConfigSnapshot, name string) (func(string) (map[string]any, error), error) {
+	var exchange func(string, bool) ([]byte, error)
+	if name == "proj_stdio" {
+		client, server := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			err := serveMCPStdio(server, server, s, name, s.Definitions[name])
+			server.Close()
+			done <- err
+		}()
+		t.Cleanup(func() {
+			client.Close()
+			if <-done != nil {
+				t.Error("stdio終了")
+			}
+		})
+		reader := bufio.NewReader(client)
+		exchange = func(body string, notification bool) ([]byte, error) {
+			deadline := time.Now().Add(10 * time.Second)
+			if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+				deadline = end
+			}
+			if ctx.Err() != nil || client.SetDeadline(deadline) != nil {
+				return nil, errors.New("stdio期限")
+			}
+			if _, err := fmt.Fprintln(client, body); err != nil {
+				return nil, errors.New("stdio送信")
+			}
+			if notification {
+				return nil, nil
+			}
+			raw, err := reader.ReadBytes('\n')
+			if err != nil {
+				return nil, errors.New("stdio受信")
+			}
+			return raw, nil
+		}
+	} else {
+		exchange = func(body string, _ bool) ([]byte, error) {
+			if ctx.Err() != nil {
+				return nil, errors.New("MCP期限")
+			}
+			req := httptest.NewRequest("POST", "/"+name, strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Origin", "https://client.example")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion20251125)
+			w := httptest.NewRecorder()
+			handleMCPRequestWithSnapshot(s, w, req, name, s.Definitions[name])
+			if w.Code != 200 {
+				return nil, errors.New("MCP HTTP状態")
+			}
+			return w.Body.Bytes(), nil
+		}
+	}
+	send := func(body string) (map[string]any, error) {
+		raw, e := exchange(body, false)
+		if e != nil {
+			return nil, e
+		}
+		var request, response map[string]any
+		if json.Unmarshal([]byte(body), &request) != nil || json.Unmarshal(raw, &response) != nil || len(response) != 3 || response["jsonrpc"] != "2.0" || response["id"] != request["id"] {
+			return nil, errors.New("MCP応答外形")
+		}
+		result, ok := response["result"].(map[string]any)
+		if !ok {
+			return nil, errors.New("MCP結果")
+		}
+		return result, nil
+	}
+	if name == "proj_stdio" {
+		init, e := send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"T12-D","version":"1"}}}`)
+		if e != nil || init["protocolVersion"] != mcpProtocolVersion20251125 {
+			return nil, errors.New("stdio初期化")
+		}
+		if _, e = exchange(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, true); e != nil {
+			return nil, e
+		}
+	}
+	return send, nil
+}
+
+func t12DRoutes(t *testing.T, ctx context.Context, s *APIConfigSnapshot, c t12DCase, sqlSchema map[string]any, want []any, save func(t12DRoute)) error {
+	t.Helper()
+	params := map[string]any{"target": c.API, "args": c.Params}
+	check := func(name string, rows any, shape bool, schema map[string]any, body any, direct bool) error {
+		r := t12DRoute{Name: name, ShapeMatch: shape, OutputSchema: schema}
+		if !t12DSafeBody(rows) {
+			save(r)
+			return errors.New("公開結果の型・値範囲")
+		}
+		r.Rows = rows
+		r.ValuesMatch = reflect.DeepEqual(rows, want)
+		if direct && len(want) == 0 {
+			r.ValuesMatch = rows == nil
+		}
+		if schema != nil {
+			r.SchemaChecked = true
+			r.SchemaMatch = validateJSONSchemaValue(schema, body) == nil
+		}
+		save(r)
+		if !shape || !r.ValuesMatch {
+			return errors.New("公開応答の形・列・位置値")
+		}
+		return nil
+	}
+	for _, route := range []string{"HTTP", "JSON-RPC", "内部API", "nyanCallMe", "nyanRunSQL", "MCP HTTP", "MCP stdio"} {
+		if ctx.Err() != nil {
+			return errors.New("要求期限")
+		}
+		switch route {
+		case "HTTP", "JSON-RPC", "内部API":
+			var body map[string]any
+			shape := true
+			if route == "内部API" {
+				result, err := executeAPIInExecution(ctx, s, c.API, decodeTestJSONObject(t, []byte(t12DJSON(c.Params))), nil)
+				if err != nil || result.Status != 200 || json.Unmarshal([]byte(result.Body), &body) != nil {
+					return errors.New("内部API応答")
+				}
+			} else {
+				path, payload := "/"+c.API, t12DJSON(c.Params)
+				if route == "JSON-RPC" {
+					path = "/nyan-rpc"
+					payload = t12DJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": c.API, "params": c.Params})
+				}
+				req := httptest.NewRequest("POST", path, strings.NewReader(payload)).WithContext(ctx)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				if route == "HTTP" {
+					handleRequestWithSnapshot(s, w, req)
+				} else {
+					handleJSONRPCWithSnapshot(s, w, req)
+				}
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+					return errors.New("HTTP系応答")
+				}
+				if route == "JSON-RPC" {
+					shape = len(body) == 3 && body["jsonrpc"] == "2.0" && body["id"] == float64(1)
+					body, _ = body["result"].(map[string]any)
+				}
+			}
+			expectedSize := 3
+			if route == "JSON-RPC" {
+				expectedSize = 2
+			}
+			rows, ok := body["result"]
+			shape = shape && ok && body["success"] == true && len(body) == expectedSize && (route == "JSON-RPC" || body["status"] == float64(200))
+			schema := sqlSchema
+			if route == "JSON-RPC" {
+				schema = nil
+			}
+			if err := check(route, rows, shape, schema, body, false); err != nil {
+				return err
+			}
+		case "nyanCallMe", "nyanRunSQL":
+			direct := route == "nyanRunSQL"
+			tool := "via_api"
+			if direct {
+				tool = "via_sql"
+			}
+			raw, err := runScriptInExecution(ctx, s, []string{s.Definitions[tool].Script}, decodeTestJSONObject(t, []byte(t12DJSON(params))), APIRuntimeConfig{}, false, nil)
+			var body map[string]any
+			if err != nil || json.Unmarshal([]byte(raw), &body) != nil {
+				return errors.New("JS応答")
+			}
+			rows, ok := body["rows"]
+			if err := check(route, rows, ok && len(body) == 1, nil, body, direct); err != nil {
+				return err
+			}
+		case "MCP HTTP", "MCP stdio":
+			server := "proj_http"
+			if route == "MCP stdio" {
+				server = "proj_stdio"
+			}
+			send, err := t12DClient(t, ctx, s, server)
+			if err != nil {
+				return err
+			}
+			list, err := send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+			if err != nil {
+				return err
+			}
+			tools, ok := list["tools"].([]any)
+			if !ok || len(tools) != 2 {
+				return errors.New("MCP一覧")
+			}
+			seen := map[string]bool{}
+			for _, item := range tools {
+				tool, _ := item.(map[string]any)
+				name, _ := tool["name"].(string)
+				out, _ := tool["outputSchema"].(map[string]any)
+				in, _ := tool["inputSchema"].(map[string]any)
+				if (name != "via_api" && name != "via_sql") || seen[name] || out == nil || in == nil || validateJSONSchemaValue(in, params) != nil {
+					return errors.New("MCP公開定義")
+				}
+				seen[name] = true
+				call := map[string]any{"jsonrpc": "2.0", "id": 2 + len(seen), "method": "tools/call", "params": map[string]any{"name": name, "arguments": params}}
+				reply, err := send(t12DJSON(call))
+				if err != nil {
+					return err
+				}
+				body, ok := reply["structuredContent"].(map[string]any)
+				blocks, _ := reply["content"].([]any)
+				if !ok || len(blocks) != 1 || (reply["isError"] != nil && reply["isError"] != false) {
+					return errors.New("MCP応答")
+				}
+				block, _ := blocks[0].(map[string]any)
+				text, _ := block["text"].(string)
+				var other map[string]any
+				rows, has := body["rows"]
+				shape := has && len(body) == 1 && block["type"] == "text" && json.Unmarshal([]byte(text), &other) == nil && reflect.DeepEqual(body, other)
+				if err := check(route+"/"+name, rows, shape, out, body, name == "via_sql"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// 計測ドライバだけで観測できる引数型。実DBの記録は専有接続に渡した型まで。
+type t12DBinding struct {
+	Route     string
+	Arguments []t12DValue
+}
+type t12DProbe struct {
+	*r06Connector
+	calls    []t12DBinding
+	query    string
+	badQuery bool
+}
+
+func (p *t12DProbe) Connect(ctx context.Context) (driver.Conn, error) {
+	c, e := p.r06Connector.Connect(ctx)
+	if e != nil {
+		return nil, e
+	}
+	return &t12DProbeConn{c.(*r06Conn), p}, nil
+}
+
+type t12DProbeConn struct {
+	*r06Conn
+	recorder *t12DProbe
+}
+
+func (c *t12DProbeConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	p := c.recorder
+	if strings.Join(strings.Fields(q), " ") != strings.Join(strings.Fields(p.query), " ") {
+		p.badQuery = true
+	}
+	event := t12DBinding{Arguments: []t12DValue{}}
+	for i, arg := range args {
+		if arg.Ordinal != i+1 || arg.Name != "" {
+			p.badQuery = true
+		}
+		event.Arguments = append(event.Arguments, t12DValueOf(arg.Value))
+	}
+	p.calls = append(p.calls, event)
+	return c.r06Conn.QueryContext(ctx, q, args)
+}
+
+type t12DRecord struct {
+	ProbeBindings             []t12DBinding `json:",omitempty"`
+	Case                      t12DCase
+	Prepared                  string
+	Arguments                 []t12DValue
+	InputSchema, OutputSchema map[string]any
+	InputMatch                bool
+	Raw                       t12DRaw
+	Comparison                t12DComparison
+	Routes                    []t12DRoute
+	Findings                  []string
+}
+
+func t12DRun(t *testing.T, ctx context.Context, conn *sql.Conn, s *APIConfigSnapshot, record *t12DRecord) error {
+	c := record.Case
+	def := s.Definitions[c.API]
+	if len(def.SQL) != 1 {
+		return errors.New("SQL定義")
+	}
+	data, err := os.ReadFile(def.SQL[0])
+	if err != nil {
+		return errors.New("SQL読取り")
+	}
+	q, args, returns, err := prepareSQLExecution(processConditionals(processWhereBlock(string(data), c.Params), c.Params), c.Params)
+	normalize := func(x string) string { return strings.Join(strings.Fields(x), " ") }
+	if err != nil || !returns || normalize(q) != normalize(c.Query) || len(args) != len(c.Args) {
+		return errors.New("変換SQL・引数数")
+	}
+	record.Prepared = strings.TrimSpace(q)
+	record.Arguments = []t12DValue{}
+	for i, v := range args {
+		if !reflect.DeepEqual(v, c.Args[i]) {
+			return errors.New("引数型・順序・値")
+		}
+		record.Arguments = append(record.Arguments, t12DValueOf(v))
+	}
+	detail := t12Detail(t, s, c.API)
+	record.InputSchema, _ = detail["inputSchema"].(map[string]any)
+	record.OutputSchema, _ = detail["outputSchema"].(map[string]any)
+	if record.InputSchema == nil || record.OutputSchema == nil {
+		return errors.New("公開定義")
+	}
+	record.InputMatch = validateJSONSchemaValue(record.InputSchema, c.Params) == nil
+	if !record.InputMatch {
+		record.Findings = append(record.Findings, "入力スキーマ不適合")
+	}
+	record.Raw, err = t12DQuery(ctx, conn, q, args)
+	if err != nil {
+		return err
+	}
+	match, projected := t12DCompare(c, record.Raw)
+	record.Comparison = match
+	if !match.ColumnCount || !match.Aliases || !match.RowCount || !match.PositionValues {
+		return errors.New("変換前の列・行・位置値")
+	}
+	return t12DRoutes(t, ctx, s, c, record.OutputSchema, projected, func(r t12DRoute) {
+		if r.ShapeMatch && r.ValuesMatch && len(match.EarlierSameNamePositions) > 0 {
+			r.ConfirmedLostPositions = match.EarlierSameNamePositions
+			if r.Name == "HTTP" {
+				record.Findings = append(record.Findings, "同名列による値欠落")
+			}
+		}
+		record.Routes = append(record.Routes, r)
+		if r.SchemaChecked && !r.SchemaMatch {
+			record.Findings = append(record.Findings, r.Name+"出力スキーマ不適合")
+		}
+	})
+}
+
+func t12DMock(c t12DCase, p *r06Connector) {
+	p.row = nil
+	p.meta = make([]r06Meta, len(c.Columns))
+	p.columns = make([]string, len(c.Columns))
+	for i, name := range c.Columns {
+		if name != nil {
+			p.columns[i] = *name
+		}
+		p.meta[i].name = "INT"
+	}
+	if len(c.Rows) > 0 {
+		p.row = make([]driver.Value, len(c.Rows[0]))
+		for i, v := range c.Rows[0] {
+			if v != nil {
+				p.row[i] = int64(v.(float64))
+			}
+		}
+	}
+}
+
+func t12DEmit(kind string, data any) {
+	fmt.Println("T12D_RECORD " + t12DJSON(map[string]any{"kind": kind, "data": data}))
+}
+
+func TestT12DProjectionOffline(t *testing.T) {
+	resetJavascriptInclude(t)
+	p := &r06Connector{}
+	recorder := &t12DProbe{r06Connector: p}
+	pool := sql.OpenDB(recorder)
+	pool.SetMaxOpenConns(2)
+	old, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() {
+		db, dbType = old, oldType
+		inUse := pool.Stats().InUse
+		if err := pool.Close(); inUse != 0 || err != nil {
+			t.Error("計測プール解放")
+		}
+	})
+	s, cases := t12DFixtures(t)
+	for _, c := range cases {
+		t.Run(c.ID, func(t *testing.T) {
+			if os.Getenv("NYANQL_T12D_MODE") == "offline-report" {
+				t12DEmit("begin", c.ID)
+			}
+			recorder.calls = nil
+			recorder.query = c.Query
+			recorder.badQuery = false
+			t12DMock(c, p)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			record := t12DRecord{Case: c}
+			if os.Getenv("NYANQL_T12D_MODE") == "offline-report" {
+				defer func() { t12DEmit("case", record) }()
+			}
+			calls, closed := p.calls, p.closed
+			if err := t12DRun(t, ctx, conn, s, &record); err != nil {
+				t.Fatalf("%s（取得済み経路%d）", err, len(record.Routes))
+			}
+			if len(record.Routes) != 9 || p.calls-calls != 10 || p.closed-closed != 10 || p.execCalls != 0 {
+				t.Fatal("経路数・Query・Rows解放・Exec")
+			}
+			if recorder.badQuery || len(recorder.calls) != 10 {
+				t.Fatal("経路別の変換SQL・引数順")
+			}
+			for i, binding := range recorder.calls {
+				binding.Route = "位置観測"
+				if i > 0 {
+					binding.Route = record.Routes[i-1].Name
+				}
+				if len(binding.Arguments) != len(c.Args) {
+					t.Fatal("経路別の引数数")
+				}
+				for j, arg := range binding.Arguments {
+					if !arg.Known || !reflect.DeepEqual(arg.Value, c.Args[j]) {
+						t.Fatal("経路別の引数値")
+					}
+				}
+				record.ProbeBindings = append(record.ProbeBindings, binding)
+			}
+			expectedLoss := c.ID == "array_a-1_2_3" || c.ID == "array_b-1_2_3" || c.API == "same_name" || c.API == "expressions"
+			schemaMismatch := (c.API == "array_a" || c.API == "array_b") && len(c.Columns) > 1
+			if (len(record.Comparison.EarlierSameNamePositions) > 0) != expectedLoss || record.Routes[0].SchemaMatch == schemaMismatch || !record.InputMatch {
+				t.Fatal("計測対照の欠落・公開スキーマの判定")
+			}
+			t.Logf("実列=%d 行=%d 欠落位置=%v 所見=%v", len(record.Raw.Columns), len(record.Raw.Rows), record.Comparison.EarlierSameNamePositions, record.Findings)
+		})
+	}
+}
+
+// 試験用専有接続と製品プールを同時に保持して接続予算と照合の順序を固定する。
+type t12DIdentity struct {
+	DBMatch, LoginMatch, ProductMatch bool
+	SPID                              int
+	Version, Edition                  string
+	Compatibility                     int
+	Encryption                        string
+}
+
+func t12DTarget(version, edition, name, login string, level, spid int) t12DIdentity {
+	i := t12DIdentity{DBMatch: name == "nyanql_sqlserver_test", LoginMatch: login == "nyanql_probe_login", ProductMatch: version == "17.0.5065.9" && edition == "Standard Developer Edition (64-bit)" && level == 170, Encryption: "未観測"}
+	if i.ProductMatch {
+		i.Version = version
+		i.Edition = edition
+		i.Compatibility = level
+	}
+	if spid > 0 && spid <= 32767 {
+		i.SPID = spid
+	}
+	return i
+}
+func t12DIdentityQuery(ctx context.Context, conn *sql.Conn) (t12DIdentity, error) {
+	read := func(name string) (string, error) {
+		b, e := os.ReadFile(filepath.Join("tools", "sqlserver-t01", name))
+		return string(b), e
+	}
+	q, e := read("connection-info.sql")
+	if e != nil {
+		return t12DIdentity{}, errors.New("照合SQL")
+	}
+	var v, edition, n, login string
+	var level, spid, permit int
+	if conn.QueryRowContext(ctx, q).Scan(&v, &edition, &level, &n, &login, &spid, &permit) != nil {
+		return t12DIdentity{}, errors.New("照合応答")
+	}
+	i := t12DTarget(v, edition, n, login, level, spid)
+	if !i.DBMatch || !i.LoginMatch || !i.ProductMatch || i.SPID == 0 || (permit != 0 && permit != 1) {
+		return i, errors.New("接続先不一致")
+	}
+	if permit == 1 {
+		q, e = read("encryption.sql")
+		var observed int
+		var mode string
+		if e != nil || conn.QueryRowContext(ctx, q).Scan(&observed, &mode) != nil || observed != spid || mode != "TRUE" {
+			return i, errors.New("暗号化状態照合")
+		}
+		i.Encryption = "TRUE"
+	}
+	return i, nil
+}
+
+func TestT12DLiveProjection(t *testing.T) {
+	if os.Getenv("NYANQL_T12D_MODE") != "reviewed-select" || !reflect.DeepEqual(os.Args[1:], []string{"-test.run=^TestT12DLiveProjection$", "-test.timeout=240s", "-test.v"}) {
+		t.Skip("受理後の専用コマンドでのみ実施")
+	}
+	oldWriter := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(oldWriter)
+	fail := func(reason string) { t12DEmit("failure", reason); t.Fatal("試験停止") }
+	ctx, cancel := context.WithTimeout(context.Background(), 210*time.Second)
+	defer cancel()
+	s, cases := t12DFixtures(t)
+	var password string
+	input, e := io.ReadAll(io.LimitReader(os.Stdin, 8193))
+	if e != nil || len(input) > 8192 || json.Unmarshal(input, &password) != nil || password == "" {
+		fail("非表示入力")
+	}
+	home, e := os.UserHomeDir()
+	if e != nil {
+		fail("専用CA配置")
+	}
+	cfg := Config{DatabaseType: "sqlserver", DBHost: "127.0.0.1", DBPort: "11433", DBName: "nyanql_sqlserver_test", DBUsername: "nyanql_probe_login", DBPassword: password, DBCAFile: filepath.Join(home, ".config", "nyanql-probe", "ca.pem"), MaxOpenConnections: 2, MaxIdleConnections: 2}
+	t12DEmit("phase", "接続・照合")
+	pool, e := openSQLServer(cfg, 10*time.Second)
+	if e != nil {
+		fail("接続")
+	}
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	defer func() {
+		unused := pool.Stats().InUse == 0
+		closed := pool.Close() == nil
+		db, dbType = oldDB, oldType
+		t12DEmit("pool", unused && closed)
+		if !unused || !closed {
+			t.Error("プール解放")
+		}
+	}()
+	observer, e := pool.Conn(ctx)
+	if e != nil {
+		fail("観測接続")
+	}
+	defer func() {
+		ok := observer.Close() == nil
+		t12DEmit("observer_closed", ok)
+		if !ok {
+			t.Error("専有接続解放")
+		}
+	}()
+	observed, e := t12DIdentityQuery(ctx, observer)
+	t12DEmit("observer", observed)
+	if e != nil {
+		fail(e.Error())
+	}
+	product, e := pool.Conn(ctx)
+	if e != nil {
+		fail("製品接続")
+	}
+	observedProduct, e := t12DIdentityQuery(ctx, product)
+	closed := product.Close() == nil
+	t12DEmit("product", observedProduct)
+	if e != nil {
+		fail(e.Error())
+	}
+	if !closed || observed.SPID == observedProduct.SPID {
+		fail("製品接続の独立性・返却")
+	}
+	for _, c := range cases {
+		t12DEmit("begin", c.ID)
+		if !t.Run(c.ID, func(t *testing.T) {
+			local, stop := context.WithTimeout(ctx, 20*time.Second)
+			defer stop()
+			record := t12DRecord{Case: c}
+			defer func() { t12DEmit("case", record) }()
+			if e := t12DRun(t, local, observer, s, &record); e != nil {
+				failCase := e.Error()
+				t12DEmit("failure", failCase)
+				t.Fatal("ケース停止")
+			}
+			if local.Err() != nil {
+				t12DEmit("failure", "ケース期限")
+				t.Fatal("期限")
+			}
+		}) {
+			return
+		}
+	}
+	t12DEmit("finished", len(cases))
+}
+
+type t12DFaultRows struct {
+	t12DRows
+	fault string
+}
+
+func (f t12DFaultRows) Scan(a ...any) error {
+	if f.fault == "Scan" {
+		return errors.New("synthetic")
+	}
+	return f.t12DRows.Scan(a...)
+}
+func (f t12DFaultRows) Err() error {
+	if f.fault == "Rows.Err" {
+		return errors.New("synthetic")
+	}
+	return f.t12DRows.Err()
+}
+func (f t12DFaultRows) NextResultSet() bool {
+	return f.fault == "追加結果セット" || f.t12DRows.NextResultSet()
+}
+func (f t12DFaultRows) Close() error {
+	err := f.t12DRows.Close()
+	if f.fault == "Rows.Close" {
+		return errors.New("synthetic")
+	}
+	return err
+}
+
+func TestT12DReadControls(t *testing.T) {
+	pool, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx := context.Background()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, fault := range []string{"Scan", "Rows.Err", "追加結果セット", "Rows.Close"} {
+		rows, e := conn.QueryContext(ctx, "SELECT 11 AS actual")
+		if e != nil {
+			t.Fatal(e)
+		}
+		raw, e := t12DRead(t12DFaultRows{rows, fault})
+		if e == nil || e.Error() != fault || raw.Close == "未実施" {
+			t.Fatal(fault)
+		}
+	}
+	for _, query := range []string{"bad syntax", "SELECT 11 AS actual UNION ALL SELECT 22"} {
+		if _, e := t12DQuery(ctx, conn, query, nil); e == nil {
+			t.Fatal("Query異常・追加行")
+		}
+	}
+	cancelled, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	if _, e := t12DQuery(cancelled, conn, "SELECT 11 AS actual", nil); e == nil {
+		t.Fatal("期限超過")
+	}
+	// SQLiteでも実ドライバの位置列と製品の共通RowsToJSONを別々に読む。
+	old := dbType
+	dbType = "sqlite"
+	defer func() { dbType = old }()
+	for _, tc := range []struct {
+		query string
+		cols  []string
+		json  string
+	}{
+		{"SELECT 11 AS actual,22 AS actual", []string{"actual", "actual"}, `[{"actual":22}]`},
+		{"SELECT 10+1,20+2", []string{"10+1", "20+2"}, `[{"10+1":11,"20+2":22}]`},
+		{"SELECT 11 AS first_col,22 AS second_col", []string{"first_col", "second_col"}, `[{"first_col":11,"second_col":22}]`},
+	} {
+		raw, e := t12DQuery(ctx, conn, tc.query, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		cols, values, e := t12OrderedProjection(ctx, conn, tc.query, nil)
+		if e != nil || !reflect.DeepEqual(cols, tc.cols) || !reflect.DeepEqual(values, []any{int64(11), int64(22)}) || len(raw.Rows) != 1 || len(raw.Columns) != 2 {
+			t.Fatal("SQLite位置列")
+		}
+		rows, e := conn.QueryContext(ctx, tc.query)
+		if e != nil {
+			t.Fatal(e)
+		}
+		body, e := RowsToJSON(rows)
+		closeErr := rows.Close()
+		var got, want any
+		if e != nil || closeErr != nil || json.Unmarshal(body, &got) != nil || json.Unmarshal([]byte(tc.json), &want) != nil || !reflect.DeepEqual(got, want) {
+			t.Fatal("SQLite公開行")
+		}
+	}
+}
+
+func TestT12DComparisonControls(t *testing.T) {
+	s, cases := t12DFixtures(t)
+	p := &r06Connector{}
+	r08UseProbe(t, p)
+	c := cases[2]
+	for _, names := range [][]string{{"actual", "actual"}, {"", "actual"}, {"", ""}} {
+		raw := t12DRaw{Columns: []t12DColumn{{Name: names[0]}, {Name: names[1]}}, Rows: [][]t12DValue{{t12DValueOf(1), t12DValueOf(2)}}}
+		m, row := t12DCompare(c, raw)
+		body := map[string]any{"status": 200, "success": true, "result": row}
+		schema := t12Detail(t, s, c.API)["outputSchema"].(map[string]any)
+		if !m.PositionValues || (len(m.EarlierSameNamePositions) == 1) != (names[0] == names[1]) || (validateJSONSchemaValue(schema, body) == nil) != (names[0] == "actual") {
+			t.Fatal("欠落とスキーマを独立判定")
+		}
+	}
+	for _, v := range []any{nil, "1", false, 22} {
+		raw := t12DRaw{Columns: []t12DColumn{{Name: ""}, {Name: "actual"}}, Rows: [][]t12DValue{{t12DValueOf(v), t12DValueOf(2)}}}
+		m, _ := t12DCompare(c, raw)
+		if m.PositionValues {
+			t.Fatal("値・型・NULL")
+		}
+	}
+	for _, cols := range [][]t12DColumn{{{Name: "actual"}}, {{}, {Name: "actual"}, {}}, {{Name: "actual"}, {Name: "hit"}}} {
+		m, _ := t12DCompare(c, t12DRaw{Columns: cols})
+		if m.Aliases || m.RowCount {
+			t.Fatal("列数・名前・行数")
+		}
+	}
+	for _, i := range []t12DIdentity{t12DTarget("wrong", "e", "db", "l", 0, 1), t12DTarget("17.0.5065.9", "Standard Developer Edition (64-bit)", "nyanql_sqlserver_test", "nyanql_probe_login", 170, 32768)} {
+		if i.DBMatch && i.LoginMatch && i.ProductMatch && i.SPID != 0 {
+			t.Fatal("接続先誤受理")
+		}
+	}
+}
+
+func TestT12DStopsBeforeRoutes(t *testing.T) {
+	probe := &r06Connector{}
+	r08UseProbe(t, probe)
+	s, cases := t12DFixtures(t)
+	c := cases[2]
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, tc := range []struct {
+		name    string
+		changes func(*r06Connector)
+	}{
+		{"列不足", func(p *r06Connector) { p.columns = []string{"actual"}; p.row = []driver.Value{int64(2)} }},
+		{"余分な列", func(p *r06Connector) { p.columns = append(p.columns, "hit"); p.row = append(p.row, int64(1)) }},
+		{"列名の取違え", func(p *r06Connector) { p.columns = []string{"actual", "hit"} }},
+		{"位置値の交換", func(p *r06Connector) { p.row[0], p.row[1] = p.row[1], p.row[0] }},
+		{"値欠落・NULL", func(p *r06Connector) { p.row[0] = nil }},
+		{"数値文字列", func(p *r06Connector) { p.row[0] = "1" }},
+		{"1行から0行", func(p *r06Connector) { p.row = nil }},
+		{"追加行", func(p *r06Connector) { p.extra = [][]driver.Value{p.row} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t12DMock(c, probe)
+			tc.changes(probe)
+			defer func() { probe.extra = nil }()
+			record := t12DRecord{Case: c}
+			before := probe.calls
+			err := t12DRun(t, ctx, conn, s, &record)
+			if err == nil || record.Raw.Close != "正常" || len(record.Routes) != 0 || probe.calls != before+1 || probe.execCalls != 0 {
+				t.Fatal("位置観測の異常後に進行")
+			}
+		})
+	}
+	empty := cases[5]
+	t12DMock(empty, probe)
+	probe.row = []driver.Value{nil}
+	rec := t12DRecord{Case: empty}
+	if t12DRun(t, ctx, conn, s, &rec) == nil || rec.Comparison.RowCount || len(rec.Routes) != 0 {
+		t.Fatal("0行から1行")
+	}
+	// 接続先の照合SQLだけを模擬ドライバへ渡す。名前の原文は照合結果に残さない。
+	probe.columns = []string{"version", "edition", "level", "db", "login", "spid", "permit"}
+	probe.row = []driver.Value{"17.0.5065.9", "Standard Developer Edition (64-bit)", int64(170), "対象外", "nyanql_probe_login", int64(52), int64(0)}
+	before := probe.calls
+	id, err := t12DIdentityQuery(ctx, conn)
+	if err == nil || id.DBMatch || strings.Contains(t12DJSON(id), "対象外") || probe.calls != before+1 {
+		t.Fatal("接続先不一致")
+	}
+	probe.row[3] = "nyanql_sqlserver_test"
+	id, err = t12DIdentityQuery(ctx, conn)
+	if err != nil || !id.DBMatch || !id.LoginMatch || !id.ProductMatch || id.SPID != 52 || id.Encryption != "未観測" {
+		t.Fatal("接続先正常対照")
+	}
+}

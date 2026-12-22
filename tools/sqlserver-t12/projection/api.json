@@ -1,0 +1,14 @@
+{
+  "array_a": {"sql": ["array_a.sql"]},
+  "array_b": {"sql": ["array_b.sql"]},
+  "in_only": {"sql": ["in_only.sql"]},
+  "distinct_names": {"sql": ["distinct_names.sql"]},
+  "same_name": {"sql": ["same_name.sql"]},
+  "expressions": {"sql": ["expressions.sql"]},
+  "conditional": {"sql": ["conditional.sql"]},
+  "quoted": {"sql": ["quoted.sql"]},
+  "via_api": {"script": "via_api.js", "paramCheck": "input.js", "outCheck": "out.js"},
+  "via_sql": {"script": "via_sql.js", "paramCheck": "input.js", "outCheck": "out.js"},
+  "proj_http": {"type": "mcp", "transport": "streamable_http", "tools": ["via_api", "via_sql"], "allowedOrigins": ["https://client.example"]},
+  "proj_stdio": {"type": "mcp", "transport": "stdio", "tools": ["via_api", "via_sql"]}
+}
