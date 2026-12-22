@@ -16,6 +16,9 @@ def success(value):
     return {"structuredContent": body, "content": [{"type": "text", "text": json.dumps(body)}]}
 
 
+WORK = Path("/t13-fixture")
+
+
 class Comparison(unittest.TestCase):
     def test_case_counts(self):
         for db in ("sqlite", "duckdb"):
@@ -33,13 +36,13 @@ class Comparison(unittest.TestCase):
             ({"rowsAffected": 0}, {"rowsAffected": 1})]:
             case = Case("A", "direct", "test", {}, want, SEED)
             with self.subTest(want=want):
-                c.verdict(case, success(want), [])
+                c.verdict(case, success(want), [], WORK)
                 with self.assertRaisesRegex(c.a.Failure, "固定期待値"):
-                    c.verdict(case, success(measured), [])
+                    c.verdict(case, success(measured), [], WORK)
                 other = success(want)
                 other["structuredContent"] = {"value": measured}
                 with self.assertRaisesRegex(c.a.Failure, "representations"):
-                    c.verdict(case, other, [])
+                    c.verdict(case, other, [], WORK)
 
     def test_independent_storage(self):
         types, data = c.native("duckdb")
@@ -51,24 +54,25 @@ class Comparison(unittest.TestCase):
 
     def test_sql_progress(self):
         case = dict(groups("sqlite"))["multi-commit"][0][0]
-        events = [dict(msg="sql_mutation_completed", file=name+".sql", rows_affected=count)
+        events = [dict(msg="sql_mutation_completed", level="DEBUG", api="pair",
+                       file=str(WORK / (name + ".sql")), rows_affected=count)
                   for name, count in case.counts]
-        c.verdict(case, success(case.want), events)
+        c.verdict(case, success(case.want), events, WORK)
         for changed in (events[:1], events+events[1:], events[::-1]):
             with self.assertRaisesRegex(c.a.Failure, "SQL実行順・件数"):
-                c.verdict(case, success(case.want), changed)
+                c.verdict(case, success(case.want), changed, WORK)
 
     def test_cause_and_recovery(self):
         failed, recovery = dict(groups("sqlite"))["js-rollback"][0]
         common = {"content": [{"type": "text", "text": "Tool execution failed"}], "isError": True}
         events = [dict(msg="script_console", message=s) for s in failed.markers]
-        c.verdict(failed, common, events)
+        c.verdict(failed, common, events, WORK)
         for altered in (events[:1], events[::-1], events[:1]+[dict(msg="script_console", message="t13-duplicate-duckdb")]):
             with self.assertRaisesRegex(c.a.Failure, "先行実行・原因"):
-                c.verdict(failed, common, altered)
+                c.verdict(failed, common, altered, WORK)
         with self.assertRaises(c.a.Failure):
-            c.verdict(recovery, common, [])
-        c.verdict(recovery, success(recovery.want), [])
+            c.verdict(recovery, common, [], WORK)
+        c.verdict(recovery, success(recovery.want), [], WORK)
 
     def test_cleanup_and_original_failure(self):
         group = dict(initial=rows(SEED), sessions=[], removed=False)
@@ -87,7 +91,7 @@ class Comparison(unittest.TestCase):
                     [sys.executable, "-c", "import sys;sys.stdin.buffer.readline();"+body],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 try:
-                    io = c.t12.t11.Session(child, selector, [])
+                    io = c.Session(child, selector, [])
                     step = {"send_state": "未送信"}
                     io.mutation_row = step
                     with self.assertRaisesRegex(c.a.Failure, label):

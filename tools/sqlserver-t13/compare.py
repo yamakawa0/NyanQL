@@ -84,7 +84,31 @@ def observe(observer, work, db, action, state):
     return observed["items"]
 
 
-def verdict(case, reply, events):
+class Session(t12.t11.Session):
+    """業務要求を最後まで送った後に観測した更新完了イベントだけを照合に渡す。"""
+
+    @staticmethod
+    def reject_unassigned(events):
+        require(not any(e["msg"] == "sql_mutation_completed" for e in events), "更新完了ログの帰属不明")
+
+    def send(self, message, deadline):
+        self.reject_unassigned(self.events)
+        super().send(message, deadline)
+
+    def log_bytes(self, chunk):
+        start = len(self.events)
+        super().log_bytes(chunk)
+        if self.mutation_row is None or self.mutation_row["send_state"] != "送信済み":
+            self.reject_unassigned(self.events[start:])
+
+    def logs(self):
+        events = super().logs()
+        if self.mutation_row is None:
+            self.reject_unassigned(events)
+        return events
+
+
+def verdict(case, reply, events, work):
     # 許可した固定応答のみを結果に残す。DBの例外本文やログ原文は保存しない。
     if case.error:
         text = "Tool arguments did not match the input schema" if case.error == "input" else "Tool execution failed"
@@ -93,9 +117,17 @@ def verdict(case, reply, events):
     else:
         body = t12.t11.t05.output.tool_body(reply)
         same(body, {"value": case.want}, "MCP固定期待値")
-    counts = [(Path(e["file"]).stem, e["rows_affected"]) for e in events if e["msg"] == "sql_mutation_completed"]
+    mutations = [e for e in events if e["msg"] == "sql_mutation_completed"]
+    counts = []
+    require(len(mutations) == len(case.counts), "SQL実行順・件数")
+    for event, (name, expected) in zip(mutations, case.counts):
+        count = event.get("rows_affected")
+        filename = name + ".sql"
+        require(event.get("api") == case.op and event.get("level") == "DEBUG" and
+                event.get("file") == str(work / filename) and type(count) is int and count == expected,
+                "SQL実行順・件数")
+        counts.append({"api": event["api"], "file": filename, "rows_affected": count})
     markers = [e["message"] for e in events if e["msg"] == "script_console"]
-    same(counts, case.counts, "SQL実行順・件数")
     same(markers, case.markers, "先行実行・原因")
     if case.markers and counts:
         sequence = [e["msg"] for e in events if e["msg"] in ("script_console", "sql_mutation_completed")]
@@ -109,7 +141,7 @@ def session(binary, work, db, version, section, record):
         env={"HOME": str(work)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         record.update(pid=child.pid, eof=False, forced=False)
         try:
-            io = t12.t11.Session(child, selector, [])
+            io = Session(child, selector, [])
             init = io.request(a.INIT, [], 20)
             same(init, {"capabilities": {"tools": {"listChanged": False}}, "protocolVersion": "2025-11-25",
                         "serverInfo": {"name": "t13", "version": version}}, "MCP初期化")
@@ -130,7 +162,7 @@ def session(binary, work, db, version, section, record):
                 io.mutation_row = step
                 reply = io.request(b.request("tools/call", request_id, name="entry", arguments=args), [], 20)
                 step["received"] = True
-                step["observed"] = verdict(case, reply, io.logs())
+                step["observed"] = verdict(case, reply, io.logs(), work)
                 io.mutation_row = None
                 if db == "sqlite":
                     uri = (work / "fixture.db").as_uri() + "?mode=ro"
@@ -151,7 +183,7 @@ def session(binary, work, db, version, section, record):
 
 
 def run_group(binary, observer, db, version, sections, record):
-    work = Path(tempfile.mkdtemp(prefix="t13-db-"))
+    work = Path(tempfile.mkdtemp(prefix="t13-db-")).resolve()
     try:
         (work / "process").mkdir()
         assets(work, db)

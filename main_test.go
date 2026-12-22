@@ -25397,22 +25397,7 @@ func TestT13FileObservation(t *testing.T) {
 
 func t13ObserveFile(t *testing.T, driver, path, action string) {
 	t.Helper()
-	_, err := os.Lstat(path)
-	if action == "seed" && !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("既存ファイルへの初期化を拒否")
-	}
-	if action == "read" {
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			t.Fatal("独立観測対象が不正")
-		}
-		if driver == "sqlite3" {
-			path += "?mode=ro"
-		} else {
-			path += "?access_mode=read_only"
-		}
-	}
-	pool, err := sql.Open(driver, path)
+	pool, err := t13OpenObservation(driver, path, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25626,5 +25611,95 @@ func TestT13LocalHTTP(t *testing.T) {
 				t.Fatal("観測接続返却")
 			}
 		})
+	}
+}
+
+// SQLiteの固定ドライバへfile: URIを渡し、パス中の ?・# と接続オプションを区別する。
+func t13OpenObservation(driver, path, action string) (*sql.DB, error) {
+	info, err := os.Lstat(path)
+	switch action {
+	case "seed":
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("既存ファイルへの初期化を拒否")
+		}
+	case "read":
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("独立観測対象が不正")
+		}
+	default:
+		return nil, errors.New("観測操作が不正")
+	}
+	switch driver {
+	case "sqlite3":
+		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rwc"}
+		if action == "read" {
+			uri.RawQuery = "mode=ro"
+		}
+		path = uri.String()
+	case "duckdb":
+		if action == "read" {
+			path += "?access_mode=read_only"
+		}
+	default:
+		return nil, errors.New("観測ドライバが不正")
+	}
+	return sql.Open(driver, path)
+}
+
+func TestT13SQLiteReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	for i, name := range []string{"plain.db", "日本語 空白#値?100%.db"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name)
+			if pool, err := t13OpenObservation("sqlite3", path, "read"); err == nil {
+				pool.Close()
+				t.Fatal("不存在のDBを受理")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("不存在のDBを作成")
+			}
+			seed, err := t13OpenObservation("sqlite3", path, "seed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer seed.Close()
+			if _, err := seed.Exec("CREATE TABLE proof (v INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			want := 30 + i
+			if _, err := seed.Exec("INSERT INTO proof VALUES (?)", want); err != nil {
+				t.Fatal(err)
+			}
+			if other, err := t13OpenObservation("sqlite3", path, "seed"); err == nil {
+				other.Close()
+				t.Fatal("既存DBのseedを受理")
+			}
+			reader, err := t13OpenObservation("sqlite3", path, "read")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			var got int
+			if err := reader.QueryRow("SELECT v FROM main.proof").Scan(&got); err != nil || got != want {
+				t.Fatalf("対象ファイルの読取り: 値=%d err=%v", got, err)
+			}
+			_, err = reader.Exec("UPDATE main.proof SET v=99")
+			var dbErr sqlite3.Error
+			if !errors.As(err, &dbErr) || dbErr.Code != sqlite3.ErrReadonly {
+				t.Fatalf("主DBの書込みがSQLITE_READONLYにならない: %v", err)
+			}
+			var count int
+			if err := seed.QueryRow("SELECT COUNT(*),MIN(v) FROM main.proof").Scan(&count, &got); err != nil || count != 1 || got != want {
+				t.Fatalf("独立接続で再確認: 件数=%d 値=%d err=%v", count, got, err)
+			}
+		})
+	}
+	if pool, err := t13OpenObservation("sqlite3", dir, "read"); err == nil {
+		pool.Close()
+		t.Fatal("通常ファイル以外を受理")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatal("誤ったファイル名への作成", err)
 	}
 }
