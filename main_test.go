@@ -24733,3 +24733,448 @@ if(!Array.isArray(rows) || rows.length!==1 || !Number.isInteger(rows[0].reply)) 
 		t.Fatalf("模擬対向が接続終了を確認できない: %v", err)
 	}
 }
+
+// T12のHTTP境界。AcceptとDialをプロセス内のパイプだけで対にする。
+type t12PipeListener struct {
+	in   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *t12PipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.in:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *t12PipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+func (l *t12PipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *t12PipeListener) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if network != "tcp" || addr != "nyanql.invalid:80" {
+		return nil, errors.New("試験用HTTP宛先外")
+	}
+	client, server := net.Pipe()
+	select {
+	case l.in <- server:
+		return client, nil
+	case <-ctx.Done():
+	case <-l.done:
+	}
+	client.Close()
+	server.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, net.ErrClosed
+}
+
+func t12PipeClient(t *testing.T, h http.Handler) *http.Client {
+	t.Helper()
+	listener := &t12PipeListener{in: make(chan net.Conn), done: make(chan struct{})}
+	server := newConfiguredHTTPServer("", h, HTTPTimeoutsConfig{})
+	var connections sync.WaitGroup
+	server.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			connections.Add(1)
+		case http.StateClosed:
+			connections.Done()
+		}
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	tr := &http.Transport{DialContext: listener.dial, MaxConnsPerHost: 2}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			t.Error(err)
+			server.Close()
+		}
+		if err := <-stopped; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve終了: %v", err)
+		}
+		closed := make(chan struct{})
+		go func() { connections.Wait(); close(closed) }()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+			t.Error("HTTP接続の回収未完了")
+		}
+	})
+	return client
+}
+
+func t12PipePost(ctx context.Context, client *http.Client, path, body, side string, status int) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://nyanql.invalid"+path, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth("pipe", "pipe")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if side != "" {
+		req.Header.Set("X-T12-Side", side)
+	}
+	if path == "/t12_http" {
+		req.Header.Set("Origin", "https://client.example")
+		req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(res.Body)
+	closeErr := res.Body.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	media, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
+	if res.StatusCode != status || media != "application/json" {
+		return nil, fmt.Errorf("HTTP %d, Content-Type %q, 期待 %d application/json", res.StatusCode, media, status)
+	}
+	if path == "/t12_http" && (res.Header.Get("MCP-Protocol-Version") != "2025-11-25" || res.Header.Get("Access-Control-Allow-Origin") != "https://client.example") {
+		return nil, errors.New("MCPの版またはOriginが不一致")
+	}
+	var msg map[string]any
+	err = json.Unmarshal(raw, &msg)
+	return msg, err
+}
+
+var errT12PipeResponse = errors.New("HTTP応答が固定期待値と不一致")
+
+// MCPのtextはJSONとして比較し、structuredContentを含む外側の応答も完全一致で検査する。
+func t12PipeCompare(msg map[string]any, want string, toolSuccess bool) error {
+	var expected map[string]any
+	if err := json.Unmarshal([]byte(want), &expected); err != nil {
+		return err
+	}
+	if toolSuccess {
+		res, _ := msg["result"].(map[string]any)
+		content, _ := res["content"].([]any)
+		if len(content) != 1 {
+			return errors.New("MCP contentの件数")
+		}
+		block, _ := content[0].(map[string]any)
+		text, ok := block["text"].(string)
+		var decoded any
+		if !ok || len(block) != 2 || block["type"] != "text" || json.Unmarshal([]byte(text), &decoded) != nil || !reflect.DeepEqual(decoded, res["structuredContent"]) {
+			return errors.New("MCPの両表現が不一致")
+		}
+		wantResult := expected["result"].(map[string]any)
+		wantResult["content"] = content
+	}
+	if !reflect.DeepEqual(msg, expected) {
+		return fmt.Errorf("%w: 応答=%v、期待=%v", errT12PipeResponse, msg, expected)
+	}
+	return nil
+}
+
+func t12PipeQueries(calls []*t12CheckQuery, execs, inUse int, placeholders string, args []driver.NamedValue) error {
+	want := 0
+	if placeholders != "" {
+		want = 1
+	}
+	if len(calls) != want || execs != 0 || inUse != 0 {
+		return fmt.Errorf("Query=%d 期待=%d Exec=%d 使用中=%d", len(calls), want, execs, inUse)
+	}
+	if want == 0 {
+		return nil
+	}
+	sqlText := "WITH picked AS (SELECT id, label FROM t12_rows WHERE id IN (" + placeholders + ")) SELECT id AS id, label AS label FROM picked ORDER BY id;"
+	c := calls[0]
+	if len(c.args) != len(args) {
+		return fmt.Errorf("引数の個数 %d、期待 %d", len(c.args), len(args))
+	}
+	for i, v := range c.args {
+		if !reflect.DeepEqual(v, args[i]) {
+			return fmt.Errorf("引数%d 実測 %T(%v), 期待 %T(%v)", i+1, v.Value, v, args[i].Value, args[i])
+		}
+	}
+	if strings.Join(strings.Fields(c.sql), " ") != sqlText || c.closed != 1 || !reflect.DeepEqual(c.columns, []string{"id", "label"}) {
+		return fmt.Errorf("SQL=%q 引数=%#v 列=%v Rows解放=%d、期待SQL=%q 引数=%#v", c.sql, c.args, c.columns, c.closed, sqlText, args)
+	}
+	return nil
+}
+
+func t12PipeTools(msg map[string]any) error {
+	raw, err := os.ReadFile("tools/sqlserver-t12/input_schemas.json")
+	if err != nil {
+		return err
+	}
+	var schemas map[string]any
+	if err := json.Unmarshal(raw, &schemas); err != nil {
+		return err
+	}
+	res, _ := msg["result"].(map[string]any)
+	tools, _ := res["tools"].([]any)
+	if len(msg) != 3 || msg["jsonrpc"] != "2.0" || msg["id"] != "list" || len(res) != 1 || len(tools) != len(schemas) {
+		return errors.New("tools/listの応答が不一致")
+	}
+	for _, item := range tools {
+		tool, _ := item.(map[string]any)
+		name, _ := tool["name"].(string)
+		want, ok := schemas[name]
+		if !ok || !reflect.DeepEqual(tool["inputSchema"], want) {
+			return fmt.Errorf("公開ツール名・入力スキーマ不一致: %q", name)
+		}
+		delete(schemas, name)
+	}
+	return nil
+}
+
+// T12のSQL計測と、T08で使用したINT・NVARCHARの列情報を組み合わせる。
+type t12PipeConnector struct{ *t12CheckProbe }
+type t12PipeConn struct{ *t12CheckConn }
+
+func (p t12PipeConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	raw, err := p.t12CheckProbe.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return t12PipeConn{raw.(*t12CheckConn)}, nil
+}
+
+func (c t12PipeConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	rows, err := c.t12CheckConn.QueryContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	return &t08SQLiteRows{Rows: rows}, nil
+}
+
+func TestT12PipeHTTP(t *testing.T) {
+	resetJavascriptInclude(t)
+	old := config
+	config = Config{Name: "t12", Version: "pipe-test", BasicAuth: BasicAuthConfig{Username: "pipe", Password: "pipe"}}
+	t.Cleanup(func() { config = old })
+	setTestAPISnapshot(t, loadTestAPIConfig(t, "tools/sqlserver-t12/api.json").Snapshot)
+	path := filepath.Join(t.TempDir(), "rows.db")
+	seed, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = seed.Exec("CREATE TABLE t12_rows(id INTEGER PRIMARY KEY,label TEXT NOT NULL); INSERT INTO t12_rows VALUES(1,'日本語'),(2,'O''Brien')")
+	closeErr := seed.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("初期行: %v, %v", err, closeErr)
+	}
+	probe := t12PipeConnector{&t12CheckProbe{r06Connector: &r06Connector{sqlitePath: "file:" + path + "?mode=ro"}}}
+	pool := sql.OpenDB(probe)
+	pool.SetMaxOpenConns(1)
+	oldDB, oldType := db, dbType
+	db, dbType = pool, "sqlserver"
+	t.Cleanup(func() { db, dbType = oldDB, oldType })
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil || pool.Stats().OpenConnections != 0 {
+			t.Errorf("プール終了: %v / %v", err, pool.Stats())
+		}
+	})
+	product := newServiceHTTPHandler()
+	entered := make(chan string, 2)
+	gates := map[string]chan struct{}{"L": make(chan struct{}), "R": make(chan struct{})}
+	client := t12PipeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if side := r.Header.Get("X-T12-Side"); side != "" {
+			entered <- side
+			select {
+			case <-gates[side]:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		product.ServeHTTP(w, r)
+	}))
+	const one = `{"id":1,"label":"日本語"}`
+	const two = `{"id":2,"label":"O'Brien"}`
+	rpc := func(id, method, params string) string {
+		return `{"jsonrpc":"2.0","id":"` + id + `","method":"` + method + `","params":` + params + `}`
+	}
+	result := func(id, value string) string { return `{"jsonrpc":"2.0","id":"` + id + `","result":` + value + `}` }
+	lookup := func(id, ids string) string { return rpc(id, "lookup", `{"ids":`+ids+`}`) }
+	tool := func(id, name, ids string) string {
+		return rpc(id, "tools/call", `{"name":"`+name+`","arguments":{"ids":`+ids+`}}`)
+	}
+	const mcp = "/t12_http"
+	const rpcPath = "/nyan-rpc"
+	cases := []struct {
+		name, path, body string
+		status           int
+		want, params     string
+		args             []driver.NamedValue
+		toolSuccess      bool
+	}{
+		{"SQL_2行", "/lookup", `{"ids":[2,1]}`, 200, `{"success":true,"status":200,"result":[` + one + "," + two + `]}`, "@p1,@p2", t12BackgroundArgs(float64(2), float64(1)), false},
+		{"SQL_0行", "/lookup", `{"ids":[]}`, 200, `{"success":true,"status":200,"result":[]}`, "NULL", nil, false},
+		{"SQL_入力拒否", "/via_api", `{"ids":"bad"}`, 400, `{"success":false,"status":400,"error":"Request check failed"}`, "", nil, false},
+		{"RPC_正常", rpcPath, lookup("rpc", "[1]"), 200, result("rpc", `{"success":true,"result":[`+one+`]}`), "@p1", t12BackgroundArgs(float64(1)), false},
+		{"RPC_未知のメソッド", rpcPath, rpc("missing", "unknown", "{}"), 404, `{"jsonrpc":"2.0","id":"missing","error":{"code":-32601,"message":"SQL files not found","data":{}}}`, "", nil, false},
+		{"MCP_初期化", mcp, rpc("init", "initialize", `{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"pipe","version":"1"}}`), 200, result("init", `{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"t12","version":"pipe-test"}}`), "", nil, false},
+		{"MCP_公開一覧", mcp, rpc("list", "tools/list", "{}"), 200, "", "", nil, false},
+		{"MCP_子API", mcp, tool("child", "via_api", "[1]"), 200, result("child", `{"structuredContent":{"rows":[`+one+`]}}`), "@p1", t12BackgroundArgs(float64(1)), true},
+		{"MCP_入力拒否", mcp, tool("reject", "via_api", `"bad"`), 200, result("reject", `{"isError":true,"content":[{"type":"text","text":"Tool arguments did not match the input schema"}]}`), "", nil, false},
+		{"MCP_直後の回復", mcp, tool("recover", "via_sql", "[2]"), 200, result("recover", `{"structuredContent":{"rows":[`+two+`]}}`), "@p1", t12BackgroundArgs(float64(2)), true},
+	}
+	for _, tc := range cases {
+		before := len(probe.queries)
+		msg, err := t12PipePost(t.Context(), client, tc.path, tc.body, "", tc.status)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.want == "" {
+			err = t12PipeTools(msg)
+		} else {
+			err = t12PipeCompare(msg, tc.want, tc.toolSuccess)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if err = t12PipeQueries(probe.queries[before:], probe.execCalls, pool.Stats().InUse, tc.params, tc.args); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	// 両HTTPハンドラ到達後、先に到達させたLを保留しRから応答する。
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	replies := map[string]chan error{}
+	for _, v := range []struct{ side, ids, row string }{{"L", "[1]", one}, {"R", "[2]", two}} {
+		reply := make(chan error, 1)
+		replies[v.side] = reply
+		workers.Go(func() {
+			msg, err := t12PipePost(ctx, client, rpcPath, lookup(v.side, v.ids), v.side, 200)
+			if err == nil {
+				err = t12PipeCompare(msg, result(v.side, `{"success":true,"result":[`+v.row+`]}`), false)
+			}
+			reply <- err
+		})
+		select {
+		case side := <-entered:
+			if side != v.side {
+				t.Fatal("到達ID不一致")
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for _, v := range []struct {
+		side string
+		id   float64
+	}{{"R", 2}, {"L", 1}} {
+		before := len(probe.queries)
+		close(gates[v.side])
+		if err := <-replies[v.side]; err != nil {
+			t.Fatal(err)
+		}
+		if err := t12PipeQueries(probe.queries[before:], probe.execCalls, pool.Stats().InUse, "@p1", t12BackgroundArgs(v.id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// 最初の応答を読み切って検査できた場合だけ、次の要求を送る。
+func TestT12PipeFailures(t *testing.T) {
+	const want = `{"jsonrpc":"2.0","id":"a","result":{"rows":[1]}}`
+	const rejected = `{"jsonrpc":"2.0","id":"a","result":{"isError":true,"content":[{"type":"text","text":"Tool arguments did not match the input schema"}]}}`
+	for _, tc := range []struct{ name, body, expected string }{
+		{"期限", "", ""}, {"途中切断", "{", ""}, {"JSON不正", "{", ""},
+		{"要求ID違い", strings.Replace(want, `"a"`, `"b"`, 1), want},
+		{"返却値違い", strings.Replace(want, "[1]", "[2]", 1), want},
+		{"期待拒否の原因違い", strings.Replace(rejected, "Tool arguments did not match the input schema", "Tool execution failed", 1), rejected},
+		{"拒否に正常値が混入", strings.Replace(rejected, `"isError":true`, `"structuredContent":{},"isError":true`, 1), rejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var received atomic.Int32
+			finished := make(chan struct{})
+			client := t12PipeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if received.Add(1) != 1 {
+					http.Error(w, "後続要求", 500)
+					return
+				}
+				defer close(finished)
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch tc.name {
+				case "期限":
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				case "途中切断":
+					w.Header().Set("Content-Length", "20")
+				}
+				io.WriteString(w, tc.body)
+			}))
+			timeout := 5 * time.Second
+			if tc.name == "期限" {
+				timeout = time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			var err error
+			for range 2 {
+				var msg map[string]any
+				msg, err = t12PipePost(ctx, client, "/", "{}", "", 200)
+				if err == nil {
+					err = t12PipeCompare(msg, tc.expected, false)
+				}
+				if err != nil {
+					break
+				}
+			}
+			waitForSignal(t, finished, "模擬HTTPハンドラの終了")
+			if received.Load() != 1 || err == nil {
+				t.Fatalf("受信回数=%d 失敗=%v", received.Load(), err)
+			}
+			switch tc.name {
+			case "期限":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+			case "途中切断":
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatal(err)
+				}
+			case "JSON不正":
+				var syntax *json.SyntaxError
+				if !errors.As(err, &syntax) {
+					t.Fatal(err)
+				}
+			default:
+				if !errors.Is(err, errT12PipeResponse) {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestT12PipeMeasurementControls(t *testing.T) {
+	args := t12BackgroundArgs(float64(1))
+	valid := t12CheckQuery{sql: "WITH picked AS (SELECT id, label FROM t12_rows WHERE id IN (@p1)) SELECT id AS id, label AS label FROM picked ORDER BY id;", args: args, columns: []string{"id", "label"}, closed: 1}
+	noClose := valid
+	noClose.closed = 0
+	for _, tc := range []struct {
+		name         string
+		calls        []*t12CheckQuery
+		execs, inUse int
+		valid        bool
+	}{
+		{"正常", []*t12CheckQuery{&valid}, 0, 0, true},
+		{"Query欠落", nil, 0, 0, false}, {"Query重複", []*t12CheckQuery{&valid, &valid}, 0, 0, false},
+		{"意図しないExec", []*t12CheckQuery{&valid}, 1, 0, false},
+		{"Rows解放欠落", []*t12CheckQuery{&noClose}, 0, 0, false},
+		{"接続未返却", []*t12CheckQuery{&valid}, 0, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := t12PipeQueries(tc.calls, tc.execs, tc.inUse, "@p1", args); (err == nil) != tc.valid {
+				t.Fatalf("SQL・解放判定: %v", err)
+			}
+		})
+	}
+}
