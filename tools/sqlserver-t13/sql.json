@@ -1,0 +1,19 @@
+{
+  "bind": "SELECT /*text*/'x' AS first_value, /*n*/0 AS n, /*text*/'x' AS repeated",
+  "nullable": "SELECT CAST(/*item*/'x' AS VARCHAR) AS item",
+  "pick": "SELECT id,label FROM items WHERE id IN (/*ids*/1) ORDER BY id",
+  "branch": "SELECT id,label FROM items WHERE 1=1 /*IF wanted != null*/ AND id=/*wanted*/0 /*END*/ ORDER BY id",
+  "all_rows": "SELECT id,label FROM items ORDER BY id",
+  "joined": "SELECT a.id,b.label FROM items a JOIN items b ON b.id=3-a.id ORDER BY a.id",
+  "aggregate": "SELECT COUNT(*) AS total,SUM(id) AS sum_id FROM items",
+  "subquery": "SELECT label FROM items WHERE id=(SELECT MAX(id) FROM items)",
+  "cte": "WITH selected AS (SELECT id FROM items WHERE id>=2) SELECT id FROM selected ORDER BY id",
+  "limit_ids": "SELECT id FROM items WHERE id IN (/*ids*/1) ORDER BY id",
+  "engine": {"sqlite":"SELECT sqlite_version() AS engine", "duckdb":"SELECT version() AS engine"},
+  "native": {"sqlite":"SELECT printf('%03d',2) AS formatted","duckdb":"SELECT lpad(2::VARCHAR,3,'0') AS formatted"},
+  "types": "SELECT unicode_text,missing,empty_text,zero_n,flag,whole,fraction,precise,stamp,date_text,ordinary,empty_blob,object_blob,array_blob,null_blob,broken_blob,object_text,array_text,null_text FROM typed",
+  "insert_one": "INSERT INTO items(id,label) VALUES (/*id*/0,/*label*/'x')",
+  "second": "INSERT INTO items(id,label) VALUES (/*next*/0,/*after*/'x')",
+  "update_one": "UPDATE items SET label=/*label*/'x' WHERE id=/*id*/0",
+  "delete_one": "DELETE FROM items WHERE id=/*id*/0"
+}

@@ -25371,3 +25371,260 @@ func (wire *t12PipeMCPWire) check(complete bool) error {
 	}
 	return nil
 }
+
+// T13-Aの独立観測。親が新規作成した作業ディレクトリ内の固定名だけを扱う。
+// 両バイナリを止めた後でも、同じドライバで確定行とScanの元の型を再取得できる。
+func TestT13FileObservation(t *testing.T) {
+	action := os.Getenv("NYANQL_T13_ACTION")
+	if action == "" {
+		for _, driver := range []string{"sqlite3", "duckdb"} {
+			t.Run(driver, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "fixture.db")
+				t13ObserveFile(t, driver, path, "seed")
+				t13ObserveFile(t, driver, path, "read")
+			})
+		}
+		return
+	}
+	dir := os.Getenv("NYANQL_T13_DIR")
+	driver := os.Getenv("NYANQL_T13_DRIVER")
+	if !filepath.IsAbs(dir) || !strings.HasPrefix(filepath.Base(dir), "t13-db-") ||
+		(driver != "sqlite3" && driver != "duckdb") || (action != "seed" && action != "read") {
+		t.Fatal("T13専用作業領域または操作が不正")
+	}
+	t13ObserveFile(t, driver, filepath.Join(dir, "fixture.db"), action)
+}
+
+func t13ObserveFile(t *testing.T, driver, path, action string) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if action == "seed" && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("既存ファイルへの初期化を拒否")
+	}
+	if action == "read" {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatal("独立観測対象が不正")
+		}
+		if driver == "sqlite3" {
+			path += "?mode=ro"
+		} else {
+			path += "?access_mode=read_only"
+		}
+	}
+	pool, err := sql.Open(driver, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if action == "seed" {
+		seed, err := os.ReadFile("tools/sqlserver-t13/seed.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(string(seed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type row struct {
+		ID    int    `json:"id"`
+		Label string `json:"label"`
+	}
+	var items = []row{}
+	rows, err := pool.Query("SELECT id,label FROM items ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var item row
+		if err := rows.Scan(&item.ID, &item.Label); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, item)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = pool.Query("SELECT * FROM typed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil || !rows.Next() {
+		t.Fatal("型観測の1行がない", err)
+	}
+	values, ptrs := make([]any, len(cols)), make([]any, len(cols))
+	for i := range ptrs {
+		ptrs[i] = &values[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		t.Fatal(err)
+	}
+	types, data := map[string]string{}, map[string]any{}
+	for i, name := range cols {
+		types[name] = fmt.Sprintf("%T", values[i])
+		data[name] = values[i] // []byteは観測器JSONではBase64になる。製品のJSONとは別に照合する。
+	}
+	if rows.Next() || errors.Join(rows.Err(), rows.Close()) != nil {
+		t.Fatal("型観測の終端")
+	}
+	if os.Getenv("NYANQL_T13_ACTION") != "" {
+		result, err := json.Marshal(map[string]any{"items": items, "types": types, "data": data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("T13-OBS", string(result))
+	}
+}
+
+// 基準版にもこのテストだけを重ねて実行する。通常SQL APIの公開応答、
+// debug件数と別接続の全行を、実ファイルDBで要求ごとに独立に確認する。
+func TestT13LocalHTTP(t *testing.T) {
+	for _, driver := range []string{"sqlite3", "duckdb"} {
+		t.Run(driver, func(t *testing.T) {
+			dir := t.TempDir()
+			pool, err := sql.Open(driver, filepath.Join(dir, "http.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool.SetMaxOpenConns(2)
+			oldDB, oldType := db, dbType
+			db, dbType = pool, driver
+			defer func() {
+				db, dbType = oldDB, oldType
+				if err := pool.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			if _, err := pool.Exec("CREATE TABLE items(id INTEGER PRIMARY KEY,label VARCHAR NOT NULL); INSERT INTO items VALUES (1,'既存')"); err != nil {
+				t.Fatal(err)
+			}
+			observer, err := pool.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.Close()
+			resetJavascriptInclude(t)
+			source, err := os.ReadFile("tools/sqlserver-t13/sql.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var queries map[string]json.RawMessage
+			if err := json.Unmarshal(source, &queries); err != nil {
+				t.Fatal(err)
+			}
+			defs := make(map[string]APIConfig)
+			for _, key := range []string{"insert_one", "update_one", "delete_one", "all_rows"} {
+				var query string
+				if err := json.Unmarshal(queries[key], &query); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, key+".sql")
+				writeTestFile(t, path, query)
+				defs[key] = APIConfig{SQL: []string{path}}
+			}
+			setTestSQLFiles(t, defs)
+			logs := captureServiceLogs(t, slog.LevelDebug)
+			first, extra := "1:既存", "10:追加"
+			for _, tc := range []struct {
+				api, args string
+				count     int // -1は主キー違反、-2は最終SELECT
+				committed []string
+			}{
+				{"insert_one", "id=10&label=追加", 1, []string{first, extra}},
+				{"update_one", "id=10&label=更新", 1, []string{first, "10:更新"}},
+				{"update_one", "id=90&label=対象外", 0, []string{first, "10:更新"}},
+				{"insert_one", "id=1&label=違反", -1, []string{first, "10:更新"}},
+				{"update_one", "id=10&label=回復", 1, []string{first, "10:回復"}},
+				{"delete_one", "id=10", 1, []string{first}},
+				{"delete_one", "id=90", 0, []string{first}},
+				{"all_rows", "", -2, []string{first}},
+			} {
+				logs.Reset()
+				rec := httptest.NewRecorder()
+				handleRequest(rec, httptest.NewRequest(http.MethodGet, "/"+tc.api+"?"+tc.args, nil))
+				wantBody := `{"success":true,"status":200,"result":{}}`
+				code := http.StatusOK
+				if tc.count == -1 {
+					code = http.StatusInternalServerError
+					wantBody = `{"success":false,"status":500,"error":{"message":"Error executing SQL query"}}`
+				} else if tc.count == -2 {
+					wantBody = `{"success":true,"status":200,"result":[{"id":1,"label":"既存"}]}`
+				}
+				got := decodeTestJSONObject(t, rec.Body.Bytes())
+				if rec.Code != code || !reflect.DeepEqual(got, decodeTestJSONObject(t, []byte(wantBody))) {
+					t.Fatalf("%s HTTP %d %s", tc.api, rec.Code, rec.Body.String())
+				}
+				if code == http.StatusOK {
+					schema, err := generateSQLOutputSchema(defs[tc.api].SQL)
+					if err != nil || validateJSONSchemaValue(schema, got) != nil {
+						t.Fatalf("%s 公開スキーマ不一致", tc.api)
+					}
+				}
+				var counts []int
+				var causes []string
+				for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+					if len(line) == 0 {
+						continue
+					}
+					event := decodeTestJSONObject(t, line)
+					switch event["msg"] {
+					case "sql_mutation_completed":
+						if event["api"] != tc.api || event["file"] != defs[tc.api].SQL[0] {
+							t.Fatal("別SQLの更新件数")
+						}
+						count, ok := event["rows_affected"].(float64)
+						if !ok || count != float64(tc.count) {
+							t.Fatal("更新件数不一致")
+						}
+						counts = append(counts, int(count))
+					case "sql_execution_failed":
+						causes = append(causes, fmt.Sprint(event["error_detail"]))
+					}
+				}
+				var wantCounts []int
+				var wantCauses []string
+				if tc.count >= 0 {
+					wantCounts = []int{tc.count}
+				}
+				if tc.count == -1 {
+					cause := "UNIQUE constraint failed: items.id"
+					if driver == "duckdb" {
+						cause = `Constraint Error: Duplicate key "id: 1" violates primary key constraint.`
+					}
+					wantCauses = []string{cause}
+				}
+				if !reflect.DeepEqual(counts, wantCounts) || !reflect.DeepEqual(causes, wantCauses) {
+					t.Fatalf("%s 更新または失敗の原因不一致 %v %v", tc.api, counts, causes)
+				}
+				result, err := observer.QueryContext(context.Background(), "SELECT id,label FROM items ORDER BY id")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved []string
+				for result.Next() {
+					var id int
+					var label string
+					if err := result.Scan(&id, &label); err != nil {
+						t.Fatal(err)
+					}
+					saved = append(saved, fmt.Sprintf("%d:%s", id, label))
+				}
+				if err := errors.Join(result.Err(), result.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(saved, tc.committed) || pool.Stats().InUse != 1 {
+					t.Fatalf("%s 確定行または接続返却 %v", tc.api, saved)
+				}
+			}
+			if err := observer.Close(); err != nil || pool.Stats().InUse != 0 {
+				t.Fatal("観測接続返却")
+			}
+		})
+	}
+}

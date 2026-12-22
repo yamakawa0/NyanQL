@@ -1,6 +1,6 @@
 # 段階04 T12　NyanQLのAPI実行経路
 
-**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はb18c56fのレビューで受理済み。T12-Aは受理済み、Bでは既存Macのアプリ別受信制御を優先調査する。[B-1のMac確認器の指摘2件と取得範囲での調査](stage04-t12-environment.md#b1-accepted)は再レビュー受理。Mac・Windowsのユーザー実測は取得範囲で受理。T12-B1-03修正とMac管理者手順は受理済み。PF無効のため既存PF方式は採用保留。Mac・Windowsの実測転記と隔離案比較は受理済み。[HTTP補完の指摘2件](#t12-http-review)は修正済み・再レビュー待ち。隔離環境は未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
+**T12-Dの実配列射影は準備・単体・オフライン検証が受理され、実DB調査1回が完了した。** 19ケース・171応答の[調査結果はChatGPT総合レビュー済み・受理](stage04-t12-projection.md#t12-d-projection-accepted)。保証範囲は[ユーザーが案1に決定](stage04-t12-projection.md#t12-d-projection-policy)。[入出力検査内のSQL計測](#t12-check-sql)は受理済み。[Push・スケジュールのSQL計測](#t12-push-schedule)はChatGPTレビュー受理済み。[OAuth・WebSocket両方向のSQL計測](#t12-oauth-websocket)はb18c56fのレビューで受理済み。T12-Aは受理済み、Bでは既存Macのアプリ別受信制御を優先調査する。[B-1のMac確認器の指摘2件と取得範囲での調査](stage04-t12-environment.md#b1-accepted)は再レビュー受理。Mac・Windowsのユーザー実測は取得範囲で受理。T12-B1-03修正とMac管理者手順は受理済み。PF無効のため既存PF方式は採用保留。Mac・Windowsの実測転記と隔離案比較は受理済み。[HTTP補完の指摘2件](#t12-http-review)はcb1f722でChatGPT再レビュー受理。隔離環境は未確定、Cは未実施。T12-D・T12・段階04全体は未判定、段階05は未着手。[実DBの19ケースと仕様判断事項](stage04-t12-projection.md#t12-d-projection-live) ／ [Aの受理](#t12-a-accepted)
 
 開発指示書第10章T12の合格条件は、現行経路で参照・更新・失敗処理が機能し、公開出力スキーマと実出力が一致すること。開始コミットは `fc0f3aeb28308c410f134d72ebd3e5a752a6fab2`。開始時は `feature/sqlserver`、HEAD・追跡先・リモート先端一致、作業ツリーはクリーン。対象製品は段階03合格時の `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、候補識別値は `sqlserver-test-efb9386`。[試験計画](stage04-test-plan.md) ／ [作成者回答](clarifications-2026-12-03.md) ／ [段階03の完了判定とソース対応](stage03-summary.md)
 
@@ -499,4 +499,13 @@ MCP 2025-11-25では、初期化成功後にクライアントがIDなしの `no
 
 修正前の誤通過と意図した差し替え対照の失敗を上に記録した。最終回帰は全件成功。Macのリンク時には従来同様にGoオブジェクトとリンク対象macOSの版の差を示す警告が出た。試験ではOS上のTCP待受け、固定候補のHTTP起動、実SQL Server接続を行っていない。
 
-**T12-HTTP-01・02修正済み、HTTP補完試験はChatGPT再レビュー待ち。** B-2・B-3・Cと固定候補の実同時要求は未実施。段階03とT08〜T11は指定範囲で合格、T12-AとT12-Dの既存追加経路は受理済み。射影調査は受理済みで案1に決定した。T02-Bの残件と本体1ファイル化は保留、T12-D・T12・段階04全体は未判定、段階05は未着手。
+**cb1f722提出時点でT12-HTTP-01・02修正済み。その後、下記の再レビューで受理。** B-2・B-3・Cと固定候補の実同時要求は未実施。段階03とT08〜T11は指定範囲で合格、T12-AとT12-Dの既存追加経路は受理済み。射影調査は受理済みで案1に決定した。T02-Bの残件と本体1ファイル化は保留、T12-D・T12・段階04全体は未判定、段階05は未着手。
+
+## HTTP補完試験の再レビュー受理
+
+ChatGPTは `4245ab95dfd35656d7f109c4526d92ca2df8eb82` から `cb1f7222f4fefa092e9eb672e3ca9410a1c04f25` までの修正を追加要求なしで受理した。HTTP-01は受信本文のJSON構文エラーと期待値解析を区別し、正常な空オブジェクトで不一致、正常RPCの正対照で2要求受信、期限超過・本文途中切断の個別停止を確認した。HTTP-02はinitialize後、交渉版と必要なヘッダーを使ったIDなし通知1回がtools/listに先行し、202・本文0バイト・Close成功。異常6条件では後続業務呼出し0件だった。
+
+- **Macでの既存実測**　Go通常・race各17件、追加各10反復。正常13通信、Query 7、Exec 0、Rows解放7、各要求後の使用中接続0。
+- **ChatGPTの独立検証**　Linux・Python 3.12.16で変更4ファイルとGitオブジェクトを確認した。Python回帰36件（A 10・射影14・隔離12）、Go試験定義に基づくJSON判定8条件、通知の正常順と異常6条件の停止位置、SQLiteで固定SQL 7件の期待行、14一覧239エントリーのSHA-256、ローカルリンク・アンカー204件を確認した。Go試験の直接再実行はMac側の記録に限る。
+
+HTTP通信のオフライン補完は受理済み。B-2は隔離・外部拒否・内部正常・復元の実証、B-3は固定候補HTTPと一時DB、Cは同候補HTTPと実SQL Server、Dの実同時要求は同一候補・同一プールでの実測を残す。Application Firewallは優先検討、採用未決定。既存PF方式は無効の実測により採用保留。隔離方式を決定し実証できる環境で再開する。T12の合格条件を維持し、T12-D・T12全体は未判定。[独立して実施したT13-A](stage04-t13.md)
