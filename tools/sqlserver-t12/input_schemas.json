@@ -1,0 +1,38 @@
+{
+  "via_api": {
+    "type": "object",
+    "properties": {
+      "ids": {"type": "array", "items": {"type": "integer"}},
+      "nyan_mode": {
+        "type": "string",
+        "enum": ["", "checkOnly"],
+        "description": "Run only paramCheck with checkOnly; do not execute the API body, outCheck, or Push. Omit or use an empty string for normal execution."
+      }
+    },
+    "required": ["ids"],
+    "additionalProperties": false
+  },
+  "via_sql": {
+    "type": "object",
+    "properties": {
+      "ids": {"type": "array", "items": {"type": "integer"}, "examples": [[1]]},
+      "nyan_mode": {
+        "type": "string",
+        "enum": ["", "checkOnly"],
+        "description": "Run only paramCheck with checkOnly; do not execute the API body, outCheck, or Push. Omit or use an empty string for normal execution."
+      }
+    },
+    "additionalProperties": true
+  },
+  "rollback": {
+    "type": "object",
+    "properties": {
+      "nyan_mode": {
+        "type": "string",
+        "enum": ["", "checkOnly"],
+        "description": "Run only paramCheck with checkOnly; do not execute the API body, outCheck, or Push. Omit or use an empty string for normal execution."
+      }
+    },
+    "additionalProperties": true
+  }
+}

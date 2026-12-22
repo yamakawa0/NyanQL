@@ -58,17 +58,29 @@ def listing(result):
                 "properties": {"rows": {"type": "array", "items": row}}}
     require(tools["via_api"].get("outputSchema") == declared and
             all("outputSchema" not in tools[name] for name in ("via_sql", "rollback")), "公開出力スキーマ")
-    for name in names:
-        schema = tools[name]["inputSchema"]
-        props = schema["properties"]
-        fields = {"nyan_mode"} if name == "rollback" else {"ids", "nyan_mode"}
-        require(set(props) == fields and props["nyan_mode"]["enum"] == ["", "checkOnly"], "ツール入力項目")
-        if name != "rollback":
-            require(props["ids"].get("type") == "array" and props["ids"].get("items") == {"type": "integer"},
-                    "配列の入力型")
-        if name == "via_api":
-            require(schema.get("required") == ["ids"] and schema.get("additionalProperties") is False,
-                    "paramCheckの優先順位")
+    # 固定候補・試験JSの3契約だけを扱う。未知の制約や参照は解釈せず停止する。
+    inputs = {name: tools[name]["inputSchema"] for name in names}
+    expected = json.loads((HERE / "input_schemas.json").read_text(encoding="utf-8"))
+    t11.t05.same(inputs, expected, "公開入力スキーマ不一致")
+    return inputs
+
+
+def check_plan(inputs, plan):
+    # listingで全キーワードとJSON型が一致した公開スキーマに対して検査する。
+    require(len(plan) == 8, "予定要求数")
+    for name, args, _ in plan:
+        require(name in inputs and isinstance(args, dict), "予定要求のツール・引数形式")
+        schema = inputs[name]
+        fields = schema["properties"]
+        require(set(schema.get("required", [])) <= args.keys(), "予定要求の必須引数")
+        require(schema["additionalProperties"] or args.keys() <= fields.keys(), "予定要求の追加引数")
+        if "nyan_mode" in args:
+            require(args["nyan_mode"] in fields["nyan_mode"]["enum"], "予定要求の実行モード")
+        if "ids" in fields and "ids" in args:
+            # JSON Schemaのintegerは小数部が0のJSON数も許容する。真偽値は含まない。
+            require(isinstance(args["ids"], list) and
+                    all(type(n) is int or (type(n) is float and n.is_integer()) for n in args["ids"]),
+                    "予定要求の整数配列")
 
 
 def requests():
@@ -104,14 +116,17 @@ def drive(child, io, observer, report):
             init.get("serverInfo") == {"name": "t12", "version": a.VERSION} and
             isinstance(init.get("capabilities", {}).get("tools"), dict), "初期化")
     session.send(b.request("notifications/initialized"), time.monotonic() + 30)
-    listing(session.request(b.request("tools/list", 2), MARKERS, 30))
+    inputs = listing(session.request(b.request("tools/list", 2), MARKERS, 30))
+    plan = tuple(requests())
+    check_plan(inputs, plan)
     logs = session.logs()
     require(logs and logs[0].get("binary_version") == a.VERSION and logs[0].get("go_version") == "go1.27.4",
             "候補ビルド識別")
     report["schemas_match"] = True
+    report["validated_requests"] = len(plan)
     observe(observer)
     report["observations"] = 1
-    for number, (tool, args, rows) in enumerate(requests(), 3):
+    for number, (tool, args, rows) in enumerate(plan, 3):
         record = dict(id=number, tool=tool, send_state="未送信", received=False, status="未確認")
         report["runs"].append(record)
         session.mutation_row = record
