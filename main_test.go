@@ -24421,3 +24421,315 @@ if (!Array.isArray(rows) || rows.length !== 1 || !Number.isInteger(rows[0].item)
 		})
 	}
 }
+
+// T12-D。公開応答と別に、製品プールを通ったQuery・Txの順序と要求終了時の返却を照合する。
+func t12RouteCalls(t *testing.T, p *t12BackgroundProbe, queries int, events ...string) {
+	t.Helper()
+	if len(p.queries) != queries || p.execCalls != 0 || !reflect.DeepEqual(p.events, events) || db.Stats().InUse != 0 {
+		t.Fatalf("ドライバ到達: Query=%d Exec=%d 順序=%v 使用中=%d、期待Query=%d 順序=%v", len(p.queries), p.execCalls, p.events, db.Stats().InUse, queries, events)
+	}
+}
+
+func TestT12OAuthSQL(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "oauth.db")
+	fixture, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fixture.Exec("CREATE TABLE policy(slot INT PRIMARY KEY,tool TEXT,member INT); INSERT INTO policy VALUES (11,'tool',31),(12,'tool',0),(13,'tool',43),(14,'tool',47)")
+	closeErr := fixture.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("合成判定行の準備: %v %v", err, closeErr)
+	}
+	p := t12BackgroundPool(t, path)
+	writeTestFile(t, filepath.Join(dir, "api.json"), `{
+"auth_meta":{"type":"api"},"resource_meta":{"type":"api"},
+"authorize":{"script":"unused.js"},"token":{"script":"unused.js"},"register":{"script":"unused.js"},
+"verify":{"script":"verify.js","scopes":["read"],"runtime":{"capabilities":["sql"],"sqlFiles":["policy.sql"]}},
+"tool":{"script":"tool.js","scopes":["read"]},
+"mcp":{"type":"mcp","transport":"streamable_http","tools":["tool"],"allowedOrigins":["https://service.example"],
+"redirectURIAllowedPrefixes":["https://service.example/"],"oauthRuntime":{"timeout":5},
+"oauth":{"authorizationServerMetadata":"auth_meta","protectedResourceMetadata":"resource_meta","authorize":"authorize","token":"token","register":"register","verifyAccess":"verify"}}}`)
+	writeTestFile(t, filepath.Join(dir, "unused.js"), `throw new Error("対象外のフック");`)
+	for _, file := range []string{"policy.sql", "excluded.sql"} {
+		writeTestFile(t, filepath.Join(dir, file), "SELECT member FROM policy WHERE slot=/*slot*/0 AND tool=/*tool*/'x'")
+	}
+	writeTestFile(t, filepath.Join(dir, "business.sql"), "SELECT CAST(/*member*/0 AS INT)*100+CAST(/*units*/0 AS INT) AS total")
+	writeTestFile(t, filepath.Join(dir, "verify.js"), `
+if(typeof nyanRunSQL!=="function" || typeof nyanCallMe!=="undefined") throw new Error("制限付き実行環境");
+const keys=["alpha","beta","gamma","delta"].map(k=>"Bearer t12-synthetic-"+k);
+const slot=11+keys.indexOf(nyanAllParams.authorization);
+let rows;
+try {
+    rows=nyanRunSQL(slot===13 ? "./excluded.sql" : "./policy.sql",{slot,tool:nyanAllParams.tool});
+} catch (cause) {
+    // 制限付きconsoleは引数の個数だけを記録する。固定理由を識別した印を残して同じ例外を返す。
+    if(cause==="SQL file is not allowed for this runtime") console.log(0,0,0);
+    throw cause;
+}
+if (!Array.isArray(rows) || rows.length!==1 || !Number.isInteger(rows[0].member)) throw new Error("判定行");
+rows[0].member===0 ? {authenticated:false} : {authenticated:true,principal:{member:String(rows[0].member)}};`)
+	writeTestFile(t, filepath.Join(dir, "tool.js"), `
+const nyanAcceptedParams={"units":1};
+if(typeof nyanAllParams.mcp_principal.member!=="string" || !Number.isInteger(nyanAllParams.units)) throw new Error("principalまたは入力の型");
+const rows=nyanRunSQL("./business.sql",{member:nyanAllParams.mcp_principal.member,units:nyanAllParams.units});
+if(!Array.isArray(rows) || rows.length!==1 || !Number.isInteger(rows[0].total)) throw new Error("業務結果");
+({total:rows[0].total});`)
+	s := loadTestAPIConfig(t, filepath.Join(dir, "api.json")).Snapshot
+	server := s.Definitions["mcp"]
+	logs := captureServiceLogs(t, slog.LevelDebug)
+	const authSQL = "SELECT member FROM policy WHERE slot=@p1 AND tool=@p2"
+	const businessSQL = "SELECT CAST(@p1 AS INT)*100+CAST(@p2 AS INT) AS total"
+	const challenge = `Bearer resource_metadata="https://service.example/resource_meta", scope="read", error="invalid_token", error_description="Authentication or authorization is required"`
+	for _, tc := range []struct {
+		name, key                  string
+		slot, member, units, total int
+	}{
+		{"O01", "alpha", 11, 31, 7, 3107}, {"O02", "beta", 12, 0, 9, 0},
+		{"O03", "gamma", 13, 43, 13, 0}, {"O04", "delta", 14, 47, 19, 4719},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.events, p.queries = nil, nil
+			logs.Reset()
+			input := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"tool","arguments":{"units":%d}}}`, tc.slot, tc.units)
+			req := httptest.NewRequest(http.MethodPost, "https://service.example/mcp", strings.NewReader(input))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion20251125)
+			key := "t12-synthetic-" + tc.key
+			req.Header.Set("Authorization", "Bearer "+key)
+			res := httptest.NewRecorder()
+			handleMCPRequestWithSnapshot(s, res, req, "mcp", server)
+			rejections := 0
+			for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+				var event struct {
+					Message string `json:"msg"`
+					Count   int    `json:"argument_count"`
+				}
+				if json.Unmarshal(line, &event) == nil && event.Message == "script_console_suppressed" && event.Count == 3 {
+					rejections++
+				}
+			}
+			switch tc.name {
+			case "O03":
+				t12RouteCalls(t, p, 0)
+			case "O02":
+				t12RouteCalls(t, p, 1, "begin", "query", "commit-start", "commit-ok")
+			default:
+				t12RouteCalls(t, p, 2, "begin", "query", "commit-start", "commit-ok", "begin", "query", "commit-start", "commit-ok")
+			}
+			if (tc.name == "O03" && rejections != 1) || (tc.name != "O03" && rejections != 0) {
+				t.Fatal("実要求内の許可リスト拒否の識別")
+			}
+			if tc.name != "O03" {
+				t12BackgroundQuery(t, p.queries[0], authSQL, t12BackgroundArgs(int64(tc.slot), "tool"), "member", tc.member)
+			}
+			envelope := decodeTestJSONObject(t, res.Body.Bytes())
+			result, ok := envelope["result"].(map[string]any)
+			if len(envelope) != 3 || envelope["jsonrpc"] != "2.0" || envelope["id"] != float64(tc.slot) || !ok {
+				t.Fatal("JSON-RPC応答の対応")
+			}
+			if tc.total != 0 {
+				t12BackgroundQuery(t, p.queries[1], businessSQL, t12BackgroundArgs(strconv.Itoa(tc.member), int64(tc.units)), "total", tc.total)
+				want := map[string]any{"total": float64(tc.total)}
+				blocks, _ := result["content"].([]any)
+				if res.Code != 200 || len(result) != 2 || len(blocks) != 1 || !reflect.DeepEqual(result["structuredContent"], want) || res.Header().Get("WWW-Authenticate") != "" {
+					t.Fatal("成功時のHTTP・MCP結果")
+				}
+				block, _ := blocks[0].(map[string]any)
+				raw, _ := block["text"].(string)
+				if len(block) != 2 || block["type"] != "text" || !reflect.DeepEqual(decodeTestJSONObject(t, []byte(raw)), want) {
+					t.Fatal("MCP textの業務値")
+				}
+			} else {
+				want := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Authentication or authorization is required"}}, "_meta": map[string]any{"mcp/www_authenticate": []any{challenge}}}
+				if res.Code != 401 || res.Header().Get("WWW-Authenticate") != challenge || !reflect.DeepEqual(result, want) {
+					t.Fatal("拒否時のHTTP・チャレンジ・MCP結果")
+				}
+				// 公開401は原因を伏せる。同じ設定と入力で検証フックの内部判定も独立に照合する。
+				p.queries, p.events = nil, nil
+				urls, err := deriveMCPRuntimeURLs(req, "mcp", server)
+				if err != nil {
+					t.Fatal(err)
+				}
+				principal, allowed, forbidden, cause := validateMCPAccessToken(s, "mcp", server, urls, req, "tool", []string{"read"})
+				if principal != nil || allowed || forbidden {
+					t.Fatal("認証拒否の判定")
+				}
+				if tc.name == "O02" {
+					if cause != nil {
+						t.Fatal("認証判定行による拒否を確認できない")
+					}
+					t12RouteCalls(t, p, 1, "begin", "query", "commit-start", "commit-ok")
+					t12BackgroundQuery(t, p.queries[0], authSQL, t12BackgroundArgs(int64(tc.slot), "tool"), "member", 0)
+				} else {
+					if cause == nil || !strings.HasPrefix(cause.Error(), "script execution error: SQL file is not allowed for this runtime at ") {
+						t.Fatal("許可リストの拒否理由が一致しない")
+					}
+					t12RouteCalls(t, p, 0)
+				}
+			}
+			if strings.Contains(logs.String(), "t12-synthetic-") || strings.Contains(res.Body.String(), "t12-synthetic-") || strings.Contains(fmt.Sprint(res.Header()), "t12-synthetic-") {
+				t.Fatal("合成認証値の露出")
+			}
+		})
+	}
+}
+
+func TestT12WebSocketAPISQL(t *testing.T) {
+	dir := t.TempDir()
+	p := t12BackgroundPool(t, filepath.Join(dir, "socket.db"))
+	writeTestFile(t, filepath.Join(dir, "api.json"), `{"lookup":{"sql":["lookup.sql"]}}`)
+	writeTestFile(t, filepath.Join(dir, "lookup.sql"), "SELECT CAST(/*item*/0 AS INT)+CASE /*label*/'x' WHEN 'north' THEN 5 WHEN 'west' THEN 4 ELSE 0 END AS total")
+	setTestAPISnapshot(t, loadTestAPIConfig(t, filepath.Join(dir, "api.json")).Snapshot)
+	old := config.BasicAuth
+	config.BasicAuth = BasicAuthConfig{Username: "unit-user", Password: "unit-fixture"}
+	t.Cleanup(func() { config.BasicAuth = old })
+	req := httptest.NewRequest(http.MethodGet, "/channel", nil)
+	req.SetBasicAuth("unit-user", "unit-fixture")
+	for _, tc := range []struct {
+		name, label string
+		item, total int
+	}{{"W01", "north", 17, 22}, {"W02", "west", 86, 90}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.events, p.queries = nil, nil
+			msg := fmt.Sprintf(`{"api":"lookup","item":%d,"label":%q}`, tc.item, tc.label)
+			raw := executeWebSocketAPIMessage(req, []byte(msg))
+			t12RouteCalls(t, p, 1, "query")
+			t12BackgroundQuery(t, p.queries[0], "SELECT CAST(@p1 AS INT)+CASE @p2 WHEN 'north' THEN 5 WHEN 'west' THEN 4 ELSE 0 END AS total", t12BackgroundArgs(float64(tc.item), tc.label), "total", tc.total)
+			want := map[string]any{"success": true, "status": float64(200), "result": []any{map[string]any{"total": float64(tc.total)}}}
+			if !reflect.DeepEqual(decodeTestJSONObject(t, raw), want) {
+				t.Fatal("受信メッセージと公開行の対応")
+			}
+		})
+	}
+}
+
+func TestT12OutboundWSClientSQL(t *testing.T) {
+	resetJavascriptInclude(t)
+	dir := t.TempDir()
+	p := t12BackgroundPool(t, filepath.Join(dir, "outbound.db"))
+	const timeout = 4 * time.Second
+	var attempts atomic.Int32
+	type upgradeResult struct {
+		conn *websocket.Conn
+		err  error
+	}
+	accepted := make(chan upgradeResult)
+	closing := make(chan struct{})
+	handlerDone := make(chan struct{})
+	// 最初の接続を試験側に引き渡す。以降の接続は数えて拒否し、停止時に照合する。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) != 1 {
+			http.Error(w, "unexpected connection", http.StatusConflict)
+			return
+		}
+		defer close(handlerDone)
+		var upgrader websocket.Upgrader
+		conn, err := upgrader.Upgrade(w, r, nil)
+		select {
+		case accepted <- upgradeResult{conn, err}:
+		case <-closing:
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}))
+	defer server.Close()
+	defer close(closing)
+	if !server.Listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		t.Fatal("模擬対向のアドレス")
+	}
+	writeTestFile(t, filepath.Join(dir, "api.json"), fmt.Sprintf(`{"inbox":{"type":"ws_client","script":"inbox.js","connectURL":%q}}`, "ws"+strings.TrimPrefix(server.URL, "http")))
+	writeTestFile(t, filepath.Join(dir, "inbox.sql"), "SELECT CAST(/*item*/0 AS INT)*2+CASE /*tag*/'x' WHEN 'red' THEN 5 WHEN 'blue' THEN 7 ELSE 0 END AS reply")
+	writeTestFile(t, filepath.Join(dir, "inbox.js"), `
+const p=nyanAllParams;
+if(p.ws_client!=="inbox" || p.ws_message_type!=="text") throw new Error("受信経路");
+const msg=p.ws_message_json;
+const rows=nyanRunSQL("./inbox.sql",{item:msg.item,tag:msg.tag});
+if(!Array.isArray(rows) || rows.length!==1 || !Number.isInteger(rows[0].reply)) throw new Error("返信行の型");
+({tag:msg.tag,reply:rows[0].reply});`)
+	s := loadTestAPIConfig(t, filepath.Join(dir, "api.json")).Snapshot
+	setTestAPISnapshot(t, s)
+	cfg, ok := s.WSClients["inbox"]
+	if !ok {
+		t.Fatal("ws_clientのロード")
+	}
+	client := newWSClientRuntime(cfg)
+	go client.run()
+	stop := func() {
+		client.update(nil)
+		waitForSignal(t, client.done, "ws_client終了")
+	}
+	defer stop()
+	var peer *websocket.Conn
+	select {
+	case result := <-accepted:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		peer = result.conn
+	case <-time.After(timeout):
+		t.Fatal("ws_client接続期限")
+	}
+	defer peer.Close()
+	cases := []struct {
+		tag         string
+		item, reply int
+	}{{"red", 23, 51}, {"blue", 41, 89}}
+	for i, tc := range cases {
+		if err := peer.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			t.Fatal(err)
+		}
+		if err := peer.WriteJSON(map[string]any{"item": tc.item, "tag": tc.tag}); err != nil {
+			t.Fatal(err)
+		}
+		if err := peer.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			t.Fatal(err)
+		}
+		kind, raw, err := peer.ReadMessage()
+		if err != nil {
+			t.Fatalf("返信受信: %v", err)
+		}
+		want := map[string]any{"tag": tc.tag, "reply": float64(tc.reply)}
+		if kind != websocket.TextMessage || !reflect.DeepEqual(decodeTestJSONObject(t, raw), want) {
+			t.Fatalf("受信メッセージと返信の対応: 期待%v 実測%s", want, raw)
+		}
+		// 返信ごとにプール返却を確認。単一接続を借りて通算回数を読み、次の入力を送る前に返す。
+		if db.Stats().InUse != 0 {
+			t.Fatal("返信時に接続未返却")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		conn, err := db.Conn(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := len(p.queries)
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if count != i+1 {
+			t.Fatalf("返信時Query累計=%d、期待%d", count, i+1)
+		}
+	}
+	stop()
+	waitForSignal(t, handlerDone, "模擬対向のハンドラ終了")
+	// doneを待ってから計測値を読み、バックグラウンドJSと試験側の競合を防ぐ。
+	t12RouteCalls(t, p, 2, "begin", "query", "commit-start", "commit-ok", "begin", "query", "commit-start", "commit-ok")
+	for i, tc := range cases {
+		t12BackgroundQuery(t, p.queries[i], "SELECT CAST(@p1 AS INT)*2+CASE @p2 WHEN 'red' THEN 5 WHEN 'blue' THEN 7 ELSE 0 END AS reply", t12BackgroundArgs(int64(tc.item), tc.tag), "reply", tc.reply)
+	}
+	if attempts.Load() != 1 || !client.stopped || client.conn != nil || client.desired != nil || client.dialCancel != nil {
+		t.Fatal("ws_clientの終了・接続回収")
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := peer.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.CloseAbnormalClosure, websocket.CloseNormalClosure, websocket.CloseGoingAway) && !errors.Is(err, io.EOF) {
+		t.Fatalf("模擬対向が接続終了を確認できない: %v", err)
+	}
+}
