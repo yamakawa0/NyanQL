@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from evidence import cases_complete, fields
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import offline as accepted
@@ -76,15 +78,22 @@ def offline_a():
                        cwd=clone, check=True, timeout=120)
 
 
-def records(output, markers):
+def unique_keys(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "記録フィールド重複")
+    return obj
+
+
+def records(output, markers, result=None):
     a.inspect_private(output, markers)
-    result = []
+    if result is None:
+        result = []
     kinds = {"phase", "observer", "product", "begin", "case", "failure", "finished", "observer_closed", "pool"}
     for line in output.splitlines():
         if line.startswith(PREFIX):
             payload = line[len(PREFIX):]
             a.inspect_private(payload, markers)
-            event = json.loads(payload)
+            event = json.loads(payload, object_pairs_hook=unique_keys)
             require(type(event) is dict and set(event) == {"kind", "data"} and event["kind"] in kinds, "記録形式")
             # JSONエスケープの内側にある秘密値も検査する。
             stack = [event]
@@ -101,53 +110,36 @@ def records(output, markers):
     return result
 
 
+def observations_complete(events, cases):
+    if len(events) != 4 + 2 * len(cases) or not all(fields(e, "kind data") for e in events):
+        return False
+    if events[0] != {"kind":"phase", "data":"接続・照合"} or [e["kind"] for e in events[1:3]] != ["observer", "product"]:
+        return False
+    for e in events[1:3]:
+        identity = e["data"]
+        if not fields(identity, "DBMatch LoginMatch ProductMatch SPID Version Edition Compatibility Encryption"):
+            return False
+        if (not all(identity[k] is True for k in ("DBMatch", "LoginMatch", "ProductMatch"))
+                or identity["Version"] != "17.0.5065.9" or identity["Edition"] != "Standard Developer Edition (64-bit)"
+                or type(identity["Compatibility"]) is not int or identity["Compatibility"] != 170
+                or type(identity["SPID"]) is not int or not 1 <= identity["SPID"] <= 32767
+                or identity["Encryption"] not in ("TRUE", "未観測")):
+            return False
+    return (events[1]["data"]["SPID"] != events[2]["data"]["SPID"] and events[-1]["kind"] == "finished"
+            and type(events[-1]["data"]) is int and events[-1]["data"] == len(cases)
+            and cases_complete(events[3:-1], cases))
+
+
+def released(events):
+    names = ("observer_closed", "pool")
+    if len(events) < 2 or not all(fields(e, "kind data") for e in events):
+        return False
+    return ([e["kind"] for e in events if e["kind"] in names] == list(names)
+            and all(e["kind"] == name and e["data"] is True for e, name in zip(events[-2:], names)))
+
+
 def completed(events, cases):
-    kinds = ["phase", "observer", "product"]
-    kinds += [kind for _ in cases for kind in ("begin", "case")]
-    kinds += ["finished", "observer_closed", "pool"]
-    if [e["kind"] for e in events] != kinds:
-        return False
-    identities = [e["data"] for e in events[1:3]]
-    for i in identities:
-        if not all(i[k] is True for k in ("DBMatch", "LoginMatch", "ProductMatch")):
-            return False
-        if type(i["SPID"]) is not int or not 1 <= i["SPID"] <= 32767 or i["Encryption"] not in ("TRUE", "未観測"):
-            return False
-    if identities[0]["SPID"] == identities[1]["SPID"]:
-        return False
-    return (cases_complete(events[3:-3], cases) and events[-3]["data"] == len(cases)
-            and events[-2]["data"] is True and events[-1]["data"] is True)
-
-
-def cases_complete(events, cases):
-    if [e["kind"] for e in events] != [k for _ in cases for k in ("begin", "case")]:
-        return False
-    expected_routes = {"HTTP", "JSON-RPC", "内部API", "nyanCallMe", "nyanRunSQL",
-                       "MCP HTTP/via_api", "MCP HTTP/via_sql", "MCP stdio/via_api", "MCP stdio/via_sql"}
-    for idx, case in enumerate(cases):
-        begin, data = [e["data"] for e in events[2*idx:2*idx+2]]
-        if begin != case["id"] or data["Case"]["ID"] != begin or len(data["Routes"]) != 9:
-            return False
-        if {r["Name"] for r in data["Routes"]} != expected_routes:
-            return False
-        if not all(r["ShapeMatch"] is True and r["ValuesMatch"] is True for r in data["Routes"]):
-            return False
-        if not all(data["Comparison"][key] is True for key in ("ColumnCount", "Aliases", "RowCount", "PositionValues")):
-            return False
-        raw = data["Raw"]
-        if raw["ExtraRow"] is not False or raw["ExtraSet"] is not False:
-            return False
-        if [col["Position"] for col in raw["Columns"]] != list(range(1, len(case["columns"]) + 1)):
-            return False
-        if any(want is not None and want != col["Name"] for want, col in zip(case["columns"], raw["Columns"])):
-            return False
-        values = [[v["Value"] for v in row] for row in raw["Rows"]]
-        if (values != case["rows"] or any(v["Known"] is not True or type(v["Value"]) is bool
-                                         for row in raw["Rows"] for v in row)):
-            return False
-        if raw["RowsErr"] != "正常" or raw["Close"] != "正常":
-            return False
-    return True
+    return released(events) and observations_complete(events[:-2], cases)
 
 
 def offline_projection():
@@ -161,7 +153,7 @@ def offline_projection():
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
     markers = [b.DB, t11.t05.t03.LOGIN]
     report.update(events=records(proc.stdout, markers), exit_code=proc.returncode, ended=a.now())
-    if proc.returncode == 0 and cases_complete(report["events"], cases):
+    if proc.returncode == 0 and cases_complete(report["events"], cases, offline=True):
         report.update(status="調査完了", product_verdict="仕様判断待ち")
     saved = b.save(dest, report, markers)
     print("計測結果", dest)
@@ -192,10 +184,9 @@ def collect(command, env, password, report, timeout):
         output = output[:output.rfind(b"\n") + 1]
         report["partial_output"] = True
         report.setdefault("reason", "出力の途中終了")
-    report["events"] = records(output, markers)
-    first = next((e["data"] for e in report["events"] if e["kind"] == "failure"), None)
-    if first:
-        report["first_failure"] = first
+    report["events"] = []
+    records(output, markers, report["events"])
+    report["stream_complete"] = not report.get("partial_output", False)
     return report["child_exit"] == 0 and not report["forced"] and not report.get("partial_output")
 
 
@@ -203,6 +194,8 @@ def live(commit):
     require(re.fullmatch("[a-f0-9]{40}", commit) and (platform.system(), platform.machine()) == ("Darwin", "arm64"),
             "受理コミット・実行環境")
     hashes = verify(commit)
+    cases = json.loads((HERE / "cases.json").read_bytes())
+    count = 4 + 2 * len(cases)
     t11.live_environment()
     dest = Path(tempfile.mkdtemp(prefix="t12-d-projection-", dir=b.ROOT)) / "result.json"
     report = dict(mode="live-select", commit=commit, product=a.PRODUCT, candidate=a.VERSION, hashes=hashes,
@@ -211,40 +204,68 @@ def live(commit):
                   privacy="未確認", cleanup="未確認")
     print("結果保存先", dest, flush=True)
     markers = [b.DB, t11.t05.t03.LOGIN]
+    report["observations_complete"] = False
     work = None
+    work_finished = False
     try:
         with tempfile.TemporaryDirectory(prefix="t12-d-") as tmp:
             work = Path(tmp)
-            binary = work / "projection.test"
-            subprocess.run(["go", "test", "-mod=readonly", "-c", "-o", str(binary), "."], cwd=ROOT,
-                           timeout=240, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            report["test_binary_sha256"] = a.digest(binary)
-            require(verify(commit) == hashes, "ビルド後の照合")
-            t11.live_environment()
-            password = b.read_password()
-            markers.append(password)
-            args = [str(binary), "-test.run=^TestT12DLiveProjection$", "-test.timeout=240s", "-test.v"]
-            env = {"HOME": str(Path.home()), "TMPDIR": tmp, "NYANQL_T12D_MODE": "reviewed-select"}
-            ok = collect(args, env, password, report, 245)
-            cases = json.loads((HERE / "cases.json").read_bytes())
-            if ok and completed(report["events"], cases):
-                report.update(status="調査完了", product_verdict="仕様判断待ち", privacy="PASS")
-            else:
-                report.setdefault("reason", report.get("first_failure", "試験未完了"))
+            try:
+                binary = work / "projection.test"
+                subprocess.run(["go", "test", "-mod=readonly", "-c", "-o", str(binary), "."], cwd=ROOT,
+                               timeout=240, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                report["test_binary_sha256"] = a.digest(binary)
+                require(verify(commit) == hashes, "ビルド後の照合")
+                t11.live_environment()
+                password = b.read_password()
+                markers.append(password)
+                args = [str(binary), "-test.run=^TestT12DLiveProjection$", "-test.timeout=240s", "-test.v"]
+                env = {"HOME": str(Path.home()), "TMPDIR": tmp, "NYANQL_T12D_MODE": "reviewed-select"}
+                ok = collect(args, env, password, report, 245)
+                if not ok:
+                    report.setdefault("reason", "子プロセス異常終了")
+            except (Exception, KeyboardInterrupt) as exc:
+                if isinstance(exc, a.Failure) and str(exc) == "privacy":
+                    report.update(privacy="FAIL", events=[], reason="privacy")
+                else:
+                    report.setdefault("reason", "中断" if isinstance(exc, KeyboardInterrupt) else "事前確認・実行・記録の停止")
+            events = report["events"]
+            report["observations_complete"] = observations_complete(events[:count], cases)
+            if not report["observations_complete"] or len(events) != count + 2:
+                report.setdefault("reason", "試験記録不一致")
+            # 子が書いた最初のfailureは後続の通信・終了処理より先に発生している。
+            for e in report["events"]:
+                if e["kind"] == "failure":
+                    reason = e["data"] if isinstance(e["data"], str) and e["data"] else "失敗記録の形式異常"
+                    report.update(first_failure=reason, reason=reason)
+                    break
+        work_finished = True
     except (Exception, KeyboardInterrupt) as exc:
-        if isinstance(exc, a.Failure) and str(exc) == "privacy":
-            report.update(privacy="FAIL", events=[], reason="privacy")
-        elif isinstance(exc, KeyboardInterrupt):
-            report.setdefault("reason", "中断")
-        else:
-            report.setdefault("reason", "事前確認・実行・後始末の停止")
-    finally:
-        report.update(ended=a.now(), fixtures_removed=work is not None and not work.exists())
-        tail = [(e["kind"], e["data"]) for e in report["events"][-2:]]
-        if report["fixtures_removed"] and report.get("reaped") and tail == [("observer_closed", True), ("pool", True)]:
-            report["cleanup"] = "確認済み"
-        saved = b.save(dest, report, markers)
-    return 0 if saved and report["status"] == "調査完了" and report["cleanup"] == "確認済み" else 1
+        reason = "中断" if isinstance(exc, KeyboardInterrupt) else "一時資材終了処理の異常"
+        if work is not None:
+            report["cleanup_failure"] = reason
+        report.setdefault("reason", reason)
+
+    report["fixtures_removed"] = False
+    if work is not None:
+        try:
+            work.lstat()
+        except FileNotFoundError:
+            report["fixtures_removed"] = True
+        except (OSError, KeyboardInterrupt):
+            report.setdefault("cleanup_failure", "一時資材の不存在未確認")
+    if (work_finished and report["fixtures_removed"] and report.get("reaped") is True
+            and report.get("stream_complete") is True and released(report["events"])):
+        report["cleanup"] = "確認済み"
+    else:
+        report.setdefault("cleanup_failure", "後始末未確認")
+        report.setdefault("reason", report["cleanup_failure"])
+    if (report["observations_complete"] and report["cleanup"] == "確認済み" and "reason" not in report
+            and report.get("child_exit") == 0 and report["forced"] is False):
+        report.update(status="調査完了", product_verdict="仕様判断待ち", privacy="PASS")
+    report["ended"] = a.now()
+    saved = b.save(dest, report, markers)
+    return 0 if saved and report["status"] == "調査完了" else 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,27 @@
+{
+  "api": {
+    "array_a": {"input": "array_a", "output": "actual"},
+    "array_b": {"input": "array_b", "output": "actual"},
+    "in_only": {"input": "in_only", "output": "hit"},
+    "distinct_names": {"input": "no_parameters", "output": "two_named_columns"},
+    "same_name": {"input": "no_parameters", "output": "open_columns"},
+    "expressions": {"input": "no_parameters", "output": "open_columns"},
+    "quoted": {"input": "no_parameters", "output": "quoted"},
+    "conditional": {"input": "conditional", "output": "open_columns"}
+  },
+  "inputs": {
+    "array_a": {"additionalProperties": true, "properties": {"v": {}}, "required": ["v"], "type": "object"},
+    "array_b": {"additionalProperties": true, "properties": {"ids": {}}, "required": ["ids"], "type": "object"},
+    "in_only": {"additionalProperties": true, "properties": {"ids": {"examples": [[1]], "items": {"type": "integer"}, "type": "array"}}, "required": ["ids"], "type": "object"},
+    "no_parameters": {"additionalProperties": true, "properties": {}, "type": "object"},
+    "conditional": {"additionalProperties": true, "properties": {"extra": {}}, "type": "object"}
+  },
+  "outputs": {
+    "actual": {"additionalProperties": false, "properties": {"result": {"items": {"additionalProperties": false, "properties": {"actual": {}}, "required": ["actual"], "type": "object"}, "type": "array"}, "status": {"const": 200}, "success": {"const": true}}, "required": ["success", "status", "result"], "type": "object"},
+    "hit": {"additionalProperties": false, "properties": {"result": {"items": {"additionalProperties": false, "properties": {"hit": {}}, "required": ["hit"], "type": "object"}, "type": "array"}, "status": {"const": 200}, "success": {"const": true}}, "required": ["success", "status", "result"], "type": "object"},
+    "two_named_columns": {"additionalProperties": false, "properties": {"result": {"items": {"additionalProperties": false, "properties": {"first_col": {}, "second_col": {}}, "required": ["first_col", "second_col"], "type": "object"}, "type": "array"}, "status": {"const": 200}, "success": {"const": true}}, "required": ["success", "status", "result"], "type": "object"},
+    "open_columns": {"additionalProperties": false, "properties": {"result": {"items": {"additionalProperties": true, "type": "object"}, "type": "array"}, "status": {"const": 200}, "success": {"const": true}}, "required": ["success", "status", "result"], "type": "object"},
+    "quoted": {"additionalProperties": false, "properties": {"result": {"items": {"additionalProperties": false, "properties": {"b]x": {}, "q\"x": {}}, "required": ["q\"x", "b]x"], "type": "object"}, "type": "array"}, "status": {"const": 200}, "success": {"const": true}}, "required": ["success", "status", "result"], "type": "object"}
+  },
+  "mcp_output": {"additionalProperties": false, "properties": {"rows": {"items": {"type": "object"}, "type": ["array", "null"]}}, "required": ["rows"], "type": "object"}
+}

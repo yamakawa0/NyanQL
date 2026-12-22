@@ -2,7 +2,6 @@
 import contextlib
 import copy
 import io
-import json
 import sys
 import tempfile
 import unittest
@@ -10,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import projection as d
+from test_projection_review import CASES, trace
 
 
 class ProjectionTests(unittest.TestCase):
@@ -63,21 +63,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(report["partial_output"] and report["reaped"])
 
     def test_stopped_and_completed_traces(self):
-        cases = json.loads((d.HERE / "cases.json").read_bytes())
-        identity = dict(DBMatch=True, LoginMatch=True, ProductMatch=True, SPID=51, Encryption="未観測")
-        pairs = [("phase", "接続・照合"), ("observer", identity), ("product", dict(identity, SPID=52))]
-        for c in cases:
-            match = dict(ColumnCount=True, Aliases=True, RowCount=True, PositionValues=True)
-            routes = [dict(Name=name, ShapeMatch=True, ValuesMatch=True) for name in
-                      ("HTTP", "JSON-RPC", "内部API", "nyanCallMe", "nyanRunSQL", "MCP HTTP/via_sql",
-                       "MCP HTTP/via_api", "MCP stdio/via_api", "MCP stdio/via_sql")]
-            raw = dict(RowsErr="正常", Close="正常", ExtraRow=False, ExtraSet=False,
-                       Columns=[dict(Name=n or "", Position=j) for j, n in enumerate(c["columns"], 1)],
-                       Rows=[[dict(Known=True, Value=v) for v in row] for row in c["rows"]])
-            case = dict(Case={"ID": c["id"]}, Routes=routes, Comparison=match, Raw=raw)
-            pairs.extend([("begin", c["id"]), ("case", case)])
-        pairs.extend([("finished", len(cases)), ("observer_closed", True), ("pool", True)])
-        events = [{"kind": k, "data": v} for k, v in pairs]
+        cases, events = CASES, trace()
         self.assertTrue(d.completed(events, cases))
         for end in range(len(events)):
             self.assertFalse(d.completed(events[:end], cases))
