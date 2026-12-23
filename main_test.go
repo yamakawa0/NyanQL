@@ -1,6 +1,8 @@
 package main
 
 import (
+	mysqlobserver "NyanQL/tools/sqlserver-t13-mysql/live/observer"
+
 	"bufio"
 	"bytes"
 	"context"
@@ -26320,3 +26322,176 @@ func TestT13MySQLHTTP(t *testing.T) {
 }
 
 // T13-Cオフライン計測の末尾。
+
+// T13-C-2の独立観測器を実際のdatabase/sqlに接続する計測用ドライバ。
+type t13C2Probe struct {
+	events       []string
+	badIdentity  bool
+	badDuplicate bool
+}
+
+func (p *t13C2Probe) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (p *t13C2Probe) Connect(context.Context) (driver.Conn, error) {
+	p.events = append(p.events, "connect")
+	return &t13C2Conn{p}, nil
+}
+
+type t13C2Conn struct{ p *t13C2Probe }
+
+func (c *t13C2Conn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("予定外のPrepare")
+}
+func (c *t13C2Conn) Close() error { c.p.events = append(c.p.events, "close"); return nil }
+func (c *t13C2Conn) Begin() (driver.Tx, error) {
+	c.p.events = append(c.p.events, "begin")
+	return t13C2Tx{c.p}, nil
+}
+
+type t13C2Tx struct{ p *t13C2Probe }
+
+func (t t13C2Tx) Commit() error   { return errors.New("予定外のCommit") }
+func (t t13C2Tx) Rollback() error { t.p.events = append(t.p.events, "rollback"); return nil }
+func (c *t13C2Conn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.HasPrefix(q, "SELECT CONNECTION_ID()") && len(args) == 3 {
+		c.p.events = append(c.p.events, "identity")
+		return &t13PGRow{[]string{"session", "ok"}, []driver.Value{int64(41), !c.p.badIdentity}}, nil
+	}
+	if q == "SELECT id,label FROM items ORDER BY id LIMIT 9" {
+		c.p.events = append(c.p.events, "rows")
+		return &t13PGRow{[]string{"id", "label"}, []driver.Value{int64(1), []byte("日本語")}}, nil
+	}
+	if q == "SELECT "+t13MyTypeColumns+" FROM typed LIMIT 2" && len(args) == 0 {
+		c.p.events = append(c.p.events, "types")
+		fixture := &t13MyConn{probe: &t13MyProbe{}}
+		rows, err := fixture.QueryContext(context.Background(), strings.TrimSuffix(q, " LIMIT 2"), nil)
+		if err != nil {
+			return nil, err
+		}
+		return t13C2TypeRows{rows}, nil
+	}
+	return nil, errors.New("予定外のQuery")
+}
+
+type t13C2TypeRows struct{ driver.Rows }
+
+func (t13C2TypeRows) ColumnTypeDatabaseTypeName(i int) string {
+	return strings.Fields("VARCHAR VARCHAR TEXT INT BIGINT DECIMAL DOUBLE BIT TINYINT DATE TIME DATETIME TIMESTAMP CHAR BINARY VARBINARY BLOB BLOB TEXT BLOB JSON")[i]
+}
+
+func (r t13C2TypeRows) ColumnTypeScanType(i int) reflect.Type {
+	switch r.ColumnTypeDatabaseTypeName(i) {
+	case "INT", "BIGINT", "TINYINT":
+		return reflect.TypeOf(sql.NullInt64{})
+	case "DOUBLE":
+		return reflect.TypeOf(sql.NullFloat64{})
+	case "DATE", "DATETIME", "TIMESTAMP":
+		return reflect.TypeOf(sql.NullTime{})
+	case "BIT", "BINARY", "VARBINARY", "BLOB":
+		return reflect.TypeOf([]byte{})
+	default:
+		return reflect.TypeOf(sql.NullString{})
+	}
+}
+
+func (c *t13C2Conn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if q == "UPDATE items SET label=? WHERE id=?" && len(args) == 2 && args[0].Value == "日本語" {
+		c.p.events = append(c.p.events, fmt.Sprintf("update-%v", args[1].Value))
+		return driver.RowsAffected(0), nil
+	}
+	if q == "INSERT INTO items(id,label) VALUES (1,'違反')" {
+		c.p.events = append(c.p.events, "insert")
+		if !c.p.badDuplicate {
+			return nil, &mysqltest.MySQLError{Number: 1062, SQLState: [5]byte{'2', '3', '0', '0', '0'}, Message: "Duplicate entry '1' for key 'items.PRIMARY'"}
+		}
+	}
+	return nil, errors.New("別原因")
+}
+
+func TestT13MySQLLiveObserver(t *testing.T) {
+	token := strings.Repeat("1", 32)
+	for _, tc := range []struct {
+		name, role, action string
+		good               bool
+		events             string
+	}{
+		{"確定行", "r", "rows", true, "connect identity identity rows close"},
+		{"型21列", "r", "types", true, "connect identity identity types close"},
+		{"独立更新計測", "p", "duplicate", true, "connect identity identity begin update-1 update-90 insert rollback close"},
+		{"原因違い", "p", "duplicate", false, "connect identity identity begin update-1 update-90 insert rollback close"},
+		{"照合失敗", "r", "rows", false, "connect identity close"},
+		{"読取り権限", "r", "duplicate", false, "connect identity close"},
+		{"設定の改行欠落", "r", "rows", false, ""},
+		{"要求の改行欠落", "r", "rows", false, "connect identity close"},
+		{"要求ID不一致", "r", "rows", false, "connect identity close"},
+		{"close後に余分な要求", "r", "close", false, "connect identity close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := mysqlobserver.Target{DB: "t13_b01", Role: "t13_b01_" + tc.role, Password: strings.Repeat("a", 48), UUID: "12345678-1234-1234-1234-123456789abc"}
+			var input, output bytes.Buffer
+			enc := json.NewEncoder(&input)
+			enc.Encode(map[string]any{"op": "config", "token": token, "id": 1, "target": target})
+			if tc.name == "設定の改行欠落" {
+				input.Truncate(input.Len() - 1)
+			} else {
+				id := 2
+				if tc.name == "要求ID不一致" {
+					id++
+				}
+				enc.Encode(map[string]any{"op": tc.action, "token": token, "id": id})
+				if tc.name == "要求の改行欠落" {
+					input.Truncate(input.Len() - 1)
+				} else {
+					enc.Encode(map[string]any{"op": "close", "id": 3, "token": token})
+				}
+			}
+			p := &t13C2Probe{badIdentity: tc.name == "照合失敗", badDuplicate: tc.name == "原因違い"}
+			err := mysqlobserver.Serve(&input, &output, func(mysqlobserver.Target) (*sql.DB, error) { return sql.OpenDB(p), nil })
+			if (err == nil) != tc.good || strings.Join(p.events, " ") != tc.events || strings.Contains(output.String(), target.Password) {
+				t.Fatalf("終了・SQL・解放不一致: %v %v", err, p.events)
+			}
+			if tc.good {
+				dec := json.NewDecoder(&output)
+				var reply map[string]any
+				for id := 1; id <= 3; id++ {
+					reply = nil
+					if dec.Decode(&reply) != nil || reply["id"] != float64(id) || reply["token"] != token || reply["pid"] != float64(41) {
+						t.Fatal("応答対応")
+					}
+					if id == 3 && reply["released"] != true {
+						t.Fatal("解放応答")
+					}
+					if id == 2 && tc.action == "types" {
+						columns, ok := reply["value"].([]any)
+						if !ok || len(columns) != 21 {
+							t.Fatal("独立観測の列数")
+						}
+						for index, name := range strings.Split(t13MyTypeColumns, ",") {
+							col, ok := columns[index].(map[string]any)
+							r := t13C2TypeRows{}
+							if !ok || col["name"] != name || col["db"] != r.ColumnTypeDatabaseTypeName(index) || col["scan"] != r.ColumnTypeScanType(index).String() {
+								t.Fatal("列順・型メタデータ", index)
+							}
+						}
+						for i, value := range map[int]any{0: "猫🌸", 1: "", 2: nil, 5: "1234567890123456.2500", 11: "2026-01-02 03:04:05", 12: "2026-01-02 03:04:05", 14: "A\x00", 15: "\x00", 17: "", 20: "[1]"} {
+							if columns[i].(map[string]any)["value"] != value {
+								t.Fatal("固定保存値の転記", i)
+							}
+						}
+					} else if id == 2 {
+						var want any
+						body := `[{"id":1,"label":"日本語"}]`
+						if tc.action == "duplicate" {
+							body = `{"same":0,"absent":0,"code":1062,"state":"23000","message_match":true,"rollback":true}`
+						}
+						if json.Unmarshal([]byte(body), &want) != nil || !reflect.DeepEqual(reply["value"], want) {
+							t.Fatal("独立観測値")
+						}
+					}
+				}
+				if dec.Decode(&reply) != io.EOF {
+					t.Fatal("余剰応答")
+				}
+			}
+		})
+	}
+}
