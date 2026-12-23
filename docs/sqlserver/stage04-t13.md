@@ -1,12 +1,20 @@
 # 段階04 T13　既存DBの回帰試験
 
-**T13-A・B・Cは指定Mac環境・検証範囲で合格。T13-Dは総合評価完了・ChatGPTレビュー待ち。T13全体はChatGPT総合レビュー待ち・未判定。** 開発指示書第10章のT13・R08を基に、正式比較の4DB計564要求を固定期待値と照合した。段階04は進行中・未判定、段階05は未着手。[T13-Dの評価と原本再集計](#t13-d-evaluation) ／ [Aの合格](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの合格](stage04-t13-mysql-live.md#t13-c-approved) ／ [段階04試験計画](stage04-test-plan.md)
+**T13全体はChatGPT総合レビュー済み・指定Mac環境と検証範囲で合格。** 開発指示書第10章のT13・R08を基に、正式比較の4DB計564要求を固定期待値と照合した。段階04は進行中・未判定、段階05は未着手。[T13-Dの評価と原本再集計](#t13-d-evaluation) ／ [Aの合格](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの合格](stage04-t13-mysql-live.md#t13-c-approved) ／ [段階04試験計画](stage04-test-plan.md)
+
+<a id="t13-final"></a>
+
+## ChatGPT総合レビューの判定
+
+ChatGPTは `947fcb8be8b17213a57809642f403ca0fc07ee1d` のT13-DとT13-C-D01の訂正を受理した。macOS 26.6 ARM64・Go 1.27.4・CGO有効で、基準版v1.0.25（`f92cf355f44ee687e35422d23a89cde369c69414`）と固定候補sqlserver-test-efb9386（製品 `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`）を比較した結果が対象。下表のSQLite 3.50.3、DuckDB v1.4.2、PostgreSQL 14.12、MySQL 8.3.0の合計は564要求、正常492（直後回復72を含む）、期待拒否72。各版282要求、両版計104群・184製品起動、同一DB内の版間差異0件。SQLite・PostgreSQL・MySQLの要求直後428観測に加え、製品停止後にSQLiteで46回、DuckDBで46回観測した。SQLite・DuckDBは修正後の正式再比較、MySQLは第2回を採用し、先行する原本は履歴として保存している。
+
+ChatGPTはGitHubの試験記録とCodexによるMacの原本照合報告を評価した。Linuxで固定ケースを再集計し、282件の期待状態を再構成、正常・異常の合成対照を各282件検証した。T13資材5一覧47エントリーとローカルリンク222件を確認した。Python回帰77件はMac専用一時領域をLinuxの専用領域に読み替え、MySQL管理試験の模擬Unixソケット生成制限にはソケット属性の一時ノードを使って成功した。MacのGit管理外原本の直接取得・実DB比較の再実行はこの独立検証の対象外。Windowsの実ファイル操作は[T14](stage04-t14.md#t14-windows)へ引き継ぐ。
 
 <a id="t13-d-evaluation"></a>
 
 ## T13-D　既存4DBの旧版互換性試験の総合評価
 
-**評価結果。** 開発指示書第10章T13が求める従来設定での起動・接続、2Way SQL、参照更新、型、トランザクション、APIについて、4DBとも同じDBの基準版と固定候補の間に差異はなかった。R08の設計とR04〜R07の契約に対応する証跡を下表にまとめた。T13-A・B・Cの合格範囲は指定Mac環境と収録したケースに限る。T13-Dの評価は完了し、T13全体の判定はChatGPT総合レビュー待ち。[段階04試験計画のT13・R08](stage04-test-plan.md) ／ [段階03のR08設計評価](stage03-design.md) ／ [12月3日の作成者回答](clarifications-2026-12-03.md)
+**評価結果。** 開発指示書第10章T13が求める従来設定での起動・接続、2Way SQL、参照更新、型、トランザクション、APIについて、4DBとも同じDBの基準版と固定候補の間に差異はなかった。R08の設計とR04〜R07の契約に対応する証跡を下表にまとめた。T13-A・B・Cの合格範囲は指定Mac環境と収録したケースに限る。ChatGPTはT13-Dの評価を受理し、T13全体をこの範囲で合格と判定した。[段階04試験計画のT13・R08](stage04-test-plan.md) ／ [段階03のR08設計評価](stage03-design.md) ／ [12月3日の作成者回答](clarifications-2026-12-03.md)
 
 ### 正式原本からの再集計
 
