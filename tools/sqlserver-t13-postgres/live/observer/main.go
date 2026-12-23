@@ -3,14 +3,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 )
@@ -23,6 +26,11 @@ type target struct {
 var invalid = errors.New("観測条件不一致")
 
 func (t target) valid() bool {
+	for _, oid := range t.OIDs {
+		if oid <= 0 {
+			return false
+		}
+	}
 	return regexp.MustCompile(`^/private/tmp/t13b-[a-z0-9_]+/s$`).MatchString(t.Host) &&
 		regexp.MustCompile(`^t13_[bc][0-9]{2}$`).MatchString(t.DB) &&
 		(t.Role == t.DB+"_r" || t.Role == t.DB+"_p") &&
@@ -116,14 +124,84 @@ func sample(ctx context.Context, conn *sql.Conn, op string) (any, error) {
 	return nil, invalid
 }
 
-func run() error {
-	in := bufio.NewScanner(os.Stdin)
-	var t target
-	if !in.Scan() || json.Unmarshal(in.Bytes(), &t) != nil || !t.valid() {
-		return invalid
+type request struct {
+	ID        int
+	Op, Token string
+	Target    target
+}
+
+// JSONオブジェクトのキーを正確に比較し、重複・余分なJSON値も拒否する。
+func fields(data []byte, keys ...string) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	token, err := d.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, invalid
 	}
-	db, err := sql.Open("postgres", fmt.Sprintf("host=%s port=55431 user=%s password=%s dbname=%s sslmode=disable connect_timeout=5",
+	values := make(map[string]json.RawMessage)
+	for d.More() {
+		token, err := d.Token()
+		name, ok := token.(string)
+		if err != nil || !ok || values[name] != nil {
+			return nil, invalid
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, invalid
+		}
+		values[name] = v
+	}
+	if _, err := d.Token(); err != nil || d.Decode(new(any)) != io.EOF || len(keys) != len(values) {
+		return nil, invalid
+	}
+	for _, key := range keys {
+		if values[key] == nil {
+			return nil, invalid
+		}
+	}
+	return values, nil
+}
+
+var tokenFormat = regexp.MustCompile("^[a-f0-9]{32}$")
+
+func readRequest(in *bufio.Reader, next int) (request, error) {
+	var r request
+	line, err := in.ReadSlice('\n')
+	if err != nil || !utf8.Valid(line) {
+		return r, invalid
+	}
+	keys := []string{"id", "op", "token"}
+	if next == 1 {
+		keys = append(keys, "target")
+	}
+	obj, err := fields(line, keys...)
+	if err != nil || json.Unmarshal(obj["id"], &r.ID) != nil || r.ID != next ||
+		json.Unmarshal(obj["op"], &r.Op) != nil || json.Unmarshal(obj["token"], &r.Token) != nil || !tokenFormat.MatchString(r.Token) {
+		return r, invalid
+	}
+	if next == 1 {
+		cfg, err := fields(obj["target"], "DB", "Role", "Host", "Cluster", "Password", "OIDs")
+		var oids []int64
+		if err != nil || r.Op != "config" || json.Unmarshal(cfg["OIDs"], &oids) != nil || len(oids) != 4 ||
+			json.Unmarshal(obj["target"], &r.Target) != nil || !r.Target.valid() {
+			return r, invalid
+		}
+	}
+	return r, nil
+}
+
+func openTarget(t target) (*sql.DB, error) {
+	return sql.Open("postgres", fmt.Sprintf("host=%s port=55431 user=%s password=%s dbname=%s sslmode=disable connect_timeout=5",
 		t.Host, t.Role, t.Password, t.DB))
+}
+
+func serve(input io.Reader, output io.Writer, open func(target) (*sql.DB, error)) error {
+	in := bufio.NewReaderSize(input, 4096)
+	r, err := readRequest(in, 1)
+	if err != nil {
+		return err
+	}
+	t := r.Target
+	db, err := open(t)
 	if err != nil {
 		return err
 	}
@@ -135,35 +213,69 @@ func run() error {
 		return err
 	}
 	defer conn.Close()
-	out := json.NewEncoder(os.Stdout)
-	for in.Scan() {
-		op := in.Text()
-		if op == "close" {
+	out := json.NewEncoder(output)
+	var backend int
+	for {
+		reply := map[string]any{"op": r.Op, "id": r.ID, "token": r.Token}
+		if r.Op == "close" {
 			if conn.Close() != nil || db.Close() != nil {
 				return invalid
 			}
-			return out.Encode(map[string]any{"op": op, "released": true})
+			reply["pid"], reply["released"] = backend, true
+			if err := out.Encode(reply); err != nil {
+				return err
+			}
+			// 親がcloseを受理してstdinを閉じる。後続入力へのSQLは実行しない。
+			if _, err := in.ReadByte(); err != io.EOF {
+				return invalid
+			}
+			return nil
+		}
+		switch r.Op {
+		case "config":
+			if r.ID != 1 {
+				return invalid
+			}
+		case "identity":
+		case "rows", "types":
+			if t.Role != t.DB+"_r" {
+				return invalid
+			}
+		case "duplicate":
+			if t.Role != t.DB+"_p" {
+				return invalid
+			}
+		default:
+			return invalid
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		pid, err := identity(ctx, conn, t)
-		var v any
-		if err == nil && op != "identity" {
-			if (op == "duplicate") != (t.Role == t.DB+"_p") {
-				err = invalid
-			} else {
-				v, err = sample(ctx, conn, op)
+		var value any
+		if err == nil && (backend == 0 || pid == backend) {
+			backend = pid
+			if r.Op != "config" && r.Op != "identity" {
+				value, err = sample(ctx, conn, r.Op)
 			}
+		} else {
+			err = invalid
 		}
 		cancel()
-		if err != nil || out.Encode(map[string]any{"op": op, "pid": pid, "value": v}) != nil {
+		if err != nil {
 			return invalid
 		}
+		reply["pid"], reply["value"] = pid, value
+		if err := out.Encode(reply); err != nil {
+			return err
+		}
+		r, err = readRequest(in, r.ID+1)
+		if err != nil {
+			return err
+		}
 	}
-	return invalid
 }
 
 func main() {
-	if run() != nil {
+	if serve(os.Stdin, os.Stdout, openTarget) != nil {
 		fmt.Fprintln(os.Stderr, "固定ドライバ観測失敗")
 		os.Exit(1)
 	}

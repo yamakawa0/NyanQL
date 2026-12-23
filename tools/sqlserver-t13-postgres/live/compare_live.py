@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,18 +17,12 @@ import sys
 import tempfile
 import time
 
-from cluster import Cluster, Stop, env, need, toolset
-from fixture import Observer, a, make_target, native_types, pg, product_files, product_pid
+from cluster import Cluster, Stop, env, need, toolset, spawn
+from fixture import Observer, a, make_target, native_types, pg, product_files, product_pid, reason
 
 HERE = Path(__file__).resolve().parent
 BASE_HASH = "37c5787d28a306fcd7711040432c2a260cc58fd3291e0f16b3a8f78379b467d9"
 VERSIONS = ("v1.0.25", "sqlserver-test-efb9386")
-
-
-def reason(exc):
-    if isinstance(exc, Stop):
-        return str(exc)
-    return a.t12.t11.t05.failure(exc)
 
 
 @contextlib.contextmanager
@@ -48,6 +43,13 @@ def closing(record, action):
 def materials():
     old, count = pg.verify_materials()
     manifest = HERE / "assets.sha256"
+    previous = "cb1deea340505e17645bbd5a8509b388121c078a:"
+    prior_manifest = pg.git("show", previous + str(manifest.relative_to(pg.ROOT)))
+    prior_sha = hashlib.sha256(prior_manifest).hexdigest()
+    need(prior_sha == "a837428dbd2f9ca197557dfc3a22b5f4066bf6bbb4493a63052d1ce21acb993a", "修正前B-2一覧")
+    for line in prior_manifest.decode().splitlines():
+        expected, name = line.split("  ", 1)
+        need(hashlib.sha256(pg.git("show", previous + name)).hexdigest() == expected, "修正前B-2資材")
     paths = ["tools/sqlserver-t13-postgres/assets.sha256"]
     paths += [str(p.relative_to(pg.ROOT)) for p in HERE.rglob("*") if p.is_file()
               and p != manifest and "__pycache__" not in p.parts]
@@ -55,7 +57,8 @@ def materials():
     a.same(measured, sorted(manifest.read_text().splitlines()), "B-2資材")
     need(a.a.digest(pg.HERE / "assets.sha256") ==
          "8bafb9373b332e877bd98845189905dc6dcecfc3a3bb82b6dbd885f87cd6834e", "受理済みB-1一覧")
-    return dict(existing=old, b1_entries=count, b2_entries=len(paths), b2_manifest=a.a.digest(manifest))
+    return dict(existing=old, b1_entries=count, prior_b2_manifest=prior_sha,
+                b2_entries=len(paths), b2_manifest=a.a.digest(manifest))
 
 
 def product_hashes(baseline, store):
@@ -155,6 +158,7 @@ def drive(io, session, section, version, target, observer, current_pid, check_bu
     session["gate"] = gate
     io.mutation_row = gate
     ticket = "gate_" + secrets.token_hex(12)
+    observer.idle()
     reply = io.request(call(3,"gate","direct",{"pid":pid,"observer":observer.pid,"ticket":ticket}),markers,20)
     gate["received"] = True
     a.same(a.t12.t11.t05.output.tool_body(reply), {"value":[{"ok":1}]}, "同一製品・接続先照合")
@@ -173,6 +177,7 @@ def drive(io, session, section, version, target, observer, current_pid, check_bu
         step = dict(id=number, case=case.id, route=case.route, send_state="未送信", received=False)
         session["cases"].append(step)
         io.mutation_row = step
+        observer.idle()
         before = io.stdout_size
         try:
             reply = io.request(call(number,case.op,case.route,case.args,case.error=="input"),markers,20)
@@ -204,8 +209,8 @@ def drive(io, session, section, version, target, observer, current_pid, check_bu
 
 def run_session(cluster, binary, version, target, obs, section, work, record):
     need(product_pid(cluster,target) is None, "起動前の製品接続")
-    record.update(cases=[], version=version, started=a.a.now(), eof=False, reaped=False, forced=False)
-    with selectors.DefaultSelector() as sel, subprocess.Popen(
+    record.update(cases=[], version=version, started=a.a.now(), eof=False, forced=False)
+    with selectors.DefaultSelector() as sel, spawn(record,
             [binary,"--config",work/"config.json","--api",work/"api.json","--mcp-server","t13"],
             cwd=work, env=env(cluster.home), stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
         record["pid"] = child.pid
@@ -238,8 +243,7 @@ def run_session(cluster, binary, version, target, obs, section, work, record):
 def group_run(cluster, helper, binary, version, name, sections, db, record):
     record["phase"] = "専用DB・ロール・権限・OID"
     product, reader = make_target(cluster, db)
-    record.update(db=db, oids=reader["OIDs"], roles=[product["Role"],reader["Role"]], sessions=[],
-                  observer={}, independent_driver={})
+    record.update(db=db, oids=reader["OIDs"], roles=[product["Role"],reader["Role"]])
     work = cluster.root / db
     work.mkdir(mode=0o700)
     product_files(work,product,name,cluster.secret)
@@ -263,7 +267,7 @@ def group_run(cluster, helper, binary, version, name, sections, db, record):
         facts = []
         record["phase"] = "製品起動・要求照合"
         for section in sections:
-            session = {}
+            session = dict(launch="未起動")
             record["sessions"].append(session)
             facts += run_session(cluster,binary,version,product,obs,section,work,session)
         return facts
@@ -273,7 +277,8 @@ def compare(cluster, helper, binaries, report):
     baseline = {}
     for binary, version, prefix in zip(binaries,VERSIONS,("b","c")):
         for i,(name,sections) in enumerate(pg.cases(),1):
-            record = dict(version=version,group=name,started=a.a.now())
+            record = dict(version=version,group=name,started=a.a.now(), sessions=[],
+                          observer=dict(launch="未起動"), independent_driver=dict(launch="未起動"))
             report["groups"].append(record)
             actual = group_run(cluster,helper,binary,version,name,sections,f"t13_{prefix}{i:02}",record)
             if prefix == "b":
@@ -329,6 +334,58 @@ def perform(opts, report, store):
         report["phase"] = "クラスタ後始末"
 
 
+def process_released(record, kind=None):
+    if not isinstance(record, dict) or "cleanup_failure" in record:
+        return False
+    if record.get("launch") in ("未起動", "起動失敗"):
+        return (not {"pid", "exit", "reaped"}.intersection(record) and record.get("requests", []) == []
+                and record.get("released", False) is False)
+    if record.get("launch") != "起動済み" or type(record.get("pid")) is not int or record["pid"] <= 0:
+        return False
+    if record.get("reaped") is not True or type(record.get("exit")) is not int:
+        return False
+    if kind == "製品":
+        return type(record.get("forced")) is bool
+    if kind == "観測器":
+        requests = record.get("requests")
+        if type(requests) is not list or not requests or type(requests[-1]) is not dict:
+            return False
+        close = requests[-1]
+        return (close.get("op") == "close" and close.get("send_state") == "送信済み"
+                and close.get("received") is True and close.get("response_valid") is True
+                and record.get("released") is True and record.get("stream_complete") is True
+                and record.get("forced") is False and record["exit"] == 0)
+    return True
+
+
+def cleanup_confirmed(report):
+    c = report.get("cluster")
+    if type(c) is not dict or "cleanup_failure" in c or not all(c.get(k) is True for k in (
+            "secret_files_removed", "credentials_removed", "socket_released", "removed")):
+        return False
+    children = c.get("admin_children")
+    if type(children) is not list or not all(process_released(p) for p in children):
+        return False
+    server = c.get("server")
+    if not process_released(server):
+        return False
+    if server["launch"] == "起動済み":
+        if not (server["exit"] == 0 and type(c.get("postmaster_pid")) is int and c["postmaster_pid"] == server["pid"]
+                and type(c.get("server_exit")) is int and c["server_exit"] == 0 and all(
+                    c.get(k) is True for k in ("server_reaped", "stop_owner_match", "stopped_system_match"))):
+            return False
+    elif {"postmaster_pid", "server_reaped", "server_exit", "stop_owner_match", "stopped_system_match"}.intersection(c):
+        return False
+    if type(report.get("groups")) is not list:
+        return False
+    for group in report["groups"]:
+        if type(group) is not dict or not all(process_released(group.get(key), "観測器") for key in ("observer", "independent_driver")):
+            return False
+        if type(group.get("sessions")) is not list or not all(process_released(p, "製品") for p in group["sessions"]):
+            return False
+    return True
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reviewed-commit", required=True)
@@ -347,15 +404,17 @@ def main():
         with dest.open("x",encoding="utf-8") as f:
             try:
                 perform(opts,report,store)
+                need(cleanup_confirmed(report), "後始末未確認")
                 report.update(status="completed",phase="完了",privacy="PASS")
             except BaseException as exc:
                 report.update(status="failed",first_failure=reason(exc))
                 if reason(exc)=="privacy":
                     report["privacy"]="FAIL"
             finally:
-                if report["cluster"].get("removed") and not any(
-                    "cleanup_failure" in part for g in report["groups"]
-                    for part in (g.get("observer",{}),g.get("independent_driver",{}),*g.get("sessions",[]))):
+                if any(g.get(key, {}).get("privacy") == "FAIL" for g in report["groups"]
+                       for key in ("observer", "independent_driver")):
+                    report["privacy"] = "FAIL"
+                if cleanup_confirmed(report):
                     report["cleanup"]="確認済み"
                 report["ended"]=a.a.now()
                 json.dump(report,f,ensure_ascii=False,indent=2)

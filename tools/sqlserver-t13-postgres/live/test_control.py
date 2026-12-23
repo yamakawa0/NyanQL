@@ -105,13 +105,15 @@ class Management(unittest.TestCase):
     def test_observer_process(self):
         src=r"""
 import json,sys
-cfg=json.loads(input())
 for line in sys.stdin:
-    op=line.strip()
+    req=json.loads(line)
+    op=req["op"]
+    hdr={k:req[k] for k in ("id","token","op")}
+    if op=="config": cfg=req["target"]
     if op=="close":
-        print('{"op":"close","released":true}',flush=True)
+        print(json.dumps(dict(hdr,pid=55,released=True)),flush=True)
         sys.exit(0)
-    v=None if op=="identity" else [{"id":1,"label":"日本語"}]
+    v=None if op in ("identity","config") else [{"id":1,"label":"日本語"}]
     if op=="rows":
         if cfg["case"]=="pid": pid=True
         else: pid=55
@@ -119,7 +121,7 @@ for line in sys.stdin:
         if cfg["case"]=="shape": v=True
         if cfg["case"]=="eof": sys.exit(1)
     else: pid=55
-    print(json.dumps(dict(op=op,pid=pid,value=v)),flush=True)
+    print(json.dumps(dict(hdr,pid=pid,value=v)),flush=True)
 """
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/lib/pq"
+)
+
+// 本体と同じserveに渡す独立計測用ドライバ。ネットワークの実装は持たない。
+type counters struct {
+	Open, Query, Exec, Begin, Commit, Rollback, Rows, RowsClosed, ConnClosed int
+}
+type probe struct{ counters }
+type probeConnector struct{ p *probe }
+
+func (c probeConnector) Connect(context.Context) (driver.Conn, error) { c.p.Open++; return c.p, nil }
+func (probeConnector) Driver() driver.Driver                          { return nil }
+func (p *probe) Prepare(string) (driver.Stmt, error)                  { return nil, invalid }
+func (p *probe) Close() error                                         { p.ConnClosed++; return nil }
+func (p *probe) Begin() (driver.Tx, error)                            { p.counters.Begin++; return probeTx{p}, nil }
+
+type probeTx struct{ p *probe }
+
+func (t probeTx) Commit() error   { t.p.counters.Commit++; return nil }
+func (t probeTx) Rollback() error { t.p.counters.Rollback++; return nil }
+func (p *probe) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	p.Exec++
+	if q != "INSERT INTO fixture.items(id,label) VALUES (1,'違反')" {
+		return nil, invalid
+	}
+	return nil, &pq.Error{Code: "23505", Constraint: "items_pkey", Message: "duplicate key value violates unique constraint \"items_pkey\""}
+}
+
+type probeRows struct {
+	p       *probe
+	columns []string
+	values  []driver.Value
+}
+
+func (r *probeRows) Columns() []string { return r.columns }
+func (r *probeRows) Close() error      { r.p.RowsClosed++; return nil }
+func (r *probeRows) Next(dest []driver.Value) error {
+	if r.values == nil {
+		return io.EOF
+	}
+	copy(dest, r.values)
+	r.values = nil
+	return nil
+}
+func (p *probe) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	p.Query++
+	r := &probeRows{p: p}
+	switch {
+	case strings.HasPrefix(q, "SELECT pg_backend_pid()"):
+		r.columns = []string{"pid", "match"}
+		r.values = []driver.Value{int64(55), true}
+	case strings.HasPrefix(q, "SELECT id,label FROM fixture.items"):
+		r.columns = []string{"id", "label"}
+		r.values = []driver.Value{int64(1), "日本語"}
+	case strings.HasPrefix(q, "SELECT unicode_text,empty_text"):
+		r.columns = []string{"n"}
+		r.values = []driver.Value{int64(1)}
+	default:
+		return nil, invalid
+	}
+	p.Rows++
+	return r, nil
+}
+
+// オフライン専用バイナリの標準入出力を、通常の親実行器に接続できる。
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--pipe-peer" {
+		p := new(probe)
+		if serve(os.Stdin, os.Stdout, func(target) (*sql.DB, error) { return sql.OpenDB(probeConnector{p}), nil }) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func wire(id int, op, role string) string {
+	m := map[string]any{"id": id, "token": fmt.Sprintf("%032x", id), "op": op}
+	if op == "config" {
+		m["target"] = target{DB: "t13_b01", Host: "/private/tmp/t13b-mock/s", Role: "t13_b01_" + role,
+			Password: strings.Repeat("a", 48), Cluster: "t13_" + strings.Repeat("1", 16), OIDs: [4]int64{1, 2, 3, 4}}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func measure(t *testing.T, input io.Reader, ok bool) (counters, []map[string]any) {
+	t.Helper()
+	p := new(probe)
+	var pool *sql.DB
+	var output bytes.Buffer
+	err := serve(input, &output, func(target) (*sql.DB, error) { pool = sql.OpenDB(probeConnector{p}); return pool, nil })
+	if (err == nil) != ok || p.Rows != p.RowsClosed || p.Open != p.ConnClosed || (pool != nil && pool.Stats().OpenConnections != 0) {
+		t.Fatalf("終了・解放の不一致 %v %+v", err, p.counters)
+	}
+	var replies []map[string]any
+	dec := json.NewDecoder(&output)
+	for dec.More() {
+		var value map[string]any
+		if err := dec.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+		replies = append(replies, value)
+	}
+	return p.counters, replies
+}
+
+func TestRequestFraming(t *testing.T) {
+	for _, op := range []string{"config", "identity", "rows", "types", "duplicate", "close"} {
+		role := "r"
+		if op == "duplicate" {
+			role = "p"
+		}
+		for _, ending := range []string{"\n", "\r\n", ""} {
+			t.Run(fmt.Sprintf("%s/%q", op, ending), func(t *testing.T) {
+				config := wire(1, "config", role)
+				input := config
+				count := 1
+				if op != "config" {
+					input += "\n" + wire(2, op, role)
+					count++
+				}
+				if ending == "" {
+					got, replies := measure(t, strings.NewReader(input), false)
+					want := counters{}
+					if op != "config" {
+						want = counters{Open: 1, ConnClosed: 1, Query: 1, Rows: 1, RowsClosed: 1}
+					}
+					if got != want || len(replies) != count-1 {
+						t.Fatalf("未完要求が処理された %+v", got)
+					}
+					return
+				}
+				input += ending
+				if op != "close" {
+					count++
+					input += wire(count, "close", role) + ending
+				}
+				got, replies := measure(t, strings.NewReader(input), true)
+				q := 1
+				want := counters{Open: 1, ConnClosed: 1}
+				switch op {
+				case "rows", "types":
+					q += 2
+				case "identity":
+					q++
+				case "duplicate":
+					q++
+					want.Begin = 1
+					want.Exec = 1
+					want.Rollback = 1
+				}
+				want.Query, want.Rows, want.RowsClosed = q, q, q
+				if got != want || len(replies) != count {
+					t.Fatalf("完全要求の計測 %+v", got)
+				}
+				for i, r := range replies {
+					if r["id"] != float64(i+1) || r["token"] != fmt.Sprintf("%032x", i+1) || r["pid"] != float64(55) {
+						t.Fatal("応答識別")
+					}
+				}
+				if op == "duplicate" {
+					v := replies[1]["value"].(map[string]any)
+					if v["code"] != "23505" || v["message_match"] != true || v["rollback"] != true {
+						t.Fatal("違反とRollback")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestInvalidFrames(t *testing.T) {
+	start := wire(1, "config", "r") + "\n"
+	id := wire(2, "identity", "r")
+	for name, frame := range map[string]string{
+		"duplicate-id": wire(1, "rows", "r"), "skipped-id": wire(3, "rows", "r"),
+		"float-id":        strings.Replace(id, "\"id\":2", "\"id\":2.0", 1),
+		"bool-id":         strings.Replace(id, "\"id\":2", "\"id\":true", 1),
+		"wrong-case":      strings.Replace(id, "\"op\"", "\"Op\"", 1),
+		"duplicate-field": strings.Replace(id, "{", "{\"id\":2,", 1),
+		"trailer":         id + "{}", "extra": strings.Replace(id, "{", "{\"extra\":1,", 1),
+		"unknown": wire(2, "other", "r"), "wrong-role": wire(2, "duplicate", "r"),
+		"repeat-config": wire(2, "config", "r"), "overlength": strings.Repeat(" ", 4100) + id,
+		"broken": id[:5], "empty": "", "invalid-utf8": string([]byte{255}), "missing-token": "{\"id\":2,\"op\":\"identity\"}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, replies := measure(t, strings.NewReader(start+frame+"\n"+wire(3, "close", "r")+"\n"), false)
+			if got != (counters{Open: 1, ConnClosed: 1, Query: 1, Rows: 1, RowsClosed: 1}) || len(replies) != 1 {
+				t.Fatalf("異常後の処理 %+v", got)
+			}
+		})
+	}
+	for _, input := range []io.Reader{
+		strings.NewReader(strings.Repeat("a", 4100) + "\n"), iotest.ErrReader(errors.New("test")),
+		strings.NewReader(wire(1, "identity", "r") + "\n"), strings.NewReader(wire(1, "config", "r")[:10]),
+	} {
+		got, replies := measure(t, input, false)
+		if got != (counters{}) || len(replies) != 0 {
+			t.Fatalf("異常設定で接続 %+v", got)
+		}
+	}
+	got, replies := measure(t, io.MultiReader(strings.NewReader(start+id[:6]), iotest.ErrReader(errors.New("test"))), false)
+	if got.Query != 1 || len(replies) != 1 {
+		t.Fatal("読取り異常後の追加SQL")
+	}
+	got, replies = measure(t, strings.NewReader(start+id+"\n"+wire(1, "rows", "r")+"\n"), false)
+	if got.Query != 2 || len(replies) != 2 {
+		t.Fatal("逆順要求の実行")
+	}
+}

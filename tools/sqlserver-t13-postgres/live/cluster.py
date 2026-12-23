@@ -7,6 +7,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -23,6 +24,17 @@ class Stop(Exception):
 def need(condition, label):
     if not condition:
         raise Stop(label)
+
+
+def spawn(record, args, **options):
+    record["launch"] = "起動確認中"
+    try:
+        child = subprocess.Popen(args, **options)
+    except OSError:
+        record["launch"] = "起動失敗"
+        raise
+    record.update(launch="起動済み", pid=child.pid, reaped=False)
+    return child
 
 
 def env(home):
@@ -85,7 +97,8 @@ class Cluster:
         self.pw = secrets.token_hex(24)
         self.markers = [self.pw]
         self.deadline = time.monotonic() + 1200
-        self.r.update(work=self.root.name, cluster=self.cluster, port=PORT, admin_children=[])
+        self.r.update(work=self.root.name, cluster=self.cluster, port=PORT, admin_children=[],
+                      server=dict(launch="未起動"))
 
     def secret(self, path, data):
         private_file(path, data)
@@ -119,9 +132,9 @@ class Cluster:
         e = env(self.home)
         if auth:
             e.update(PGPASSFILE=str(self.home / "admin.pass"), PGCLIENTENCODING="UTF8")
-        row = {"tool": name, "reaped": False}
+        row = {"tool": name, "launch": "未起動"}
         self.r["admin_children"].append(row)
-        with subprocess.Popen([self.tools[name], *args], cwd=self.root, env=e, stdin=subprocess.PIPE,
+        with spawn(row, [self.tools[name], *args], cwd=self.root, env=e, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as child:
             try:
                 out, _ = child.communicate(data, timeout=30)
@@ -130,12 +143,18 @@ class Cluster:
                 need(child.returncode == 0 and len(out) < 65536, "管理コマンド " + name)
                 return out.decode().strip()
             finally:
-                if child.poll() is None:
-                    if name == "initdb":
-                        self.init_uncertain = True
-                    os.killpg(child.pid, signal.SIGKILL)  # この管理コマンド専用のプロセス群
-                    row["forced"] = True
-                row.update(exit=child.wait(timeout=5), reaped=True)
+                first = sys.exc_info()[1]
+                try:
+                    if child.poll() is None:
+                        if name == "initdb":
+                            self.init_uncertain = True
+                        os.killpg(child.pid, signal.SIGKILL)  # この管理コマンド専用のプロセス群
+                        row["forced"] = True
+                    row.update(exit=child.wait(timeout=5), reaped=True)
+                except BaseException:
+                    row["cleanup_failure"] = "管理プロセスの回収未確認"
+                    if first is None:
+                        raise
 
     def control_id(self, cleanup=False):
         out = self.run("pg_controldata", [self.data], cleanup=cleanup)
@@ -191,7 +210,7 @@ class Cluster:
         for key, value in settings.items():
             args += ["-c", key + "=" + value]
         self.launch_attempted = True
-        self.server = subprocess.Popen(args, cwd=self.root, env=env(self.home), stdin=subprocess.DEVNULL,
+        self.server = spawn(self.r["server"], args, cwd=self.root, env=env(self.home), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.r["postmaster_pid"] = self.server.pid
         until = time.monotonic() + 20
@@ -230,17 +249,20 @@ class Cluster:
             secret_error = exc
             self.r["secret_files_removed"] = False
         need(not self.init_uncertain, "初期化プロセス停止未確認")
-        if self.launch_attempted:
+        if self.launch_attempted and self.r["server"].get("launch") != "起動失敗":
             if self.server is not None and self.server.poll() is not None:
                 self.r.update(server_exit=self.server.returncode, server_reaped=True)
                 raise Stop("所有確認前のサーバー終了")
             self.owner(True)
+            self.r["stop_owner_match"] = True
             self.server.send_signal(signal.SIGINT)  # PostgreSQL fast shutdown、所有を確認した子だけ。
             code = self.server.wait(timeout=30)
             self.r.update(server_exit=code, server_reaped=True)
+            self.r["server"].update(exit=code, reaped=True)
             need(code == 0 and not (self.data / "postmaster.pid").exists()
                  and not any(self.sock.iterdir()), "クラスタ停止・ソケット解放未確認")
             need(self.control_id(True) == self.sysid, "停止後のsystem identifier")
+            self.r["stopped_system_match"] = True
         self.r["socket_released"] = True
         if secret_error is not None:
             raise secret_error
