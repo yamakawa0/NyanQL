@@ -1,6 +1,6 @@
 # 段階04 T13　既存DBの回帰試験
 
-**T13-A・Bは指定Mac環境・検証範囲で総合合格。** A-03のWindows向け観測器修正、B-1・B-2の試験準備と専用PostgreSQLでの正式比較をChatGPTが受理した。C-1はChatGPTレビュー受理済み。C-2の試験資材・オフライン検証は受理済み。専用MySQLの初回比較は基準版のC02-bindで失敗。候補は未起動、C全体は未判定。初回失敗の記録と原因分析は受理済み。[T13-C2-01・02の修正と再検証](stage04-t13-mysql-live.md#t13-c2-retry-prep)はChatGPT再レビュー待ち。Dは未着手。T13全体は未判定。開発指示書第10章T13・R08と関連するR04〜R07を適用する。[Aの受理とA-03](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの固定ケースと環境候補](stage04-t13-mysql.md) ／ [段階04試験計画](stage04-test-plan.md) ／ [既存4DBの設計](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
+**T13-A・Bは指定Mac環境・検証範囲で総合合格。** A-03のWindows向け観測器修正、B-1・B-2の試験準備と専用PostgreSQLでの正式比較をChatGPTが受理した。C-1はChatGPTレビュー受理済み。C-2の試験資材・オフライン検証は受理済み。初回失敗の記録・原因分析とT13-C2-01・02の修正は受理済み。専用MySQL 8.3.0で[第2回実MySQL比較](stage04-t13-mysql-live.md#t13-c2-second-live)に成功し、両版の各76要求が固定期待値と一致。単体試験及び実DB試験はChatGPT総合レビュー待ち、C全体は未判定。Dは未着手。T13全体は未判定。開発指示書第10章T13・R08と関連するR04〜R07を適用する。[Aの受理とA-03](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの固定ケースと環境候補](stage04-t13-mysql.md) ／ [段階04試験計画](stage04-test-plan.md) ／ [既存4DBの設計](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
 
 ## 対象と証跡
 
@@ -209,4 +209,4 @@ Go 1.27.4の `net/url.URL.String` にドライブ文字で始まるPathをその
 
 Windowsでは通常名と日本語・空白・#・%の実ファイル試験を残し、禁止文字「?」を含むファイル名だけを対象外とした。Mac上のURI構造の合格と、未実施のWindows実機でのファイル操作は別の証跡である。A-03の修正はChatGPTが受理した。Windows実機確認はT14へ引き継ぐ。現在のA資材11件の一覧SHA-256は `2bdae459cf3fad0aa6573a3efef5b8ff5dd298ddf6a6d841f1d762d5c350f7a5`。受理済み11件は `1803966` のGitオブジェクトで照合できる。[現在の資材一覧](../../tools/sqlserver-t13/assets.sha256)
 
-PostgreSQLは各版の正常61応答（回復9件を含む）、期待拒否9応答、各要求直後の確定行が固定期待値と一致し、総合レビューで指定範囲合格。MySQLは各版76要求のオフライン計測を完了した。C-1はChatGPTレビュー受理済み。ユーザーは既設8.3.0の専用一時インスタンスの利用と後始末を承認した。C-2資材受理後、ローカルCodexが実比較を1回実施した。基準版の2要求目で停止し、停止後の独立読取りは初期2行と一致した。[C-2初回の実測と停止原因](stage04-t13-mysql-live.md#t13-c2-first-live)。T02-B、T12の隔離実証・固定候補HTTP・実同時要求、製品Goソースの1ファイル化は保留。T13-D、段階05は未着手。[Bの総合レビュー](stage04-t13-postgres.md#t13-b-approved) ／ [C-1の実測](stage04-t13-mysql.md)
+PostgreSQLは各版の正常61応答（回復9件を含む）、期待拒否9応答、各要求直後の確定行が固定期待値と一致し、総合レビューで指定範囲合格。MySQLは各版76要求のオフライン計測を完了した。C-1はChatGPTレビュー受理済み。ユーザーは既設8.3.0の専用一時インスタンスの利用と後始末を承認した。初回は基準版の2要求目で停止し、停止後の独立読取りは初期2行と一致した。第2回は両版ともC01〜C08を完了し、版間差異は0件。[初回失敗記録](stage04-t13-mysql-live.md#t13-c2-first-live) ／ [第2回実MySQL比較](stage04-t13-mysql-live.md#t13-c2-second-live)。T02-B、T12の隔離実証・固定候補HTTP・実同時要求、製品Goソースの1ファイル化は保留。T13-D、段階05は未着手。[Bの総合レビュー](stage04-t13-postgres.md#t13-b-approved) ／ [C-1の実測](stage04-t13-mysql.md)
