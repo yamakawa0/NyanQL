@@ -146,6 +146,43 @@ class Comparison(unittest.TestCase):
             self.assertTrue(self.last["reaped"])
             self.assertNotIn(SECRET,json.dumps(self.last))
 
+    def test_bind_unexpected_error_stops(self):
+        failure = {"isError":True, "content":[{"type":"text", "text":"Tool execution failed"}]}
+        for group in ("read-child", "read-direct"):
+            with self.subTest(group=group), self.assertRaisesRegex(a.a.Failure, "^tool content$"):
+                self.exercise(group, lambda frames: frames[5].update(reply=failure))
+            step = self.last["cases"][-1]
+            self.assertEqual((step["case"], step["route"], step["id"], step["send_state"], step["received"]),
+                             ("C02-bind", group[5:], 5, "送信済み", True))
+            size = 236 if group == "read-child" else 237
+            self.assertEqual((step["frame_bytes"], step["sent_bytes"]), (size, size))
+            self.assertEqual(step["response_diagnosis"], dict(is_error="true", fixed_mcp_error=True,
+                             structured_content="欠落", sql_error_number="未確認", sql_error_cause="未確認"))
+            self.assertEqual(self.last["first_failure"], "tool content")
+            self.assertTrue(self.last["reaped"])
+            self.assertEqual(self.last["diagnostic"], c1.plan.rows(c1.plan.SEED))
+            self.assertEqual([json.loads(line)[0] for line in (self.root/"history").read_text().splitlines()],
+                             [1, None, 2, 3, 4, 5])
+            self.assertNotIn("Tool execution failed", json.dumps(step))
+            self.assertNotIn(SECRET, json.dumps(self.last))
+
+    def test_response_diagnosis_records_only_categories(self):
+        fixed = {"isError":True, "content":[{"type":"text", "text":"Tool execution failed"}]}
+        for present, flag, label in ((True, True, "true"), (True, False, "false"), (True, 1, "型不一致"),
+                                     (True, None, "型不一致"), (False, None, "欠落")):
+            reply = dict(fixed, isError=flag)
+            if not present:
+                del reply["isError"]
+            for patch, shape in (({}, "欠落"), ({"structuredContent":None}, "null"),
+                                 ({"structuredContent":SECRET}, "型不一致"), ({"structuredContent":{}}, "オブジェクト")):
+                diagnosis = live.response_diagnosis({**reply, **patch})
+                self.assertEqual(diagnosis["is_error"], label)
+                self.assertEqual(diagnosis["fixed_mcp_error"], flag is True and not patch)
+                self.assertEqual(diagnosis["structured_content"], shape)
+                self.assertNotIn(SECRET, json.dumps(diagnosis))
+        for patch in ({"other":1}, {"content":fixed["content"]*2}, {"content":[{"type":"text","text":SECRET}]}):
+            self.assertFalse(live.response_diagnosis({**fixed, **patch})["fixed_mcp_error"])
+
     def test_both_wrong(self):
         for version in live.VERSIONS:
             with self.assertRaises(a.a.Failure):

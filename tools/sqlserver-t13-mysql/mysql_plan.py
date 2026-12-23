@@ -1,4 +1,5 @@
 """C01〜08。期待する公開応答、確定行、ドライバ境界の呼出しを製品とは独立に生成する。"""
+import copy
 import json
 from pathlib import Path
 import sys
@@ -9,6 +10,7 @@ sys.path.insert(0, str(A))
 import plan
 
 IDENTITY = {"db": "c_fixture", "engine": "8.3.0-offline", "session_id": 41}
+BIND_TEXT = "O'Brien・日本語 SELECT '猫' \"二重引用\""
 TYPES = dict(txt="猫🌸", empty_text="", missing=None, n=-2, whole=9007199254740991,
              amount="1234567890123456.2500", fraction=1.25, bit_col="\x01", flag=1,
              day="2026-01-02", clock="03:04:05", stamp="2026-01-02 03:04:05",
@@ -31,6 +33,7 @@ def groups():
     for name, sections in plan.groups("sqlite"):
         for section in sections:
             for case in section:
+                case.args = copy.deepcopy(case.args)
                 case.id = "C" + case.id[1:]
                 case.markers = [m.replace("-sqlite", "-mysql") for m in case.markers]
                 if case.op in ("engine", "types"):
@@ -39,8 +42,7 @@ def groups():
                     case.args = {"n": 2}
                 if case.op == "bind":
                     case.args["text"] += ' "二重引用"'
-                    text = case.args["text"]
-                    case.want = public(case.route, [dict(first_value=text, n=37, repeated=text)])
+                    case.want = public(case.route, [dict(first_value=BIND_TEXT, n=37, repeated=BIND_TEXT)])
         route = sections[0][0].route
         if name.startswith("read-"):
             insert = next(i for i, c in enumerate(sections[0]) if c.id == "C03-select")
@@ -66,8 +68,8 @@ def sql_call(op, case, sql):
     params = []
     bound = sql[op]
     if op == "bind":
-        bound = "SELECT CAST(? AS CHAR) AS first_value, CAST(? AS SIGNED) AS n, CAST(? AS CHAR) AS repeated"
-        params = [args["text"], args["n"], args["text"]]
+        bound = "SELECT CAST(? AS CHAR) AS `first_value`, CAST(? AS SIGNED) AS n, CAST(? AS CHAR) AS repeated"
+        params = [BIND_TEXT, 37, BIND_TEXT]
     elif op == "nullable":
         bound, params = "SELECT CAST(? AS CHAR) AS item", [args.get("item")]
     elif op == "scalar":

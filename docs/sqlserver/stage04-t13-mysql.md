@@ -61,7 +61,9 @@ Aの68要求を出発点に、空文字・0・falseの組、MySQL引用の組、
 - 現行ツリーの関連Go 14試験を通常・raceで実行し、全件成功。R04既存方言、R05分類、R06既存DBのJSON、R07 Tx、R08 SQL API、T12検査SQL、T13のSQLite・HTTP Recorder・PostgreSQL模擬宛先・MySQLの対照を含む。go vet、gofmt、Python・JS・JSON構文、ローカルリンクと差分の空白検査を行った。
 - 準備中のGoビルドは既定のCommandLineToolsパス欠落で停止した。既設XcodeをプロセスのDEVELOPER_DIRに指定。続いてHTTP試験のヘルパーへstringを渡したためコンパイルで停止し、実際の引数型に合わせてバイト列に修正した。いずれも業務比較の開始前。最終の通常・raceではリンカーのmacOS配備対象版の警告（13.0／12.3）が出たが、macOS 26.6でビルド・実行・終了に成功した。他のmacOSでの動作は未確認。
 
-[親実行器](../../tools/sqlserver-t13-mysql/compare_mysql.py)をGo 1.27.4、CGO、既存モジュールキャッシュ、GOPROXY=offで `python3 -B tools/sqlserver-t13-mysql/compare_mysql.py` と同コマンドの `--race` で実行する。[C-1の資材一覧](../../tools/sqlserver-t13-mysql/assets.sha256)は8エントリー、一覧SHA-256は `19c22504d5e99b276ee911e8a8b7eb09f0bc9d6659d7df65c8412cca79f3dd3f`。既存17一覧267エントリー、A受理時11件とB-2旧7件も照合した。過去一覧のmain_test.goはその一覧時点のGitオブジェクトを使用した。[Go計測器と試験](../../main_test.go)
+[親実行器](../../tools/sqlserver-t13-mysql/compare_mysql.py)をGo 1.27.4、CGO、既存モジュールキャッシュ、GOPROXY=offで `python3 -B tools/sqlserver-t13-mysql/compare_mysql.py` と同コマンドの `--race` で実行する。[C-1受理時の資材一覧](https://github.com/yamakawa0/NyanQL/blob/399aae968ec4fc94cd8a6c2bec061ad209687f1c/tools/sqlserver-t13-mysql/assets.sha256)は8エントリー、当時の一覧SHA-256は `19c22504d5e99b276ee911e8a8b7eb09f0bc9d6659d7df65c8412cca79f3dd3f`。既存17一覧267エントリー、A受理時11件とB-2旧7件も照合した。過去一覧のmain_test.goはその一覧時点のGitオブジェクトを使用した。[Go計測器と試験](../../main_test.go)
+
+C02-bindは初回実MySQL比較後に列別名と経路別の固定入力を訂正した。上記のC-1受理時の実測を保持し、修正後の両版の通常・race計測、現行一覧のハッシュを[T13-C2-01・02の修正と再検証](stage04-t13-mysql-live.md#t13-c2-retry-prep)に記録した。
 
 ## C-1時点の環境候補の比較
 

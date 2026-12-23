@@ -1,6 +1,6 @@
 # 段階04 T13　既存DBの回帰試験
 
-**T13-A・Bは指定Mac環境・検証範囲で総合合格。** A-03のWindows向け観測器修正、B-1・B-2の試験準備と専用PostgreSQLでの正式比較をChatGPTが受理した。C-1はChatGPTレビュー受理済み。C-2の試験資材・オフライン検証は受理済み。専用MySQLの初回比較は基準版のC02-bindで失敗。候補は未起動、C全体は未判定。原因分析はChatGPTレビュー待ち。[C-2初回の実測と停止原因](stage04-t13-mysql-live.md#t13-c2-first-live)。Dは未着手。T13全体は未判定。開発指示書第10章T13・R08と関連するR04〜R07を適用する。[Aの受理とA-03](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの固定ケースと環境候補](stage04-t13-mysql.md) ／ [段階04試験計画](stage04-test-plan.md) ／ [既存4DBの設計](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
+**T13-A・Bは指定Mac環境・検証範囲で総合合格。** A-03のWindows向け観測器修正、B-1・B-2の試験準備と専用PostgreSQLでの正式比較をChatGPTが受理した。C-1はChatGPTレビュー受理済み。C-2の試験資材・オフライン検証は受理済み。専用MySQLの初回比較は基準版のC02-bindで失敗。候補は未起動、C全体は未判定。初回失敗の記録と原因分析は受理済み。[T13-C2-01・02の修正と再検証](stage04-t13-mysql-live.md#t13-c2-retry-prep)はChatGPT再レビュー待ち。Dは未着手。T13全体は未判定。開発指示書第10章T13・R08と関連するR04〜R07を適用する。[Aの受理とA-03](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの固定ケースと環境候補](stage04-t13-mysql.md) ／ [段階04試験計画](stage04-test-plan.md) ／ [既存4DBの設計](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
 
 ## 対象と証跡
 

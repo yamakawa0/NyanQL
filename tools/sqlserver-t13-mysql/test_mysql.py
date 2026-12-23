@@ -1,9 +1,11 @@
 """固定ケースと判定器の異常対照。試験用の合成値だけを使用する。"""
 import collections
+import dataclasses
 import contextlib
 import copy
 import io
 import json
+import sqlite3
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -46,6 +48,68 @@ class MySQL(unittest.TestCase):
                     self.assertFalse(section[i+1].error)
         for value, n in (([{"k":1}], 9), ([{"id":1}], 10), ([{"id":1}, {"id":2}], 19)):
             self.assertEqual(len(a.encoded(value).encode()), n)
+
+    def test_generation_order_and_isolation(self):
+        def snapshot(source):
+            return [(name, [[dataclasses.asdict(c) for c in section] for section in batch])
+                    for name, batch in source]
+        sequential = snapshot(groups())
+        for _ in range(2):
+            self.assertEqual(snapshot(groups()), sequential)
+            self.assertEqual(snapshot(list(groups())), sequential)
+        gen = groups()
+        name, first = next(gen)
+        before = snapshot([(name, first)])
+        remaining = dict(gen)
+        self.assertEqual(snapshot([(name, first)]), before)
+        for left, right in zip(first[0], remaining["read-direct"][0], strict=True):
+            self.assertIsNot(left.args, right.args)
+            if "ids" in left.args:
+                self.assertIsNot(left.args["ids"], right.args["ids"])
+            expected = copy.deepcopy(right.args)
+            left.args["text"] = "合成変更"
+            self.assertEqual(right.args, expected)
+
+    def test_fixed_bind(self):
+        text = "O'Brien・日本語 SELECT '猫' \"二重引用\""
+        template = "SELECT CAST(/*text*/'x' AS CHAR) AS `first_value`, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*text*/'x' AS CHAR) AS repeated"
+        bound = "SELECT CAST(? AS CHAR) AS `first_value`, CAST(? AS SIGNED) AS n, CAST(? AS CHAR) AS repeated"
+        self.assertEqual(queries()["bind"], template)
+        self.assertEqual(queries()["scalar"].count(" AS value_text"), 1)
+        for route, size, number_type in (("child", 236, "int64"), ("direct", 237, "float64")):
+            case = step("read-"+route, "C02-bind")
+            self.assertEqual(case.args, {"text":text, "n":37})
+            request = a.b.request("tools/call", 5, name="entry", arguments=dict(op="bind", route=route, input=case.args))
+            self.assertEqual(len(json.dumps(request).encode())+1, size)
+            expected = dict(Method="Query", SQL=bound, Args=[text, 37, text], Types=["string", number_type, "string"])
+            self.assertEqual(expected_trace(case, queries())["Calls"], [expected])
+            row = dict(first_value=text, n=37, repeated=text)
+            def response(row):
+                return success(dict(success=True, status=200, result=[row]) if route=="child" else [row])
+            a.verdict(case, response(row), [], WORK)
+            for bad in (text.split(' "')[0], text+' "二重引用"', '別の値'):
+                changed = dataclasses.replace(case, args=dict(text=bad, n=37))
+                self.assertEqual(expected_trace(changed, queries())["Calls"], [expected])
+                for key in ("first_value", "repeated"):
+                    with self.subTest(route=route,key=key,bad=bad), self.assertRaises(a.a.Failure):
+                        a.verdict(changed, response(dict(row, **{key:bad})), [], WORK)
+            quoted = step("read-"+route, "C02-quoted")
+            statement = "SELECT CAST(? AS SIGNED) AS `a``/*skip*/1`, 'it''s /*no*/1' AS quoted /* ordinary comment */ -- /*unused*/1"
+            self.assertEqual(expected_trace(quoted,queries())["Calls"][0]["SQL"], statement)
+            self.assertEqual(queries()["quoted"], statement.replace("?", "/*n*/0", 1))
+
+    def test_sqlite_accepts_both_alias_spellings(self):
+        case = step("read-child", "C02-bind")
+        expected = expected_trace(case, queries())["Calls"][0]
+        old = expected["SQL"].replace("`first_value`", "first_value")
+        self.assertNotEqual(old, expected["SQL"])
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            for statement in (old, expected["SQL"]):
+                result = db.execute(statement, expected["Args"])
+                self.assertEqual([c[0] for c in result.description], ["first_value", "n", "repeated"])
+                self.assertEqual(result.fetchall(), [tuple(expected["Args"])])
+        with self.assertRaises(a.a.Failure):
+            a.same(dict(expected, SQL=old), expected, "計測SQL全文")
 
     def test_calls_and_resources(self):
         c = step("multi-commit", "C06-multi-commit")

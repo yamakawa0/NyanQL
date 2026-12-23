@@ -12,9 +12,9 @@ import re
 import secrets
 import selectors
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 from common import HERE, C1, SQL_MODE, a, accepted, c1, env, groups, need, public, reason, spawn, Stop
@@ -23,6 +23,9 @@ from instance import Instance, memory_available, resources, toolset
 
 closing, safe_snapshot = accepted.closing, accepted.safe_snapshot
 call, difference, VERSIONS = accepted.call, accepted.difference, accepted.VERSIONS
+FIRST_MATERIALS = "19ab056ada98bc849ffdcfbeb6eb191f029118dc"
+FIRST_DIRECTORY = "t13-c-live-8qtirpb1"
+FIRST_SHA256 = "555dd87453002b35d7ad28927f44bd1deb582f7463ab162ca63961e1e735dec8"
 START = "399aae968ec4fc94cd8a6c2bec061ad209687f1c"
 
 
@@ -57,6 +60,23 @@ class ProductSession(a.Session):
             offset += n
             if step is not None:
                 step.update(sent_bytes=offset, send_state="送信済み" if offset == len(frame) else "部分送信")
+
+
+def response_diagnosis(reply):
+    flag = reply.get("isError")
+    if type(flag) is bool:
+        kind = "true" if flag else "false"
+    else:
+        kind = "欠落" if "isError" not in reply else "型不一致"
+    body = reply.get("structuredContent")
+    if "structuredContent" not in reply:
+        shape = "欠落"
+    elif body is None:
+        shape = "null"
+    else:
+        shape = "オブジェクト" if isinstance(body, dict) else "型不一致"
+    return dict(is_error=kind, fixed_mcp_error=flag is True and reply == a.t12.t11.t05.ERROR,
+                structured_content=shape, sql_error_number="未確認", sql_error_cause="未確認")
 
 
 def drive(io, session, section, version, target, observer, current_pid, check_budget):
@@ -109,6 +129,7 @@ def drive(io, session, section, version, target, observer, current_pid, check_bu
         except a.a.Failure:
             step["mismatch"] = difference({"value":case.want}, reply.get("structuredContent"))
             step["error_flag"] = reply.get("isError") is True
+            step["response_diagnosis"] = response_diagnosis(reply)
             step["update_events"] = sum(e.get("msg")=="sql_mutation_completed" for e in events)
             step["progress_match"] = [e.get("message") for e in events if e.get("msg")=="script_console"] == case.markers
             raise
@@ -222,29 +243,34 @@ def compare(cluster, helper, binaries, report):
         report.setdefault("totals",{})[version] = counts
 
 
-def materials():
+def historical_manifest(commit, path, digest, count):
+    manifest = c1.git("show", f"{commit}:{path}")
+    need(hashlib.sha256(manifest).hexdigest() == digest, "受理時の一覧SHA-256")
+    entries = manifest.decode().splitlines()
+    need(len(entries) == count, "受理時の資材件数")
+    for line in entries:
+        expected, name = line.split("  ", 1)
+        data = c1.git("show", f"{commit}:{name}")
+        need(hashlib.sha256(data).hexdigest() == expected, "受理時の固定資材")
+
+
+def materials(commit="HEAD"):
     root = c1.ROOT
-    old = c1.git("ls-tree", "-r", "--name-only", START, "tools").decode().splitlines()
-    counts = []
-    for name in (n for n in old if n.endswith("/assets.sha256")):
-        rev = c1.git("log", "-1", "--format=%H", START, "--", name).decode().strip()
-        manifest = (root/name).read_bytes()
-        need(manifest == c1.git("show", rev+":"+name), "受理済み一覧")
-        entries = manifest.decode().splitlines()
-        for line in entries:
-            expected, path = line.split("  ", 1)
-            if name == "tools/sqlserver-t03/assets.sha256":
-                path = "tools/"+path
-            data = c1.git("show", rev+":"+path) if path == "main_test.go" else (root/path).read_bytes()
-            need(hashlib.sha256(data).hexdigest() == expected, "受理時の固定資材")
-        counts.append(len(entries))
-    need(len(counts) == 18 and sum(counts) == 275, "既存一覧・件数")
+    c1_list = (C1/"assets.sha256").relative_to(root)
     manifest = HERE/"assets.sha256"
+    c2_list = manifest.relative_to(root)
+    historical_manifest(START, c1_list, "19c22504d5e99b276ee911e8a8b7eb09f0bc9d6659d7df65c8412cca79f3dd3f", 8)
+    historical_manifest(FIRST_MATERIALS, c2_list, "99d447ecc07b17878d9d9a2b3093a8139862a02235a96fb73261ca0cad7ef5b2", 10)
+    # 先行17一覧は各受理時のGitオブジェクトと現行の共通資材を検査する。
+    old_lists, old_entries, current_c1 = c1.verify_materials()
+    need((old_lists, old_entries) == (17, 267), "既存一覧・件数")
+    need(manifest.read_bytes() == c1.git("show", f"{commit}:{c2_list}"), "現行C-2の受理一覧")
     paths = [root/"main_test.go", C1/"assets.sha256", *[p for p in HERE.rglob("*")
              if p.is_file() and p != manifest and "__pycache__" not in p.parts]]
     a.same(sorted(manifest.read_text().splitlines()),
            sorted(a.a.digest(p)+"  "+str(p.relative_to(root)) for p in paths), "C-2資材")
-    return dict(existing_lists=18, existing_entries=275, entries=len(paths), sha256=a.a.digest(manifest))
+    return dict(existing_lists=old_lists+1, existing_entries=old_entries+8, first_c2_entries=10,
+                current_c1_entries=current_c1, entries=len(paths), sha256=a.a.digest(manifest))
 
 
 def build(opts, instance):
@@ -285,10 +311,8 @@ def cleanup_ok(report):
 
 
 def perform(opts, report, store):
-    need(re.fullmatch(r"[0-9a-f]{40}", opts.reviewed_commit), "受理コミット完全値")
-    reviewed_preflight(opts.reviewed_commit)
     report.update(commit=opts.reviewed_commit, baseline_commit=a.BASE, product_commit=a.PRODUCT,
-                  assets=materials(), go="1.27.4", driver="v1.8.1")
+                  go="1.27.4", driver="v1.8.1")
     candidate, report["binaries"] = accepted.product_hashes(opts.baseline, store)
     tools = toolset()
     report.update(mysql_version="8.3.0", mysql_tool_hashes={name:a.a.digest(path) for name,path in tools.items()})
@@ -305,6 +329,7 @@ def perform(opts, report, store):
 
 
 def reviewed_preflight(commit):
+    need(re.fullmatch(r"[0-9a-f]{40}", commit), "受理コミット完全値")
     accepted.cli_preflight(commit)
     need(c1.git("rev-parse","--abbrev-ref","@{upstream}").strip() == b"origin/feature/sqlserver",
          "対象追跡先")
@@ -318,16 +343,49 @@ def main():
     opts = parser.parse_args()
     os.umask(0o077)
     store = Path(pwd.getpwuid(os.getuid()).pw_dir)/"NyanQL-stage04-efb9386"
-    need(store.is_dir() and store == store.resolve() and store.stat().st_uid == os.getuid(), "保管先の所有")
-    fd = os.open(store, os.O_RDONLY)
+    return second_run(opts, store)
+
+
+def verify_history(store_fd):
+    names = [name for name in os.listdir(store_fd) if name.startswith("t13-c-live-")]
+    need(names == [FIRST_DIRECTORY], "初回ディレクトリ以外の履歴又は初回欠落")
+    first_fd = os.open(FIRST_DIRECTORY, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=store_fd)
+    try:
+        need(os.fstat(first_fd).st_uid == os.getuid(), "初回保存先の所有")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open("result.json", flags, dir_fd=first_fd), "rb") as original:
+            info = os.fstat(original.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+                 "初回原本の所有・実体")
+            need(hashlib.file_digest(original, "sha256").hexdigest() == FIRST_SHA256, "初回原本SHA-256")
+    finally:
+        os.close(first_fd)
+
+
+def second_run(opts, store):
+    need(store == store.resolve(strict=True), "保管先の実体")
+    fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        need(not any(store.glob("t13-c-live-*")), "実施履歴あり・自動再試行禁止")
+        owner = os.fstat(fd)
+        need(owner.st_uid == os.getuid() and os.path.samestat(owner, store.lstat()), "保管先の所有")
+        verify_history(fd)
         reviewed_preflight(opts.reviewed_commit)
-        dest = Path(tempfile.mkdtemp(dir=store, prefix="t13-c-live-"))/"result.json"
-        report = dict(mode="live", started=a.a.now(), phase="事前確認", cluster={}, groups=[],
+        checked = materials(opts.reviewed_commit)
+        # 資材の照合中に履歴・保管先が変わった場合も、新しい保存先を確保しない。
+        need(store == store.resolve(strict=True) and os.path.samestat(owner, store.lstat()), "保管先の置換")
+        verify_history(fd)
+        name = "t13-c-live-" + secrets.token_hex(8)
+        os.mkdir(name, 0o700, dir_fd=fd)
+        dest = store/name/"result.json"
+        report = dict(mode="live", started=a.a.now(), phase="事前確認", cluster={}, groups=[], assets=checked,
                       cleanup="未確認", privacy="未確認", status="failed")
-        with dest.open("x") as out:
+        run_fd = os.open(name, os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+        try:
+            out_fd = os.open("result.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=run_fd)
+        finally:
+            os.close(run_fd)
+        with os.fdopen(out_fd, "w") as out:
             try:
                 perform(opts, report, store)
                 need(cleanup_ok(report), "後始末未確認")

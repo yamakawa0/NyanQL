@@ -1,6 +1,6 @@
 {
   "engine": "SELECT DATABASE() AS db, VERSION() AS engine, CONNECTION_ID() AS session_id",
-  "bind": "SELECT CAST(/*text*/'x' AS CHAR) AS first_value, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*text*/'x' AS CHAR) AS repeated",
+  "bind": "SELECT CAST(/*text*/'x' AS CHAR) AS `first_value`, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*text*/'x' AS CHAR) AS repeated",
   "nullable": "SELECT CAST(/*item*/'x' AS CHAR) AS item",
   "scalar": "SELECT /*text*/'x' AS value_text, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*flag*/false AS SIGNED) AS flag_value",
   "quoted": "SELECT CAST(/*n*/0 AS SIGNED) AS `a``/*skip*/1`, 'it''s /*no*/1' AS quoted /* ordinary comment */ -- /*unused*/1",
