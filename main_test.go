@@ -49,6 +49,7 @@ import (
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
+	mysqltest "github.com/go-sql-driver/mysql"
 	"github.com/gorilla/websocket"
 	"github.com/lib/pq"
 	"github.com/mattn/go-sqlite3"
@@ -25968,3 +25969,354 @@ func TestT13PostgresHTTP(t *testing.T) {
 }
 
 // T13-Bオフライン計測の末尾。
+
+// T13-Cオフライン計測。両製品のテストバイナリだけに追加する。
+type t13MyTrace struct {
+	Calls       []t13PGCall
+	SourceTypes []string
+	Events      []string
+	InUse       int
+}
+
+type t13MyProbe struct {
+	path  string
+	trace t13MyTrace
+}
+
+func (p *t13MyProbe) reset() {
+	p.trace = t13MyTrace{Calls: []t13PGCall{}, Events: []string{}, SourceTypes: []string{}}
+}
+func (p *t13MyProbe) event(name string)     { p.trace.Events = append(p.trace.Events, name) }
+func (p *t13MyProbe) Driver() driver.Driver { return &sqlite3.SQLiteDriver{} }
+func (p *t13MyProbe) Connect(ctx context.Context) (driver.Conn, error) {
+	raw, err := p.Driver().Open(p.path)
+	if err != nil {
+		return nil, err
+	}
+	return &t13MyConn{SQLiteConn: raw.(*sqlite3.SQLiteConn), probe: p}, nil
+}
+
+type t13MyConn struct {
+	*sqlite3.SQLiteConn
+	probe  *t13MyProbe
+	active bool
+}
+
+type t13MyTx struct {
+	driver.Tx
+	conn *t13MyConn
+}
+
+func (c *t13MyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.active {
+		return nil, errors.New("計測接続でTxが重複")
+	}
+	tx, err := c.SQLiteConn.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.active = true
+	c.probe.event("Begin")
+	return &t13MyTx{tx, c}, nil
+}
+
+func (tx *t13MyTx) Commit() error {
+	err := tx.Tx.Commit()
+	tx.conn.active = false
+	tx.conn.probe.event("Commit")
+	return err
+}
+func (tx *t13MyTx) Rollback() error {
+	err := tx.Tx.Rollback()
+	tx.conn.active = false
+	tx.conn.probe.event("Rollback")
+	return err
+}
+
+func (c *t13MyConn) record(method, query string, args []driver.NamedValue) {
+	call := t13PGCall{method, query, []any{}, []string{}}
+	for _, a := range args {
+		call.Args = append(call.Args, a.Value)
+		call.Types = append(call.Types, fmt.Sprintf("%T", a.Value))
+	}
+	c.probe.trace.Calls = append(c.probe.trace.Calls, call)
+	if c.active {
+		c.probe.event(method)
+	} else {
+		c.probe.event(method + "(Tx外)")
+	}
+}
+
+type t13MyRows struct {
+	driver.Rows
+	typed  bool
+	sqlite bool
+	probe  *t13MyProbe
+}
+
+func (r *t13MyRows) Close() error { r.probe.event("Rows.Close"); return r.Rows.Close() }
+func (r *t13MyRows) Next(values []driver.Value) error {
+	if err := r.Rows.Next(values); err != nil {
+		return err
+	}
+	// 固定ドライバでは文字列列もバイト列で渡る。SQLiteのTEXTをその境界に揃える。
+	for i, v := range values {
+		if r.typed {
+			r.probe.trace.SourceTypes = append(r.probe.trace.SourceTypes, fmt.Sprintf("%T", v))
+		}
+		if s, ok := v.(string); ok && r.sqlite {
+			values[i] = []byte(s)
+		}
+	}
+	return nil
+}
+
+const t13MyTypeColumns = "txt,empty_text,missing,n,whole,amount,fraction,bit_col,flag,day,clock,stamp,zoned,fixed_text,raw_fixed,raw_var,raw_blob,empty_blob,json_text,json_blob,doc"
+
+func (c *t13MyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.record("Query", query, args)
+	var rows driver.Rows
+	typed, delegated := false, false
+	switch query {
+	case "SELECT DATABASE() AS db, VERSION() AS engine, CONNECTION_ID() AS session_id":
+		rows = &t13PGRow{[]string{"db", "engine", "session_id"}, []driver.Value{[]byte("c_fixture"), []byte("8.3.0-offline"), int64(41)}}
+	case "SELECT " + t13MyTypeColumns + " FROM typed":
+		typed = true
+		rows = &t13PGRow{strings.Split(t13MyTypeColumns, ","), []driver.Value{
+			[]byte("猫🌸"), []byte{}, nil, int64(-2), int64(9007199254740991), []byte("1234567890123456.2500"),
+			float64(1.25), []byte{1}, int64(1), []byte("2026-01-02"), []byte("03:04:05"),
+			[]byte("2026-01-02 03:04:05"), []byte("2026-01-02 03:04:05"), []byte("A"),
+			[]byte{'A', 0}, []byte{0}, []byte("ab"), []byte{}, []byte(`{"k":1}`), []byte(`{"k":1}`), []byte("[1]")}}
+	default:
+		delegated = true
+		if query == "SELECT LPAD(CAST(? AS CHAR),3,'0') AS formatted" {
+			query = "SELECT printf('%03d',?) AS formatted"
+		}
+		var err error
+		rows, err = c.SQLiteConn.QueryContext(ctx, query, args)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &t13MyRows{Rows: rows, probe: c.probe, typed: typed, sqlite: delegated}, nil
+}
+
+type t13MyResult struct {
+	driver.Result
+	probe *t13MyProbe
+}
+
+func (r *t13MyResult) RowsAffected() (int64, error) {
+	n, err := r.Result.RowsAffected()
+	r.probe.event(fmt.Sprintf("RowsAffected(%d)", n))
+	return n, err
+}
+
+func (c *t13MyConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.record("Exec", query, args)
+	if query == "UPDATE items SET label=? WHERE id=?" {
+		// clientFoundRows=false は実際に変化した行を数える。SQLiteへの委譲時だけ同値を除外する。
+		query += " AND label<>?"
+		args = append(append([]driver.NamedValue(nil), args...), driver.NamedValue{Ordinal: 3, Value: args[0].Value})
+	}
+	result, err := c.SQLiteConn.ExecContext(ctx, query, args)
+	var se sqlite3.Error
+	if errors.As(err, &se) && se.ExtendedCode == sqlite3.ErrConstraintPrimaryKey {
+		return nil, &mysqltest.MySQLError{Number: 1062, SQLState: [5]byte{'2', '3', '0', '0', '0'}, Message: "Duplicate entry '1' for key 'items.PRIMARY'"}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t13MyResult{result, c.probe}, nil
+}
+
+type t13MyOutput struct {
+	writer   io.Writer
+	probe    *t13MyProbe
+	expected []t13MyTrace
+	actual   []t13MyTrace
+}
+
+func (w *t13MyOutput) Write(frame []byte) (int, error) {
+	var header struct{ ID int }
+	if err := json.Unmarshal(frame, &header); err != nil {
+		return 0, err
+	}
+	if header.ID >= 3 {
+		index := len(w.actual)
+		if header.ID != 3+index || index >= len(w.expected) {
+			return 0, errors.New("計測要求順")
+		}
+		w.probe.trace.InUse = db.Stats().InUse
+		measured, err := json.Marshal(w.probe.trace)
+		expected, err2 := json.Marshal(w.expected[index])
+		if err != nil || err2 != nil || !bytes.Equal(measured, expected) {
+			// 差異は固定ケースの位置だけを端末に知らせる。
+			return 0, fmt.Errorf("要求%dのSQL・引数・Tx・解放が固定期待と不一致", header.ID)
+		}
+		w.actual = append(w.actual, w.probe.trace)
+		w.probe.reset()
+	}
+	return w.writer.Write(frame)
+}
+
+// 実際の応答書込み口で、SQL計測に不整合があれば成功フレームを親へ渡さない。
+func TestT13MySQLTraceGate(t *testing.T) {
+	previous := db
+	db = sql.OpenDB(&t13MyProbe{path: ":memory:"})
+	defer func() { db.Close(); db = previous }()
+	expected := func() t13MyTrace {
+		return t13MyTrace{
+			Calls: []t13PGCall{
+				{Method: "Exec", SQL: "UPDATE items SET label=? WHERE id=?", Args: []any{"更新", 10}, Types: []string{"string", "int64"}},
+				{Method: "Query", SQL: "SELECT id FROM items", Args: []any{}, Types: []string{}},
+			},
+			Events: []string{"Begin", "Exec", "RowsAffected(1)", "Query", "Rows.Close", "Commit"},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*t13MyTrace)
+	}{
+		{"正常", nil},
+		{"省略", func(r *t13MyTrace) { r.Calls = r.Calls[1:] }},
+		{"重複", func(r *t13MyTrace) { r.Calls = append(r.Calls, r.Calls[0]) }},
+		{"順序", func(r *t13MyTrace) { r.Calls[0], r.Calls[1] = r.Calls[1], r.Calls[0] }},
+		{"引数型", func(r *t13MyTrace) { r.Calls[0].Types[1] = "string" }},
+		{"引数値", func(r *t13MyTrace) { r.Calls[0].Args[1] = 11 }},
+		{"件数", func(r *t13MyTrace) { r.Events[2] = "RowsAffected(0)" }},
+		{"未解放", func(r *t13MyTrace) { r.Events = append(r.Events[:4], "Commit") }},
+		{"Tx外", func(r *t13MyTrace) { r.Events[1] = "Exec(Tx外)" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			measured := expected()
+			if tc.change != nil {
+				tc.change(&measured)
+			}
+			var parent bytes.Buffer
+			output := &t13MyOutput{writer: &parent, probe: &t13MyProbe{trace: measured}, expected: []t13MyTrace{expected()}}
+			frame := []byte(`{"id":3,"result":{}}`)
+			n, err := output.Write(frame)
+			if tc.change == nil {
+				if err != nil || n != len(frame) || !bytes.Equal(parent.Bytes(), frame) || len(output.actual) != 1 {
+					t.Fatal("正常応答が届かない")
+				}
+			} else if err == nil || n != 0 || parent.Len() != 0 || len(output.actual) != 0 {
+				t.Fatal("不整合な応答が通過")
+			}
+		})
+	}
+}
+
+func TestT13MySQLPeer(t *testing.T) {
+	if os.Getenv("T13_MYSQL_PEER") != "offline" {
+		t.Skip("C-1親実行器で使用")
+	}
+	dir, err := filepath.Abs("..")
+	if err != nil || !strings.HasPrefix(filepath.Base(dir), "t13-mysql-") {
+		t.Fatal("模擬領域")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || json.Unmarshal(data, &config) != nil || config.DatabaseType != "mysql" || config.DBHost != "127.0.0.1" || config.DBPort != "55432" || config.DBName != "c_fixture" || config.DBUsername != "c_product" || config.DBPassword != "" {
+		t.Fatal("旧設定")
+	}
+	if err := setupLogger(dir); err != nil {
+		t.Fatal(err)
+	}
+	probe := &t13MyProbe{path: t13SQLiteURI(filepath.Join(dir, "fixture.db"), "rw")}
+	probe.reset()
+	db = sql.OpenDB(probe)
+	db.SetMaxOpenConns(config.MaxOpenConnections)
+	db.SetMaxIdleConns(config.MaxIdleConnections)
+	dbType = config.DatabaseType
+	loaded, err := loadAPIConfigFile(filepath.Join(dir, "api.json"))
+	if err != nil {
+		t.Fatal("API定義")
+	}
+	setAPISnapshot(loaded.Snapshot)
+	name, api, err := selectMCPStdioServer(loaded.Snapshot, "t13")
+	if err != nil {
+		t.Fatal("stdio定義")
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "expected.json"))
+	output := &t13MyOutput{writer: os.Stdout, probe: probe}
+	if err != nil || json.Unmarshal(data, &output.expected) != nil {
+		t.Fatal("固定計画")
+	}
+	serviceLog(slog.LevelInfo, "starting", "binary_version", buildVersion, "go_version", runtime.Version())
+	if err = serveMCPStdio(os.Stdin, output, loaded.Snapshot, name, api); err != nil || len(output.actual) != len(output.expected) {
+		t.Fatal("stdio比較未完了")
+	}
+	if db.Stats().InUse != 0 || db.Close() != nil {
+		t.Fatal("接続返却")
+	}
+	trace, err := json.Marshal(output.actual)
+	if err != nil || os.WriteFile(filepath.Join(dir, "trace.json"), trace, 0600) != nil {
+		t.Fatal("計測記録")
+	}
+	serviceLog(slog.LevelInfo, "mcp_stdio_stopped")
+	os.Exit(0)
+}
+
+// 合成宛先だけを使う専用子で、製品connectDBのDialをOSより手前で停止する。
+func TestT13MySQLConfig(t *testing.T) {
+	if os.Getenv("T13_MYSQL_DIAL") != "probe" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestT13MySQLConfig$")
+		cmd.Env = []string{"T13_MYSQL_DIAL=probe", "HOME=" + t.TempDir(), "GORACE=atexit_sleep_ms=0"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		return
+	}
+	cfg := mysqltest.NewConfig()
+	if cfg.ParseTime || cfg.ClientFoundRows || cfg.InterpolateParams || cfg.Collation != "" || cfg.Loc != time.UTC || !cfg.AllowNativePasswords || cfg.MultiStatements {
+		t.Fatal("ドライバ既定値")
+	}
+	var product Config
+	if err := json.Unmarshal([]byte(`{"DBType":"mysql","DBHost":"127.0.0.1","DBPort":"55432","DBUser":"c_product","DBName":"c_fixture","DBPassword":""}`), &product); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	stop := errors.New("模擬Dialの終端")
+	mysqltest.RegisterDialContext("tcp", func(_ context.Context, addr string) (net.Conn, error) {
+		attempts++
+		if addr != "127.0.0.1:55432" {
+			t.Error("宛先不一致")
+		}
+		return nil, stop
+	})
+	defer mysqltest.DeregisterDialContext("tcp")
+	pool, err := connectDB(product)
+	if pool != nil || !errors.Is(err, stop) || attempts != 1 {
+		t.Fatal("旧設定のTCP選択")
+	}
+}
+
+func TestT13MySQLHTTP(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "find.sql")
+	writeTestFile(t, file, "SELECT /*n*/0 AS n")
+	resetJavascriptInclude(t)
+	defs := map[string]APIConfig{"find": {SQL: []string{file}}}
+	setTestSQLFiles(t, defs)
+	probe := &t13MyProbe{path: ":memory:"}
+	probe.reset()
+	pool := sql.OpenDB(probe)
+	defer pool.Close()
+	old, kind := db, dbType
+	db, dbType = pool, "mysql"
+	defer func() { db, dbType = old, kind }()
+	rec := httptest.NewRecorder()
+	handleRequest(rec, httptest.NewRequest(http.MethodGet, "/find?n=37", nil))
+	expected := decodeTestJSONObject(t, []byte(`{"success":true,"status":200,"result":[{"n":"37"}]}`))
+	got := decodeTestJSONObject(t, rec.Body.Bytes())
+	schema, err := generateSQLOutputSchema(defs["find"].SQL)
+	if rec.Code != 200 || !reflect.DeepEqual(got, expected) || err != nil || validateJSONSchemaValue(schema, got) != nil || pool.Stats().InUse != 0 {
+		t.Fatal("HTTP公開結果・スキーマ・接続返却", got)
+	}
+	if len(probe.trace.Calls) != 1 || probe.trace.Calls[0].SQL != "SELECT ? AS n" || probe.trace.Calls[0].Method != "Query" || !reflect.DeepEqual(probe.trace.Calls[0].Args, []any{"37"}) {
+		t.Fatal("HTTPのSQL・引数", probe.trace)
+	}
+}
+
+// T13-Cオフライン計測の末尾。

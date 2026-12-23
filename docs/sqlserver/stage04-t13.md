@@ -1,6 +1,6 @@
 # 段階04 T13　既存DBの回帰試験
 
-**T13-Aは指定Mac環境・検証範囲で総合合格。** T13-A-01・02をChatGPTが受理した。A-03のWindows向け観測器修正とB-1のPostgreSQL試験準備・オフライン検証もChatGPT受理済み。専用一時クラスタの構築・実比較・後始末はユーザー承認済み。B-2の3指摘と試験準備は再レビュー受理済み。[専用PostgreSQL 14.12での初回比較](stage04-t13-postgres.md#t13-b2-live-1)は成功し、単体試験及び実DB試験のChatGPT総合レビュー待ち。B全体は未判定、C・Dは未実施。[Aの受理とA-03](#t13-a-accepted) ／ [B-1の環境選定と計測](stage04-t13-postgres.md)。開発指示書第10章T13・R08、関連するR04〜R07と[段階04の合格条件](stage04-test-plan.md)を適用した。[段階03の既存4DBの設計と試験](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
+**T13-A・Bは指定Mac環境・検証範囲で総合合格。** A-03のWindows向け観測器修正、B-1・B-2の試験準備と専用PostgreSQLでの正式比較をChatGPTが受理した。C-1は試験準備・単体試験・オフライン検証完了、ChatGPTレビュー待ち。実MySQLは未承認・未実施・未判定、Dは未着手。T13全体は未判定。開発指示書第10章T13・R08と関連するR04〜R07を適用する。[Aの受理とA-03](#t13-a-accepted) ／ [Bの合格](stage04-t13-postgres.md#t13-b-approved) ／ [Cの固定ケースと環境候補](stage04-t13-mysql.md) ／ [段階04試験計画](stage04-test-plan.md) ／ [既存4DBの設計](stage03-design.md) ／ [作成者の配列に関する回答](clarifications-2026-12-03.md)
 
 ## 対象と証跡
 
@@ -209,4 +209,4 @@ Go 1.27.4の `net/url.URL.String` にドライブ文字で始まるPathをその
 
 Windowsでは通常名と日本語・空白・#・%の実ファイル試験を残し、禁止文字「?」を含むファイル名だけを対象外とした。Mac上のURI構造の合格と、未実施のWindows実機でのファイル操作は別の証跡である。A-03の修正はChatGPTが受理した。Windows実機確認はT14へ引き継ぐ。現在のA資材11件の一覧SHA-256は `2bdae459cf3fad0aa6573a3efef5b8ff5dd298ddf6a6d841f1d762d5c350f7a5`。受理済み11件は `1803966` のGitオブジェクトで照合できる。[現在の資材一覧](../../tools/sqlserver-t13/assets.sha256)
 
-ChatGPTはT13-B-1・B-2の試験準備、単体試験、オフライン検証を受理した。実PostgreSQL比較では各版の正常61件（回復9件を含む）・期待拒否9件と、各要求直後の全行が一致した。Bは総合レビュー待ち。C・Dの比較とT13全体の判定は残る。T02-B保留、T12の隔離実証は未実施、段階04全体は未判定、段階05は未着手。[PostgreSQLのケース別結果と実施条件](stage04-t13-postgres.md)
+PostgreSQLは各版の正常61応答（回復9件を含む）、期待拒否9応答、各要求直後の確定行が固定期待値と一致し、総合レビューで指定範囲合格。MySQLは各版76要求のオフライン計測を完了した。C-1はChatGPTレビュー待ち、実MySQL環境の使用は別途承認を要する。T02-B、T12の隔離実証・固定候補HTTP・実同時要求、製品Goソースの1ファイル化は保留。T13-D、段階05は未着手。[Bの総合レビュー](stage04-t13-postgres.md#t13-b-approved) ／ [C-1の実測](stage04-t13-mysql.md)

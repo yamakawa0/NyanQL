@@ -1,0 +1,11 @@
+{
+  "engine": "SELECT DATABASE() AS db, VERSION() AS engine, CONNECTION_ID() AS session_id",
+  "bind": "SELECT CAST(/*text*/'x' AS CHAR) AS first_value, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*text*/'x' AS CHAR) AS repeated",
+  "nullable": "SELECT CAST(/*item*/'x' AS CHAR) AS item",
+  "scalar": "SELECT /*text*/'x' AS value_text, CAST(/*n*/0 AS SIGNED) AS n, CAST(/*flag*/false AS SIGNED) AS flag_value",
+  "quoted": "SELECT CAST(/*n*/0 AS SIGNED) AS `a``/*skip*/1`, 'it''s /*no*/1' AS quoted /* ordinary comment */ -- /*unused*/1",
+  "native": "SELECT LPAD(CAST(/*n*/0 AS CHAR),3,'0') AS formatted",
+  "aggregate": "SELECT COUNT(*) AS total,CAST(SUM(id) AS SIGNED) AS sum_id FROM items",
+  "types": "SELECT txt,empty_text,missing,n,whole,amount,fraction,bit_col,flag,day,clock,stamp,zoned,fixed_text,raw_fixed,raw_var,raw_blob,empty_blob,json_text,json_blob,doc FROM typed",
+  "short_row": "SELECT 1 AS k"
+}
