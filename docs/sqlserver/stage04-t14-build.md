@@ -1,6 +1,6 @@
 # 段階04 T14-B・C　Windows／WSL2実行先と試験専用ビルドの準備
 
-**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2の指摘2件、試験資材・オフライン検証もChatGPT再レビュー受理。初回の試験用pushは実行前に停止した。** Windows x64とLinux x64の候補はまだ作成していない。実ビルド・実行試験・実DB比較の判定は各OSで後日行う。[Macの合格条件・3 OSの代表試験](stage04-t14.md)
+**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2の指摘2件、試験資材・オフライン検証もChatGPT再レビュー受理。** 公開範囲の再承認後、初回runでWindows x64・Linux x64の両候補を生成し、取得・照合・保全した。ビルド結果はChatGPTレビュー待ち。実機の起動・実DB比較は未実施。[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) ／ [Macの合格条件・3 OSの代表試験](stage04-t14.md)
 
 初回準備開始時の `yamakawa0/NyanQL` のHEAD、追跡先 `origin/feature/sqlserver`、Git送信用SSHで取得したリモート先端はすべて `667e1cb63c3d17aebd0074b691671328d276d805`。作業ツリーはクリーン。デフォルトブランチはmain。開発指示書v1.0第9〜11章、[開発フロー](README.md)、[agent.md](../../agent.md)、[試験計画](stage04-test-plan.md)、[build.sh](../../build.sh)、[release.yml](../../.github/workflows/release.yml)、[T01の配布記録](stage04-t01.md)を基準にした。
 
@@ -39,7 +39,7 @@ Linuxも外部ビルドを優先する。WSL2で得る合否の適用範囲は�
 | 利用可能な非公開のビルド機・CI | 既設のネイティブx64機、利用権、OS・ツール・保管枠を確認。非公開GitHub-hosted枠は契約・使用量に依存し、超過は課金または停止。既設専用機なら容量・維持作業が必要。具体的な枠は未確認 | アクセス制御した利用者だけにZIPと証跡を渡せる。公開Artifactを許容しない場合の第一代案。ビルド元・検査・ハッシュは同条件。テンプレートのリポジトリ条件は承認した送信先に合わせて再レビュー |
 | 同ノートのWindows／WSL2へローカル開発環境を追加 | Go 1.27.4、各ABI用GCC/G++・リンカ・依存キャッシュが必要。導入・検証・削除の作業量とディスク使用が最大。空き・利用条件・権限を確認 | ローカル限定で受渡し可能。PATH、WSLパッケージ、ストレージ等に影響。追加導入や費用が必要なら、対象と見積りを提示して別途判断する |
 
-2026-12-28 JSTにGitHubの公開情報を確認した。公開APIでprivate=false、fork=true、parent=NyanQL/NyanQL、default_branch=main。Actions権限APIの匿名読取りはHTTP 401。**このforkのActions有効状態、許可Action、ジョブを起動できる利用者、管理権限、Artifact上限・現在使用量・予算は未確認。** Git送信の権限とActionsの管理権限は個別に確認する。forkは既定でワークフロー無効。公開forkから親へのPRでは通常のsecretの非引継ぎ・読取トークン・必要に応じた実行承認がある。本案はfork自身への限定push。利用時に所有者がSettings → ActionsとBillingを確認し、変更が要る場合は別工程とする。[対象リポジトリ](https://github.com/yamakawa0/NyanQL) ／ [forkのイベント](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) ／ [リポジトリのActions設定](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
+2026-12-28 JSTにGitHubの公開情報を確認した。公開APIでprivate=false、fork=true、parent=NyanQL/NyanQL、default_branch=main。Actions権限APIの匿名読取りはHTTP 401。この方式設計時点では、forkのActions有効状態、許可Action、ジョブを起動できる利用者、管理権限、Artifact上限・使用量・予算は未確認だった。 Git送信の権限とActionsの管理権限は個別に確認する。forkは既定でワークフロー無効。公開forkから親へのPRでは通常のsecretの非引継ぎ・読取トークン・必要に応じた実行承認がある。本案はfork自身への限定push。利用時に所有者がSettings → ActionsとBillingを確認し、変更が要る場合は別工程とする。[対象リポジトリ](https://github.com/yamakawa0/NyanQL) ／ [forkのイベント](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) ／ [リポジトリのActions設定](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
 
 標準ランナーとlarger runnerの料金は別で、後者は公開リポジトリでも課金対象。非公開等で保存枠が適用される場合、Artifactのプラン例はFree 500 MB、Pro 1 GB、Team 2 GBでPackagesと共有し、使用量は時間単位で積算される。2件の実ZIPサイズ・契約・余力は未測定。Artifactの保存は既定90日、公開では1〜90日で組織等の上限に従う。本案は各OSで内側ZIPと照合記録だけを1日保存し、ログの保存期間は別管理。取得にはサインイン・read、手動削除にはwriteが必要。期限切れ・削除後も取得済みの第三者コピーは回収できない。[利用条件](https://docs.github.com/en/actions/concepts/billing-and-usage) ／ [料金と保存枠](https://docs.github.com/en/billing/concepts/product-billing/github-actions) ／ [取得権限](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts) ／ [保存期間](https://docs.github.com/en/organizations/managing-organization-settings/configuring-the-retention-period-for-github-actions-artifacts-and-logs-in-your-organization) ／ [削除](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/remove-workflow-artifacts)
 
@@ -56,7 +56,7 @@ Actions cacheはArtifactと別の枠。既定10 GB/リポジトリ、通常7日�
 | 限定push（第一候補） | レビュー済み資材から作る専用ブランチ `test/sqlserver-t14-efb9386` にだけ、テンプレートを `.github/workflows/sqlserver-t14.yml` として置く。承認後のそのブランチへのpushが起点。イベントはpushの単一branchesだけ。ジョブでも対象リポジトリ・push・完全ref・削除イベント除外を照合。feature/sqlserver、main、別ブランチ、PR、タグは対象外。対象ブランチへの追加pushごとに再起動するので、受渡し完了後はSHA・run ID・ログ・ハッシュを保全し、Artifact削除・専用ブランチ削除を行う。ブランチ削除だけでArtifactは消えない。main変更・マージは不要 |
 | workflow_dispatch | 手動起動には対象ワークフローがデフォルトブランチmainに存在し、実行者にwrite権限が必要。featureや専用ブランチにファイルを置くだけでは条件を満たさない。mainへの追加と後日の削除を伴うため今回は採用しない。別の非公開リポジトリであれば、そのデフォルトブランチとアクセス方針で別設計する |
 
-いずれも今回の起動・設定変更・ブランチ作成は0件。[ブランチ・タグのフィルター](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) ／ [手動実行の前提](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+方式設計時点では起動・設定変更・ブランチ作成は0件。[ブランチ・タグのフィルター](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) ／ [手動実行の前提](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 
 実行資材はpushイベントのSHAをplanとしてcheckout、製品は別のproductに `efb9386a678aeb4180381e5455aa9d9f6e10e0a8` をcheckoutし、両HEADを個別検査する。外部ActionはすべてGitHubのactions提供。公式タグをgit ls-remoteで解決し、その完全SHAのaction.ymlで利用する入力を確認した。参照はテンプレート内でも完全SHAに固定した。[checkout v6.0.2](https://github.com/actions/checkout/blob/de0fac2e4500dabe0009e67214ff5f5447ce83dd/action.yml) ／ [setup-go v6.5.0](https://github.com/actions/setup-go/blob/924ae3a1cded613372ab5595356fb5720e22ba16/action.yml) ／ [upload-artifact v6.0.0](https://github.com/actions/upload-artifact/blob/b7c566a772e6b6bfb58ed0dc250532a479d7789f/action.yml)
 
@@ -156,9 +156,9 @@ ChatGPT側のLinux独立検証ではRuby未導入のためYAML読取りのみPyY
 
 <a id="first-build"></a>
 
-## 初回実ビルドの記録　試験用pushの実行前に停止
+## 初回pushの審査で停止した時点の記録
 
-**Windows・Linuxとも未起動。run 0件、ジョブ0件、Artifact 0件。** 開発開始は `7974e0d70b55ee7a825dac2d9457324c471d0e90`。HEAD・追跡先・リモート先端が一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、組込み版は `sqlserver-test-efb9386`。
+**最初の審査時点ではrun 0件、ジョブ0件、Artifact 0件。** 以降は停止当時の記録。公開範囲の再承認後に初めて成立したpushとその結果は[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md)を参照。 開発開始は `7974e0d70b55ee7a825dac2d9457324c471d0e90`。HEAD・追跡先・リモート先端が一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、組込み版は `sqlserver-test-efb9386`。
 
 ### 7974e0dの再レビュー受理
 
@@ -172,7 +172,7 @@ ChatGPTはT14-BC2-01（P2、Linux展開後の権限）、T14-BC2-02（P3、本�
 
 ### 公開範囲・費用・開始条件
 
-ユーザーは、公開fork `yamakawa0/NyanQL` の標準 `windows-2025` と `ubuntu-24.04` による初回1回の試験と、Artifactを1日保存することを承認した。GitHubにサインインした第三者が未判定の実行ファイルを取得可能になること、固定製品の公開済み既定鍵 `ssl/localhost.key`、証明書、既定認証値を同梱することも明示承認の対象。ユーザー確認時の表示はGitHub Free・Public、Allow all actions and reusable workflows、Artifact/logの既定90日、Workflow permissionsはcontents/packages読取り、請求0 USD、ストレージ0 GB / 0.5 GB。予算・超過制限は未確認。公開リポジトリの標準ランナーは無料。今回はジョブ実行・Artifact保存による追加利用0。課金設定やActionsの有効化設定の変更は行っていない。[GitHubの料金条件](https://docs.github.com/en/actions/concepts/billing-and-usage)
+ユーザーは、公開fork `yamakawa0/NyanQL` の標準 `windows-2025` と `ubuntu-24.04` による初回1回の試験と、Artifactを1日保存することを承認した。GitHubにサインインした第三者が未判定の実行ファイルを取得可能になること、固定製品の公開済み既定鍵 `ssl/localhost.key`、証明書、既定認証値を同梱することも明示承認の対象。ユーザー確認時の表示はGitHub Free・Public、Allow all actions and reusable workflows、Artifact/logの既定90日、Workflow permissionsはcontents/packages読取り、請求0 USD、ストレージ0 GB / 0.5 GB。予算・超過制限は未確認。公開リポジトリの標準ランナーは無料。起動前の停止時点ではジョブ実行・Artifact保存による追加利用0。課金設定やActionsの有効化設定の変更は行っていない。[GitHubの料金条件](https://docs.github.com/en/actions/concepts/billing-and-usage)
 
 GitHub連携は対象リポジトリのpublic、認証済みのread/push権限、Actionsの実行履歴とArtifact一覧の読取りを確認した。既存workflowはrelease.ymlのみactive、Actionsタブに実行一覧があり、起動前のrun・Artifactはともに0件。ghはPATHで未検出。runと両ジョブの監視、ジョブログとArtifact ZIP取得には既存のGitHub連携を選定した。既存Artifactがなく、実ZIPのダウンロード自体は未実測。Macの段階04領域に専用ディレクトリを新設し、事前の空き容量は約11 GiBだった。
 
@@ -188,4 +188,4 @@ GitHub連携は対象リポジトリのpublic、認証済みのread/push権限�
 | OS別の判定 | Windows・Linuxともビルド未実施。ランナー実版、Go・CC/CXX・リンカ、依存取得・リンク、警告／エラーは未観測。PEのDLL、ELFのインタプリタ・NEEDED・GLIBC/GLIBCXX/CXXABI、WSL2のglibc 2.39との適合性は未判定。 |
 | 保存物 | Git管理外の `~/NyanQL-stage04-efb9386/t14-build-4m1AZOul/` にworkflows.json、initial-runs.json、artifacts.json、remote-refs.txt、preflight.jsonとSHA256SUMSを保存。SHA256SUMSのSHA-256は `a2121482ed0ac4490185073e084ace2f582aba1c1a92843eb542ce49a3aef7e2`。 |
 
-外側Artifact・内側ZIP・本体・manifest.json・build.jsonは両OSとも未生成で、サイズ・ダイジェスト・36ファイル／11ディレクトリの実候補照合は未取得。後続工程で実候補を取得した時点で、各ジョブ末尾の3ハッシュとの独立照合・固定35同梱物の照合を行い、Windowsノートへ渡す一覧を確定する。PowerShell 5.1での受取、WSL2展開後のモード・共有ライブラリ解決、製品起動・実DB試験は未実施。T14全体と段階04全体は未判定、段階05は未着手。
+この停止時点では、外側Artifact・内側ZIP・本体・manifest.json・build.jsonは両OSとも未生成で、サイズ・ダイジェスト・36ファイル／11ディレクトリの実候補照合は未取得。後続工程で実候補を取得した時点で、各ジョブ末尾の3ハッシュとの独立照合・固定35同梱物の照合を行い、Windowsノートへ渡す一覧を確定する。PowerShell 5.1での受取、WSL2展開後のモード・共有ライブラリ解決、製品起動・実DB試験は未実施。T14全体と段階04全体は未判定、段階05は未着手。
