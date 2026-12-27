@@ -1,8 +1,8 @@
 # 段階04 T14-B・C　Windows／WSL2実行先と試験専用ビルドの準備
 
-**B-1・C-1の環境確認を記録し、B-2・C-2は準備・Mac上のオフライン検証完了、ChatGPTレビュー待ち。** Windows x64とLinux x64の候補はまだ作成していない。実ビルド・実行試験・実DB比較の判定は各OSで後日行う。[Macの合格条件・3 OSの代表試験](stage04-t14.md)
+**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2は指摘2件の修正・オフライン再検証完了、ChatGPT再レビュー待ち。** Windows x64とLinux x64の候補はまだ作成していない。実ビルド・実行試験・実DB比較の判定は各OSで後日行う。[Macの合格条件・3 OSの代表試験](stage04-t14.md)
 
-開始時の `yamakawa0/NyanQL` のHEAD、追跡先 `origin/feature/sqlserver`、Git送信用SSHで取得したリモート先端はすべて `667e1cb63c3d17aebd0074b691671328d276d805`。作業ツリーはクリーン。デフォルトブランチはmain。開発指示書v1.0第9〜11章、[開発フロー](README.md)、[agent.md](../../agent.md)、[試験計画](stage04-test-plan.md)、[build.sh](../../build.sh)、[release.yml](../../.github/workflows/release.yml)、[T01の配布記録](stage04-t01.md)を基準にした。
+初回準備開始時の `yamakawa0/NyanQL` のHEAD、追跡先 `origin/feature/sqlserver`、Git送信用SSHで取得したリモート先端はすべて `667e1cb63c3d17aebd0074b691671328d276d805`。作業ツリーはクリーン。デフォルトブランチはmain。開発指示書v1.0第9〜11章、[開発フロー](README.md)、[agent.md](../../agent.md)、[試験計画](stage04-test-plan.md)、[build.sh](../../build.sh)、[release.yml](../../.github/workflows/release.yml)、[T01の配布記録](stage04-t01.md)を基準にした。
 
 <a id="hosts"></a>
 
@@ -69,7 +69,7 @@ Actions cacheはArtifactと別の枠。既定10 GB/リポジトリ、通常7日�
 3. ジョブ専用キャッシュに公式Go proxy経由で `go list -deps ... main.go` の対象依存を取得。選択したgo-mssqldb v1.12.0、go-sqlite3 v1.14.29、duckdb-go/v2 v2.5.2、OS別bindings v0.1.23、mysql v1.8.1、lib/pq v1.10.9を照合する。go.sum照合とsum.golang.orgを有効にして取得し、go mod verifyとgo.mod/go.sumのバイト一致後にGOPROXY=off、GOSUMDB=offで `go build -ldflags "-X main.buildVersion=sqlserver-test-efb9386" -o <本体> main.go`。終了コード、成功時の警告を含む出力、生成後のソース一致を確認する。失敗時はジョブログで止まり、当該OSのアップロードは走らない。
 4. go version -m -jsonで実Go・対象・CGO・ldflags、組込み依存の版とh1を固定go.sumに照合する。WindowsはPE32+・AMD64とobjdump -pのDLL名、LinuxはELF64 little-endian x86-64とreadelf -lW/-dW/-VWのインタプリタ・NEEDED・version needsを記録する。ビルドイメージにDBやODBCが存在しても、実行先の前提には加えない。
 5. 固定版DuckDBのWindows用静的bindingsはlibduckdb_staticと拡張、ws2_32・wsock32・rstrtmgr・libstdc++・libm、--static等を指定。MinGW-w64のインポートライブラリ・C++ ABIとのリンク成功と、実PEのインポート・実機ロードまで確認する。Linux用静的bindingsはjemalloc拡張、libstdc++・libm・libdl等を指定。DuckDBアーカイブを静的に使っても最終ELFのランタイム依存は別途検査する。実DLL・共有ライブラリ一覧と要求GLIBC・GLIBCXX（該当するCXXABIも含む）は候補生成後に確定する。[Windowsの固定cgo指示](https://github.com/duckdb/duckdb-go-bindings/blob/v0.1.23/windows-amd64/cgo_static.go) ／ [Linuxの固定cgo指示](https://github.com/duckdb/duckdb-go-bindings/blob/v0.1.23/linux-amd64/cgo_static.go)
-6. productのGit blobだけからT01と同じ35ファイルを取得。対象OSの本体 `NyanQL.exe`／`NyanQL` と合わせ、`release_package/` 以下に36ファイルと11明示ディレクトリを格納する。READMEも固定版。UnixモードはT01と同じディレクトリ・本体0700、他0600。読み戻して全エントリ名・重複・ディレクトリ・種類とモード・CRC・全バイトのSHA-256を検査する。任意の作業ディレクトリを再帰コピーしない。
+6. productのGit blobだけからT01と同じ35ファイルを取得。対象OSの本体 `NyanQL.exe`／`NyanQL` と合わせ、`release_package/` 以下に36ファイルと11明示ディレクトリを格納する。READMEも固定版。UnixモードはT01と同じディレクトリ・本体0700、他0600。読み戻して全エントリ名・重複・ディレクトリ・種類とモード・CRC・全バイトのSHA-256を検査する。生成本体と、対象OSの固定パスから読み戻した本体のSHA-256が一致してから受渡しディレクトリを作る。
 7. 各OSで `NyanQL_windows-amd64.zip`／`NyanQL_linux-amd64.zip`、manifest.json（ZIP・本体・全36ファイルのSHA-256・ディレクトリ一覧）、build.json（両SHA・UTC・実行OS/CPU・イメージ・run・Go/CC/CXX/ld・依存・警告・組込み版・動的依存）だけをArtifactに渡す。GitHubの外側のArtifactと内側の製品ZIPのハッシュは別。各ジョブ末尾の3ファイルのダイジェストを承認対象のrun・attempt・開発SHAと対応付け、取得物とは別経路で保管する。片方が失敗ならそのOSは失敗、両OSの準備成功には数えない。
 
 ## 受渡しと実行試験の設計
@@ -78,8 +78,8 @@ Actions cacheはArtifactと別の枠。既定10 GB/リポジトリ、通常7日�
 
 | 実行先 | 展開・依存の確認 |
 | --- | --- |
-| Windows PowerShell 5.1 | 受取ディレクトリで3ファイルに `Get-FileHash -Algorithm SHA256 -LiteralPath <対象>`。照合後に[受取用PowerShell](../../tools/sqlserver-t14/receive.ps1)へ `-ManifestSHA256 <承認済み値> -Destination <新規パス>` を渡す。固定製品・版・ZIPを照合しExpand-Archiveで展開、Get-ChildItem -Force -RecurseとGet-FileHashで36ファイル・11ディレクトリを再検査する。PE Machine=8664h、Optional Header=20Bh、build.jsonのインポートを照合。各DLLについてOSのAPIセット／システムDLL、必要ならMinGWランタイムとその推移的依存を区別し、通常ユーザー環境で解決・起動を実測する。ランナー固有PATHからのDLL、実行ポリシー、欠落等で起動不能なら記録して止める。未承認のDLL追加・実行制限解除はこの候補の試験に含めない |
-| WSL2 Ubuntu | Windows受取時の3ハッシュを記録し、`wsl.exe -d Ubuntu` を明示する。非rootのLinuxホームに `umask 077` で新規作業領域を作り、/mnt/c等から3ファイルの**コピー**を受け取り、Linux側で `sha256sum -c <別に保管した3件の一覧>`。新規空ディレクトリへ `unzip -q NyanQL_linux-amd64.zip -d <展開先>` 後、[check_tree.py](../../tools/sqlserver-t14/check_tree.py)にmanifest.jsonと展開先を渡す。36件のSHA、11ディレクトリ、通常ファイルと実行権限を照合し、`test -x <展開先>/release_package/NyanQL`。権限が消えたら修復前に失敗を記録する。ホームのマウント・noexecと実行可否も確認する |
+| Windows PowerShell 5.1 | 受取ディレクトリで3ファイルに `Get-FileHash -Algorithm SHA256 -LiteralPath <対象>`。照合後に[受取用PowerShell](../../tools/sqlserver-t14/receive.ps1)へ `-ManifestSHA256 <承認済み値> -Destination <新規パス>` を渡す。固定製品・版・ZIPを照合しExpand-Archiveで展開、Get-ChildItem -Force -RecurseとGet-FileHashで36ファイル・11ディレクトリを再検査する。binary_sha256・files内の固定パス・展開本体の3値を照合する。WindowsではUnixモードを判定しない。PE Machine=8664h、Optional Header=20Bh、build.jsonのインポートを照合。各DLLについてOSのAPIセット／システムDLL、必要ならMinGWランタイムとその推移的依存を区別し、通常ユーザー環境で解決・起動を実測する。ランナー固有PATHからのDLL、実行ポリシー、欠落等で起動不能なら記録して止める。未承認のDLL追加・実行制限解除はこの候補の試験に含めない |
+| WSL2 Ubuntu | Windows受取時の3ハッシュを記録し、`wsl.exe -d Ubuntu` を明示する。非rootのLinuxホームに `umask 077` で新規作業領域を作り、/mnt/c等から3ファイルの**コピー**を受け取り、Linux側で `sha256sum -c <別に保管した3件の一覧>`。承認済みmanifestのzip_sha256も同じ内側ZIPの再計算値と照合する。新規空ディレクトリへ `unzip -q NyanQL_linux-amd64.zip -d <展開先>` 後、[check_tree.py](../../tools/sqlserver-t14/check_tree.py)にmanifest.jsonと展開先を渡す。本体SHAの3値・全36件と11ディレクトリの一覧・種別を照合する。全11ディレクトリと本体は0700、他35件は0600を要求し、`test -x <展開先>/release_package/NyanQL`。過不足・特殊ビットとも失敗として記録し、自動chmodは行わない。ホームのマウント・noexecと実行可否も確認する |
 | WSL2のABI | ビルド記録のインタプリタの存在とNEEDEDの解決を照合。ハッシュ確認済み本体で `ldd -v` を用い、不明ライブラリ・version not foundは停止。利用可能なら `readelf -VW` で本体の要求と解決済みlibc/libstdc++.so.6が定義するGLIBC_*・GLIBCXX_*・CXXABI_*の各版を照合する。実機にreadelfがない場合はビルド時の記録と実機ローダーの版解決を突き合わせる。glibc 2.39やldconfigの登録名だけでは合格にしない |
 
 **MCP stdioと短い予行。** 受理済み[代表8段階と固定期待値](stage04-t14.md#t14-cases)を両OSにそのまま適用する。Windows側で実Pythonが確認できない場合、PowerShell 5.1/.NETのSystem.Diagnostics.Processまたは別途レビューするWindows用試験ヘルパーを使う。UseShellExecute=false、標準3ストリームをリダイレクトし、UTF-8（BOMなし）の1行JSONと改行を明示して書込み・Flushする。stdoutとstderrを別々に非同期で読み続ける。出力待ちの同期ReadLineやWindowsのパイプに対するPOSIX selectには依存しない。ID・応答数・末尾余剰・不正UTF-8/JSONを検査し、壁時計変更の影響を受けない要求期限と起動全体の期限を適用する。子の標準入力を閉じてEOFを渡し、例としてT01は1起動100秒・EOF後8秒を上限に終了0を待つ。両読取りの終端・PID回収後にだけ再起動する。期限時は自分が起動した子を終了・回収し、強制終了や回収不能は失敗に記録する。試験ヘルパー自身の権限や実行可否も実測する。
@@ -90,7 +90,7 @@ WSL2はLinux側でPython 3の実働・パイプ・EOF・期限・終了回収を
 
 代表ケースごとに期待・実測・配布／資材のSHA・実OS/CPU・DB条件・時刻・PID／SPID・応答ID・送受信状態・確定行・EOF/回収・privacy/cleanupを各OSの非公開結果ファイルに保存する。失敗も初回原本としてSHA-256を記録し、後の再試験と区別する。接続先・所有object_id・同期・Tx安全状態を確認できた場合だけ今回の所有表を削除し、Commit後の不存在を確認する。所有不明または送信不明なら書込みの再送・追加SQLを抑え、残存可能性を報告する。製品・独立観測器・トンネルのうち試験が所有するプロセスを回収し、証跡保全後に所有する作業コピーだけを片付ける。[代表ケースの停止・後始末条件](stage04-t14.md#t14-cases)
 
-## Mac上のオフライン検証記録
+## 初回準備時のMac上のオフライン検証記録（ca54345）
 
 開発用macOS 26.6 ARM64、Python 3.12.4、既設Ruby/Psychとunzipで `python3 -B tools/sqlserver-t14/test_offline.py` を実行。5試験群すべて成功。Git blob、ZIP作成・CRC読戻し・実ファイル展開・SHA-256・子の終了コードはMac上の実処理。ランナーOS、Go/ネイティブツールの出力と160バイトのPE/ELFヘッダーは合成対照。[検証コード](../../tools/sqlserver-t14/test_offline.py) ／ [資材のSHA-256一覧](../../tools/sqlserver-t14/assets.sha256)
 
@@ -109,3 +109,47 @@ WSL2はLinux側でPython 3の実働・パイプ・EOF・期限・終了回収を
 開発Macで得た**模擬値**はWindows本体 `d26d8bfeed14e56d39243ebdad84a1da720c6f550d4e9783cf430274066345d3`、ZIP `6f7bdcda5e847761a5a6dfa3cb5a4f2eeddf0e81ace4cbd052185fb7708e693e`（77,999バイト）。Linux本体 `bfd1394ecb7ac35ecdf8696e8ac3e5066d0f93fe5c2458f8ec0d97d0bc53bd8e`、ZIP `10c9fb9b008dcdc1eb5e70205989a1418c658a563f052aef9ff852569019504f`（77,985バイト）。これらは実候補の識別値には使わない。
 
 実行先への受渡し用PowerShell 5.1は静的確認まで。Actionsのサーバー側検証、実ランナーでのGo取得・依存解決・C/C++リンク・実警告・DLL/ELFの解析、Artifact転送、両実行先の展開・起動・ライブラリ解決・SSH/TLS・代表ケースとT13-A-03は後工程。レビュー後に所有者が公開範囲・費用・権限と起動方法を判断し、候補のハッシュを承認してから実行先での操作へ進む。T02-Bの保留、T12の残件、T13の指定範囲合格、本体1ファイル化の保留を継続。T14全体・段階04全体は未判定、段階05は未着手。
+
+<a id="bc2-retest"></a>
+
+## T14-BC2-01・02　レビュー結果と修正後の再検証
+
+再検証の開始時、HEAD・追跡先origin/feature/sqlserver・公開リモート先端はすべて `ca5434599da1388572c4df03557cc5c52c6c17fa`、作業ツリーはクリーン。ChatGPTはこのコミットのT14-A受理記録、macOS ARM64指定範囲の総合合格記録、Windows 11 Home x64と既設WSL2 Ubuntu 24.04.2 LTS x86_64の選定、GitHub Actionsによる外部ビルド方式、固定製品・ビルド条件・依存の照合方式、既存Releaseとの分離方針を追加修正要求なしで受理した。**実ビルドの起動とArtifactの公開は、試験資材の再レビュー後にユーザーが判断する。**
+
+ChatGPT側のLinux独立検証ではRuby未導入のためYAML読取りのみPyYAMLに置き換え、従来5群成功。両OSの模擬ZIPのバイト数・SHA-256は上記のMac記録と一致した。以下の修正前後の結果はCodexが開発Mac（macOS 26.6 ARM64・Python 3.12.4）で、固定Gitの35ファイルと160バイトの模擬本体を使って測定した。
+
+### BC2-01（P2）　Linux展開後のUnixモード
+
+旧検査器は本体の実行可否だけを確認していた。修正後はlstatで種別を識別し、stat.S_IMODEで特殊ビットを含む全モードを照合する。ファイル数・ディレクトリ一覧とリンク拒否・全件ハッシュを検査し、最後に本体の実行可否も確認する。[展開後の検査器](../../tools/sqlserver-t14/check_tree.py)
+
+| Linux用の展開物に施した変更 | 修正前 | 修正後 |
+| --- | --- | --- |
+| 正常（ディレクトリ11件と本体0700、他35件0600） | 終了0 | 終了0 |
+| 本体0710・0755・0777、sqlディレクトリ0755・0777、config.json 0644・0700・0666 | 全8件が終了0 | 全8件が終了1。パス・期待モード・実モードを表示 |
+| 本体0600 | 実行不能で終了1 | モード不一致で終了1。実行可否の独立した拒否も回帰で確認 |
+| 本体04700（setuid）・02700（setgid） | Mac一時領域はchmod後、両方とも0700を返した。lstatに各特殊ビットを与えた模擬対照では両方を誤受理 | 同じlstat模擬値を両方拒否。実ファイルが04700のままでの旧誤受理はChatGPT側のLinux実測 |
+| sticky付きsqlディレクトリ01700、config.json 01600、ルートディレクトリ0750、sql 0500、config.json 0400 | 今回の追加対照 | すべて拒否。実ファイル／ディレクトリを指すシンボリックリンクも拒否 |
+
+特殊ビットの最初の再現で「chmod要求値＝実モード」という対照の前提が成立しなかったため、読み戻したビットを確認して実測と模擬を分けた。回帰16モードのうち14件が実モード、上の2件がlstatの模擬値。検査器は権限を変更しない。Windows用模擬ツリーは本体0600・sql 0755・config.json 0644でも一覧・ハッシュの正常対照を受理した。
+
+### BC2-02（P3）　本体SHA-256の3値照合
+
+ビルド時は固定パスのZIPエントリを読んだバイト列からSHA-256を計算し、生成直後の本体の値と照合する。受取時は `binary_sha256` と `files` 内の対象OSの本体（Linuxは `release_package/NyanQL`、Windowsは `release_package/NyanQL.exe`）を展開本体の再計算値と照合する。記録値はASCIIの16進64桁の文字列に限定し、大文字・小文字は同じ値として扱う。[ビルド検査](../../tools/sqlserver-t14/build.py) ／ [Windows受取検査](../../tools/sqlserver-t14/receive.ps1)
+
+| 対照 | 修正前のLinux用検査器 | 修正後 |
+| --- | --- | --- |
+| binary_sha256欠落／64桁の0／本体とfilesだけ更新してbinary_sha256は旧値 | Mac上のCLIですべて終了0。ChatGPT側Linuxの3条件と一致 | 同じCLIですべて終了1。正常な本体・一覧・記録は終了0 |
+| 展開本体だけ変更 | 終了1 | 終了1。本体の再計算値不一致 |
+| 両OSの2記録欄それぞれに欠落、null、数値、真偽値、配列（正値1要素も含む）、オブジェクト、空、63/65桁、非16進、末尾改行、異なる64桁値 | 今回の追加対照 | Pythonで各欄15条件をすべて拒否（計60）。実体と一覧をそろえて別OSの本体名に変更した2組も拒否 |
+| 梱包時だけ本体にバイトを追加し、ZIP自身の一覧は整合 | 今回の追加対照 | 両OSとも生成本体との不一致で停止。受渡しディレクトリ生成0 |
+| 承認済み3件の外側照合と内部照合 | 従来も承認済みmanifestのSHA-256を別経路で確認 | 正常3件一致。manifest、build.json、ZIPを各々1件だけ変更すると外側照合が失敗。内側ZIPの期待SHA不一致も拒否。内部に矛盾のある合成manifestについて、その合成原本の外側SHAを別に固定した対照では3件照合が通り、次の内部検査が終了1 |
+
+修正前の3件は受取検査器単独での記録矛盾である。別経路の承認済みmanifestダイジェストと受取ファイルの照合は従来から有効。今後も内側ZIP・manifest.json・build.jsonの3件を別経路の値と照合してから使用する。
+
+**再検証結果。** `python3 -B tools/sqlserver-t14/test_offline.py` で従来5群と追加3群が成功、Windows PowerShell 5.1実行用の追加1群は環境がなくスキップした。PS1は型判定・絶対端を指定した正規表現・OrdinalIgnoreCaseによる文字列比較・ハッシュ検査順・固定パス・一覧検査を静的確認した。Windows向けの異常値の実行結果はMacのPython対照によるもの。PowerShellの実行・5.1パーサーによる構文検証は未実施。
+
+固定SHA・Go・CGO・GOOS/GOARCH・依存・模擬PE/ELF、欠落／追加／重複／CRLF、ビルド終了23で後続検査・配送0、YAMLの起動条件・固定Action SHA・既存Release分離も再照合した。模擬ZIPはWindows **77,999** バイト、Linux **77,985** バイトで、SHA-256も上記の初回値と完全一致。実候補ビルド・実機起動・実DB比較は両OSとも未実施。試験資材はChatGPT再レビュー待ち。[回帰試験](../../tools/sqlserver-t14/test_offline.py) ／ [資材ハッシュ](../../tools/sqlserver-t14/assets.sha256)
+
+自己レビューでは試験資材一覧5件を再計算し、一覧自体のSHA-256は `be742f6a7219843ce725a3a724129f4b5a16cc85eedd8fc4eb7133373c5e140a`。変更4文書のローカルリンク169件（アンカー98件）、Python構文、差分の空白を照合した。変更は文書4件と試験専用資材5件で、製品・正式Release・受理済み代表ケース・過去の試験資材との差分はない。秘密鍵・証明書本文や実トークン形式の追加も検出しなかった。
+
+段階03、T08〜T11およびT13全体の指定範囲合格、T14-A受理・Mac指定範囲合格を維持する。Windows・Linux実機、T14全体、段階04全体は未判定。T02-Bの保留、T12の残件、製品Goソースの1ファイル化の要否・時期の保留を継続し、段階05は未着手。

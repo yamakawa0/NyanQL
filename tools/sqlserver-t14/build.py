@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -136,13 +137,17 @@ def package_entries(assets, binary, target):
 
 def verify_zip(path, entries):
     expected = {item.filename: (item.external_attr, sha(data)) for item, data in entries}
+    readback = {}
     with zipfile.ZipFile(path) as archive:
         require(sorted(archive.namelist()) == sorted(expected), "ZIP inventory")
         for item in archive.infolist():
             mode, digest = expected[item.filename]
             require(item.create_system == 3 and item.external_attr == mode, "ZIP mode: " + item.filename)
-            require(sha(archive.read(item)) == digest, "ZIP content: " + item.filename)
-    return {name: digest for name, (_, digest) in expected.items() if not name.endswith("/")}
+            actual = sha(archive.read(item))
+            require(actual == digest, "ZIP content: " + item.filename)
+            if not item.is_dir():
+                readback[item.filename] = actual
+    return readback
 
 
 def native_imports(binary, target, env):
@@ -248,17 +253,21 @@ def main():
         work = Path(tmp)
         data = build(work, product, target, env, record)
         entries = package_entries(blobs(product, ASSETS), data, target)
-        out = root / "delivery"
-        out.mkdir()  # 空の新規受渡し領域のみ。
-        archive = out / ("NyanQL_" + target + "-amd64.zip")
+        archive = work / ("NyanQL_" + target + "-amd64.zip")
         with zipfile.ZipFile(archive, "x") as z:
             for item, content in entries:
                 z.writestr(item, content)
         hashes = verify_zip(archive, entries)
+        executable = "release_package/NyanQL.exe" if target == "windows" else "release_package/NyanQL"
+        binary_hash = sha(data)
+        require(hashes.get(executable) == binary_hash, "built binary / ZIP SHA-256")
         manifest = {"product": PRODUCT, "plan": dev, "version": VERSION, "target": target,
                     "zip": archive.name, "zip_sha256": sha(archive.read_bytes()),
-                    "binary_sha256": sha(data), "files": hashes,
+                    "binary_sha256": binary_hash, "files": hashes,
                     "directories": [i.filename for i, _ in entries if i.is_dir()]}
+        out = root / "delivery"
+        out.mkdir()  # 本体とZIP読戻しの一致を確認した後に作成する。
+        archive = Path(shutil.move(str(archive), out))
         write_json(out / "manifest.json", manifest)
         write_json(out / "build.json", record)
         for file in (archive, out / "manifest.json", out / "build.json"):

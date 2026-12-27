@@ -5,8 +5,10 @@ import copy
 import io
 import json
 import os
+import shutil
 import stat
 import struct
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -34,6 +36,47 @@ def sample_image(target):
         buf[:6] = b"\x7fELF\x02\x01"
         struct.pack_into("<H", buf, 18, 62)
     return bytes(buf)
+
+
+def write_zip(archive, entries):
+    with zipfile.ZipFile(archive, "w") as z:
+        for member, content in entries:
+            z.writestr(member, content)
+
+
+def archive_fixture(base, assets, target):
+    data = sample_image(target)
+    entries = b.package_entries(assets, data, target)
+    archive = base / f"NyanQL_{target}-amd64.zip"
+    write_zip(archive, entries)
+    manifest = {"target": target, "product": b.PRODUCT, "version": b.VERSION,
+                "zip": archive.name, "zip_sha256": b.sha(archive.read_bytes()),
+                "binary_sha256": b.sha(data), "files": b.verify_zip(archive, entries),
+                "directories": [item.filename for item, _ in entries if item.is_dir()]}
+    return manifest
+
+
+def extracted_fixture(base, assets, target):
+    manifest = archive_fixture(base, assets, target)
+    root = base / "extracted"
+    subprocess.run(["unzip", "-qq", str(base / manifest["zip"]), "-d", str(root)], check=True)
+    return root, manifest
+
+
+def invalid_hash_records(manifest, name):
+    correct = manifest["binary_sha256"]
+    invalid = [None, 123, True, False, [], [correct], [correct, correct], {"hash": correct},
+               "", "a" * 63, "b" * 65, "x" * 64, correct + "\n", "0" * 64]
+    for field in ("binary_sha256", name):
+        for value in invalid:
+            m = copy.deepcopy(manifest)
+            holder = m if field == "binary_sha256" else m["files"]
+            holder[field] = value
+            yield field, repr(value), m
+        m = copy.deepcopy(manifest)
+        holder = m if field == "binary_sha256" else m["files"]
+        del holder[field]
+        yield field, "missing", m
 
 
 class Offline(unittest.TestCase):
@@ -98,7 +141,7 @@ class Offline(unittest.TestCase):
             b.check_target(triple, target)
             with self.assertRaisesRegex(ValueError, "compiler target"):
                 b.check_target("aarch64-linux-gnu", target)
-            for key, wrong in (("GOVERSION", "go1.27.3"), ("CGO_ENABLED", "0"), ("GOARCH", "arm64")):
+            for key, wrong in (("GOVERSION", "go1.27.3"), ("CGO_ENABLED", "0"), ("GOARCH", "arm64"), ("GOOS", "darwin")):
                 with self.assertRaisesRegex(ValueError, key):
                     b.check_env({**env, key: wrong}, target)
 
@@ -141,24 +184,21 @@ class Offline(unittest.TestCase):
                 base = Path(tmp)
                 archive = base / "candidate.zip"
 
-                def write(items):
-                    with zipfile.ZipFile(archive, "w") as z:
-                        for member, content in items:
-                            z.writestr(member, content)
-                write(entries)
+                write_zip(archive, entries)
                 hashes = b.verify_zip(archive, entries)
                 self.assertEqual(len(hashes), 36)
                 destination = base / "extracted"
                 subprocess.run(["unzip", "-qq", str(archive), "-d", str(destination)], check=True)
-                manifest = {"target": target, "files": hashes,
+                manifest = {"target": target, "files": hashes, "binary_sha256": b.sha(data),
                             "directories": [i.filename for i, _ in entries if i.is_dir()]}
                 check_tree.check(manifest, destination)
                 if target == "linux":
                     exe = destination / "release_package/NyanQL"
                     exe.chmod(0o644)
-                    with self.assertRaisesRegex(ValueError, "executable permission"):
+                    with self.assertRaisesRegex(ValueError, "extracted mode"):
                         check_tree.check(manifest, destination)
-                (destination / ".unexpected").touch()
+                    exe.chmod(0o700)
+                (destination / ".unexpected").touch(mode=0o600)
                 with self.assertRaisesRegex(ValueError, "extracted files"):
                     check_tree.check(manifest, destination)
                 last = entries[-1]
@@ -176,9 +216,168 @@ class Offline(unittest.TestCase):
                 ]:
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", UserWarning)
-                        write(changed)
+                        write_zip(archive, changed)
                     with self.assertRaisesRegex(ValueError, error):
                         b.verify_zip(archive, entries)
+
+    def test_extracted_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, manifest = extracted_fixture(Path(tmp), self.assets, "linux")
+            pkg = root / "release_package"
+            original_lstat = Path.lstat
+            for path, changes in [
+                (pkg, [0o750]), (pkg / "sql", [0o500, 0o755, 0o777, 0o1700]),
+                (pkg / "NyanQL", [0o600, 0o710, 0o755, 0o777, 0o4700, 0o2700]),
+                (pkg / "config.json", [0o400, 0o644, 0o700, 0o666, 0o1600]),
+            ]:
+                original = stat.S_IMODE(path.lstat().st_mode)
+                for mode in changes:
+                    with self.subTest(name=path.name, mode=oct(mode)):
+                        path.chmod(mode)
+                        observed = stat.S_IMODE(path.lstat().st_mode)
+                        if observed == mode:
+                            with self.assertRaisesRegex(ValueError, "extracted mode"):
+                                check_tree.check(manifest, root)
+                            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode)
+                        else:
+                            # 一部の一時FSはchmod時に特殊ビットを落とす。同じlstat検査に模擬値を渡す。
+                            self.assertEqual(mode & ~0o7000, observed)
+                            def lstat_with_bits(candidate):
+                                result = original_lstat(candidate)
+                                if candidate != path:
+                                    return result
+                                return os.stat_result((stat.S_IFMT(result.st_mode) | mode, *result[1:]))
+                            with patch.object(Path, "lstat", lstat_with_bits), self.assertRaisesRegex(
+                                    ValueError, "extracted mode"):
+                                check_tree.check(manifest, root)
+                        path.chmod(original)
+            with patch.object(os, "access", return_value=False), self.assertRaisesRegex(
+                    ValueError, "executable permission"):
+                check_tree.check(manifest, root)
+            for target in [pkg / "config.json", pkg / "sql"]:
+                saved = Path(tmp) / target.name
+                target.rename(saved)
+                target.symlink_to(saved, target_is_directory=saved.is_dir())
+                with self.assertRaisesRegex(ValueError, "unexpected file type"):
+                    check_tree.check(manifest, root)
+                target.unlink()
+                saved.rename(target)
+            check_tree.check(manifest, root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, manifest = extracted_fixture(Path(tmp), self.assets, "windows")
+            pkg = root / "release_package"
+            (pkg / "NyanQL.exe").chmod(0o600)
+            (pkg / "sql").chmod(0o755)
+            (pkg / "config.json").chmod(0o644)
+            check_tree.check(manifest, root)
+
+    def test_binary_digest(self):
+        for target in ("windows", "linux"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root, manifest = extracted_fixture(Path(tmp), self.assets, target)
+                linux, windows = "release_package/NyanQL", "release_package/NyanQL.exe"
+                name, other = (windows, linux) if target == "windows" else (linux, windows)
+                correct = manifest["binary_sha256"]
+                for field, value, m in invalid_hash_records(manifest, name):
+                    with self.subTest(target=target, field=field, value=value), self.assertRaisesRegex(
+                            ValueError, "SHA-256|binary path"):
+                        check_tree.check(m, root)
+                # 大文字の十六進は同じ値。別OS名への一貫したリネームも受理しない。
+                check_tree.check({**manifest, "binary_sha256": correct.upper()}, root)
+                renamed = copy.deepcopy(manifest)
+                renamed["files"][other] = renamed["files"].pop(name)
+                (root / name).rename(root / other)
+                with self.assertRaisesRegex(ValueError, "manifest binary path"):
+                    check_tree.check(renamed, root)
+                (root / other).rename(root / name)
+
+                (root / name).write_bytes(b"changed fixture")
+                with self.assertRaisesRegex(ValueError, "extracted binary SHA-256"):
+                    check_tree.check(manifest, root)
+                manifest["files"][name] = b.sha(b"changed fixture")
+                with self.assertRaisesRegex(ValueError, "manifest binary SHA-256"):
+                    check_tree.check(manifest, root)
+
+    @unittest.skipUnless(shutil.which("powershell.exe"), "Windows PowerShell 5.1未検証")
+    def test_powershell51_receiver(self):
+        ps = ["powershell.exe", "-NoProfile", "-NonInteractive"]
+        version = subprocess.check_output(ps + ["-Command", "$PSVersionTable.PSVersion.ToString(2)"], text=True)
+        if version.strip() != "5.1":
+            self.skipTest("Windows PowerShell 5.1未検証")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            manifest = archive_fixture(base, self.assets, "windows")
+            path = base / "manifest.json"
+            def receive(m, error=None, approved=None):
+                b.write_json(path, m)
+                with tempfile.TemporaryDirectory(dir=base) as work:
+                    args = ps + ["-File", str(HERE / "receive.ps1"), "-ManifestSHA256",
+                                 approved or b.sha(path.read_bytes()), "-Destination", str(Path(work) / "received")]
+                    result = subprocess.run(args, cwd=base, capture_output=True, text=True, errors="replace")
+                    if error is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("36 files / 11 directories OK", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(error, result.stderr)
+            name = "release_package/NyanQL.exe"
+            receive(manifest)
+            receive(manifest, "Manifest SHA-256", approved="0" * 64)
+            receive({**manifest, "zip_sha256": "0" * 64}, "ZIP SHA-256")
+            for field, value, m in invalid_hash_records(manifest, name):
+                error = "Manifest binary path" if field == name and value == "missing" else "SHA-256"
+                with self.subTest(field=field, value=value):
+                    receive(m, error)
+            renamed = copy.deepcopy(manifest)
+            renamed["files"]["release_package/NyanQL"] = renamed["files"].pop(name)
+            receive(renamed, "Manifest binary path")
+            archive = base / manifest["zip"]
+            write_zip(archive, b.package_entries(self.assets, b"changed fixture", "windows"))
+            manifest["zip_sha256"] = b.sha(archive.read_bytes())
+            receive(manifest, "Extracted binary SHA-256")
+            manifest["files"][name] = b.sha(b"changed fixture")
+            receive(manifest, "Manifest binary SHA-256")
+
+    def test_approval_and_internal_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, manifest = extracted_fixture(base, self.assets, "linux")
+            path = base / "manifest.json"
+            b.write_json(path, manifest)
+            b.write_json(base / "build.json", {"fixture": True})
+            names = ["manifest.json", "build.json", manifest["zip"]]
+            approved = "".join(f"{b.sha((base / n).read_bytes())}  {n}\n" for n in names)
+            def check_approved(lines):
+                return subprocess.run(["shasum", "-a", "256", "-c", "-"], cwd=base, input=lines,
+                                      text=True, capture_output=True)
+            def receive(lines):
+                args = ["sh", "-c", 'shasum -a 256 -c - && exec "$@"', "receive",
+                        sys.executable, "-B", str(HERE / "check_tree.py"), str(path), str(root)]
+                return subprocess.run(args, cwd=base, input=lines, text=True, capture_output=True)
+            normal = receive(approved)
+            self.assertEqual(normal.returncode, 0, normal.stderr)
+            self.assertIn("36 files / 11 directories OK", normal.stdout)
+            for n in names:
+                file = base / n
+                original = file.read_bytes()
+                file.write_bytes(original + b" ")
+                result = receive(approved)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(n + ": FAILED", result.stdout)
+                self.assertNotIn("36 files", result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+                file.write_bytes(original)
+            self.assertNotEqual(check_approved("0" * 64 + "  " + manifest["zip"] + "\n").returncode, 0)
+            manifest["binary_sha256"] = "0" * 64
+            b.write_json(path, manifest)
+            self.assertNotEqual(check_approved(approved).returncode, 0)
+            # 別途ハッシュを固定した合成manifestを使い、外側を通した状態で内部判定を確認。
+            fixture_approval = f"{b.sha(path.read_bytes())}  manifest.json\n" + approved.split("\n", 1)[1]
+            self.assertEqual(check_approved(fixture_approval).returncode, 0)
+            result = receive(fixture_approval)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest binary SHA-256", result.stderr)
 
     def test_runner_pipeline(self):
         # OS、コンパイラとGo照会は模擬。Git blob読取り・子プロセス終了・梱包・ハッシュは実処理。
@@ -244,11 +443,23 @@ class Offline(unittest.TestCase):
                         self.assertFalse((root / "delivery").exists())
                         self.assertFalse(any(args[:3] == ["go", "version", "-m"] for args, _ in calls))
                         continue
+                    # 梱包段階だけで本体が変わると、ZIP内の36件は自己整合しても受渡し不可。
+                    package = b.package_entries
+                    with patch.object(b, "package_entries", side_effect=lambda assets, data, target:
+                                      package(assets, data + b"changed", target)):
+                        with self.assertRaisesRegex(ValueError, "built binary / ZIP SHA-256"):
+                            b.main()
+                    self.assertFalse((root / "delivery").exists())
+                    calls.clear()
                     b.main()
                 out = root / "delivery"
                 manifest = json.loads((out / "manifest.json").read_bytes())
                 binary_zip = out / manifest["zip"]
                 self.assertEqual(sorted(x.name for x in out.iterdir()), sorted([binary_zip.name, "manifest.json", "build.json"]))
+                expected_zip = {
+                    "windows": (77999, "6f7bdcda5e847761a5a6dfa3cb5a4f2eeddf0e81ace4cbd052185fb7708e693e"),
+                    "linux": (77985, "10c9fb9b008dcdc1eb5e70205989a1418c658a563f052aef9ff852569019504f")}
+                self.assertEqual((binary_zip.stat().st_size, manifest["zip_sha256"]), expected_zip[target])
                 self.assertEqual(b.sha(binary_zip.read_bytes()), manifest["zip_sha256"])
                 self.assertEqual(b.sha(data), manifest["binary_sha256"])
                 self.assertEqual(manifest["files"], b.verify_zip(binary_zip, b.package_entries(self.assets, data, target)))

@@ -3,28 +3,56 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
 
 
+def digest(value, field):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise ValueError("invalid SHA-256: " + field)
+    return value.lower()
+
+
 def check(manifest, root):
+    binaries = {"linux": "release_package/NyanQL", "windows": "release_package/NyanQL.exe"}
+    target = manifest["target"]
+    binary = binaries[target]
+    listed = manifest["files"]
+    if not isinstance(listed, dict) or set(listed).intersection(binaries.values()) != {binary}:
+        raise ValueError("manifest binary path")
+    binary_hash = digest(manifest.get("binary_sha256"), "binary_sha256")
+    if digest(listed[binary], binary) != binary_hash:
+        raise ValueError("manifest binary SHA-256")
+
     files = {}
     dirs = []
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError("unexpected extraction root")
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
         mode = path.lstat().st_mode
-        if stat.S_ISDIR(mode):
-            dirs.append(name + "/")
-        elif stat.S_ISREG(mode):
-            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        else:
+        directory = stat.S_ISDIR(mode)
+        if not directory and not stat.S_ISREG(mode):
             raise ValueError("unexpected file type: " + name)
-    if len(files) != 36 or files != manifest["files"]:
+        if target == "linux":
+            expected = 0o700 if directory or name == binary else 0o600
+            actual = stat.S_IMODE(mode)
+            if actual != expected:
+                raise ValueError(f"extracted mode: {name} expected {expected:04o}, got {actual:04o}")
+        if directory:
+            dirs.append(name + "/")
+        else:
+            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    if files.get(binary) != binary_hash:
+        raise ValueError("extracted binary SHA-256")
+    if len(files) != 36 or files != {name: digest(value, name) for name, value in listed.items()}:
         raise ValueError("extracted files")
     if len(dirs) != 11 or sorted(dirs) != sorted(manifest["directories"]):
         raise ValueError("extracted directories")
-    if manifest["target"] == "linux" and not os.access(root / "release_package/NyanQL", os.X_OK):
+    if target == "linux" and not os.access(root / binary, os.X_OK):
         raise ValueError("executable permission")
 
 
