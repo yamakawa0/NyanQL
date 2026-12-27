@@ -1,0 +1,17 @@
+{
+  "select_one": {
+    "script": "one.js"
+  },
+  "bind_values": {
+    "script": "bind.js",
+    "paramCheck": "input.js"
+  },
+  "t14": {
+    "type": "mcp",
+    "transport": "stdio",
+    "tools": [
+      "select_one",
+      "bind_values"
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+({rows: nyanRunSQL("./one.sql", {})});

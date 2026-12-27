@@ -1,0 +1,10 @@
+{
+  "DBType": "sqlite",
+  "DBName": "fixture.db",
+  "MaxOpenConnections": 1,
+  "MaxIdleConnections": 1,
+  "log": {
+    "EnableLogging": false,
+    "Level": "info"
+  }
+}

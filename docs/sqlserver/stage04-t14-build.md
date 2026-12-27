@@ -1,6 +1,6 @@
 # 段階04 T14-B・C　Windows／WSL2実行先と試験専用ビルドの準備
 
-**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2の指摘2件、試験資材・オフライン検証もChatGPT再レビュー受理。** 公開範囲の再承認後、初回runでWindows x64・Linux x64の両候補を生成し、取得・照合・保全した。ChatGPTはB-2・C-2の実ビルドと配布候補の同一性確認を追加修正要求なしで受理した。B-3・C-3はMacでの受渡し準備まで完了。[USB受渡しの8ファイルと実機受取手順](stage04-t14-handoff.md)　実機の起動・実DB比較は未実施。[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) ／ [Macの合格条件・3 OSの代表試験](stage04-t14.md)
+**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2の指摘2件、試験資材・オフライン検証もChatGPT再レビュー受理。** 公開範囲の再承認後、初回runでWindows x64・Linux x64の両候補を生成し、取得・照合・保全した。ChatGPTはB-2・C-2の実ビルドと配布候補の同一性確認を追加修正要求なしで受理した。B-3・C-3の受取・展開・同一性はユーザー実機で合格。B-4・C-4は準備とMac予行まで完了し、レビュー待ち。[B-3・C-3の実機結果](stage04-t14-handoff.md#receive-pass) ／ [B-4・C-4の起動試験](stage04-t14-startup.md) ／ [Windows版SQL Serverの追加計画](stage04-t14-d.md)　実機の起動・実DB比較は未実施。[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) ／ [Macの合格条件・3 OSの代表試験](stage04-t14.md)
 
 初回準備開始時の `yamakawa0/NyanQL` のHEAD、追跡先 `origin/feature/sqlserver`、Git送信用SSHで取得したリモート先端はすべて `667e1cb63c3d17aebd0074b691671328d276d805`。作業ツリーはクリーン。デフォルトブランチはmain。開発指示書v1.0第9〜11章、[開発フロー](README.md)、[agent.md](../../agent.md)、[試験計画](stage04-test-plan.md)、[build.sh](../../build.sh)、[release.yml](../../.github/workflows/release.yml)、[T01の配布記録](stage04-t01.md)を基準にした。
 

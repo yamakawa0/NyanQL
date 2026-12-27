@@ -1,14 +1,15 @@
 # 段階04 T14　配布候補の判定と3 OSの試験計画
 
-**T14-AはChatGPTレビュー受理済み。macOS ARM64は指定環境・検証範囲で合格。** T14-B-1・C-1のWindows／WSL2選定、外部ビルドと既存Release分離の方式は受理済み。B-2・C-2の指摘2件、試験資材とオフライン検証はChatGPT再レビュー受理。ChatGPTはB-2・C-2の実ビルドと配布候補の同一性確認を追加修正要求なしで受理した。B-3・C-3はMacでの受渡し準備まで完了。[USB受渡しの8ファイルと実機受取手順](stage04-t14-handoff.md)　Windows・WSL2実機での起動・実DB比較とT14全体は未判定。[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) ／ [環境の実測・ビルド準備・引渡し手順](stage04-t14-build.md)
+**T14-AはChatGPTレビュー受理済み。macOS ARM64は指定環境・検証範囲で合格。** T14-B-1・C-1のWindows／WSL2選定、外部ビルドと既存Release分離の方式は受理済み。B-2・C-2の指摘2件、試験資材とオフライン検証はChatGPT再レビュー受理。ChatGPTはB-2・C-2の実ビルドと配布候補の同一性確認を追加修正要求なしで受理した。B-3・C-3の受取・展開・同一性はユーザー実機で合格。B-4・C-4は準備とMac予行まで完了し、レビュー待ち。[B-3・C-3の実機結果](stage04-t14-handoff.md#receive-pass) ／ [B-4・C-4の起動試験](stage04-t14-startup.md) ／ [Windows版SQL Serverの追加計画](stage04-t14-d.md)　Windows・WSL2実機での起動・実DB比較とT14全体は未判定。[実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) ／ [環境の実測・ビルド準備・引渡し手順](stage04-t14-build.md)
 
 開発指示書第10章R01・T14、第10.1節の3 OS表、第11章の提出条件に従い、判定単位を「展開した候補 × 実行OS・CPU × 実SQL Server版・認証条件」とする。[段階04試験計画](stage04-test-plan.md)
 
 | 実行OS | ビルドと配布物 | 実SQL Serverと主要試験 | 判定・次の実測 |
 | --- | --- | --- | --- |
 | macOS 26.6 ARM64 | 固定コミットからGo 1.27.4・CGO有効で作成したZIPと本体が現存 | Ubuntu 24.04.4 LTS x86_64上の17.0.5065.9 Standard Developer Edition (64-bit)、互換性170、SQL認証。起動・再起動、参照・更新・型・Rollbackと独立観測あり | 指定環境のR01主要項目で合格。再試験不要 |
-| Windows x64 | Windows 11 Home実機を選定。windows-2025で候補生成・PEと直接インポート照合済み | 同じ専用サーバー・DB・ログインを計画。経路、証明書検証、展開・実行はいずれも未確認 | 実機でのDLL解決と全代表ケースは未確認 |
+| Windows x64 | Windows 11 Home実機を選定。windows-2025で候補生成・PEと直接インポート照合済み | 同じ専用サーバー・DB・ログインを計画。受取・展開は合格。経路、証明書検証、実行は未確認 | 実機でのDLL解決と全代表ケースは未確認 |
 | Linux x64 | 既設WSL2 Ubuntu 24.04.2 LTS x86_64を選定。ubuntu-24.04で候補生成・ELFと要求ABI照合済み | 同じ専用サーバーを計画。Linuxクライアントからの接続・主要ケースは未実施 | 実行先の共有ライブラリ・経路を確認し、WSL2での実測として判定する |
+| Windows x64（T14-D） | Bと同一の照合済み本体 | 同一ノートのWindows版SQL Server 2025 Standard Developerを追加候補とした | D-1読取り手順のレビュー待ち。構築・実DB・総合未判定 |
 
 SQL Server 2022、他のエディション・認証方式、顧客必須の版・構成は証跡の範囲外。Mac IntelとLinux ARM64も未評価。正式な対応表は各組合せの実機証跡と責任者の承認後に作成する。
 
@@ -68,7 +69,7 @@ READMEだけを差し替えた将来のZIPでも、別の配布物として全�
 
 ### Windows x64
 
-T14-B-1でOSカーネルのPE Machineを確認し、Windows 11 Home 26H2 build 26300 x64、PowerShell 5.1のユーザー所有ノートPCを実行先に選定した。Go・C/C++はPATH上で未検出。B-3の受渡し資材はMacに準備済み。Windowsでの受取・展開・起動は未実施。[Windows実測とツール判定](stage04-t14-build.md#hosts)
+T14-B-1でOSカーネルのPE Machineを確認し、Windows 11 Home 26H2 build 26300 x64、PowerShell 5.1のユーザー所有ノートPCを実行先に選定した。Go・C/C++はPATH上で未検出。Windowsの受取・展開・同一性はB-3で合格。起動はB-4で判定する。[Windows実測とツール判定](stage04-t14-build.md#hosts)
 
 **T13-A-03の引継ぎ。** 試験ソースはA-03修正済みの開発コミット `3aecab62906b255ab3266e1cbdb17dc02a2e4d4e`。その `TestT13SQLiteURI` と `TestT13SQLiteReadOnly`をWindows向けCGOビルドし、同PCの一時ドライブ領域で実行する。通常名、日本語・空白・`#`・`%`入りの実ファイルが対象。`?`はWindowsのファイル名から除く。`file:///C:/…`のauthority・fragmentは空、デコードしたパスとmodeを照合する。`rwc`で作った各DBの1行（通常名30、記号入り31）を別の`ro`接続で読み、UPDATEがSQLiteコード8で拒否され元値を保持すること、不在をroで開いて新規作成しないこと、誤ったパス／既存DB再初期化を拒否することを確認する。全ハンドルを閉じ今回作った一時領域を削除する。Go試験バイナリによるWindowsファイル操作として記録する。[A-03のMac実測・Windows引継ぎ](stage04-t13.md#t13-a-accepted)
 
@@ -104,4 +105,4 @@ T14-C-1で同じノートPCに登録済みのWSL2 `Ubuntu`（24.04.2 LTS x86_64�
 - T01のZIP・展開本体・試験用ファイルの11エントリーを保管先で再計算。T03〜T11（T08はA・A/B・Cの3一覧）の11資材一覧は対象の実行記録と一致し、計200エントリーを当時のGitオブジェクトで照合した。対象原本は本節とMacの対応表に示した範囲で全件一致。
 - T05・T07の操作順と固定行、T09・T10・T11の代表型・値は固定定義と照合した。Windows確認手順は、PE形式7条件（x64・ARM64・x86・未知値・短い入力・途中欠落・署名不一致）と製品版の抽出6条件をMac上のPythonで模擬照合した。T14-A時点ではMacの探索経路にPowerShellがなく、確認器の実動作は未検証だった。B-1ではユーザーが数値比較・MinGW検索を加えた版を実機で使用した。[T14-A提出時の確認コマンド](https://github.com/yamakawa0/NyanQL/blob/667e1cb63c3d17aebd0074b691671328d276d805/docs/sqlserver/stage04-t14.md#t14-windows)
 
-**B-2・C-2のビルド・同一性確認は合格。B-3・C-3は受渡し準備済み。** [実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) 実機試験の前に、各OSの候補と経路、パイプ・期限・EOF・回収の合成対照、独立観測器と判定資材を固定する。両実機での実行試験・実DB比較は未実施。T14全体、段階04全体は未判定、段階05は未着手。[試験専用ビルド・受渡し・後日の実行手順](stage04-t14-build.md)
+**B-2・C-2のビルド・同一性確認は合格。B-3・C-3の受取・展開は実機合格。** [実ビルド結果・原本・受渡し用SHA-256](stage04-t14-build-run-52155787343.md) 実機試験の前に、各OSの候補と経路、パイプ・期限・EOF・回収の合成対照、独立観測器と判定資材を固定する。両実機での実行試験・実DB比較は未実施。T14全体、段階04全体は未判定、段階05は未着手。[試験専用ビルド・受渡し・後日の実行手順](stage04-t14-build.md)

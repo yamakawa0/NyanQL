@@ -1,0 +1,143 @@
+[
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "method": "initialize",
+      "params": {
+        "protocolVersion": "2025-11-25",
+        "clientInfo": {
+          "name": "T14",
+          "version": "1"
+        },
+        "capabilities": {}
+      },
+      "id": 1
+    },
+    "result": {
+      "capabilities": {
+        "tools": {
+          "listChanged": false
+        }
+      },
+      "protocolVersion": "2025-11-25",
+      "serverInfo": {
+        "name": "t14",
+        "version": "sqlserver-test-efb9386"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "method": "notifications/initialized",
+      "params": {}
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "method": "tools/list",
+      "params": {},
+      "id": 2
+    },
+    "result": {
+      "tools": [
+        {
+          "name": "select_one",
+          "title": "select_one",
+          "description": "",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "nyan_mode": {
+                "type": "string",
+                "enum": [
+                  "",
+                  "checkOnly"
+                ],
+                "description": "Run only paramCheck with checkOnly; do not execute the API body, outCheck, or Push. Omit or use an empty string for normal execution."
+              }
+            }
+          }
+        },
+        {
+          "name": "bind_values",
+          "title": "bind_values",
+          "description": "",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "optional": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nyan_mode": {
+                "type": "string",
+                "enum": [
+                  "",
+                  "checkOnly"
+                ],
+                "description": "Run only paramCheck with checkOnly; do not execute the API body, outCheck, or Push. Omit or use an empty string for normal execution."
+              }
+            },
+            "required": [
+              "label",
+              "optional"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "name": "select_one",
+        "arguments": {}
+      },
+      "id": 3
+    },
+    "body": {
+      "rows": [
+        {
+          "ok": 1
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "name": "bind_values",
+        "arguments": {
+          "label": "日本語 O'Brien",
+          "optional": null
+        }
+      },
+      "id": 4
+    },
+    "body": {
+      "rows": [
+        {
+          "n": 1,
+          "value": "日本語 O'Brien"
+        },
+        {
+          "n": 2,
+          "value": null
+        }
+      ]
+    }
+  }
+]
