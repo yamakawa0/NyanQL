@@ -1,20 +1,26 @@
-# 段階04 T14-A　配布候補の既存証跡と3 OSの試験計画
+# 段階04 T14　配布候補の判定と3 OSの試験計画
 
-**T14-Aは準備・既存証跡評価完了、ChatGPTレビュー待ち。** macOS ARM64は固定配布物で実施済みの主要試験を判定材料として提出する。Windows x64とLinux x64は配布候補・実行証跡とも未取得。各OSとT14全体は未判定。開発指示書第10章R01・T14、第10.1節の3 OS表、第11章の提出条件に従い、判定単位を「展開した候補 × 実行OS・CPU × 実SQL Server版・認証条件」とする。[段階04試験計画](stage04-test-plan.md)
+**T14-AはChatGPTレビュー受理済み。macOS ARM64は指定環境・検証範囲で合格。** T14-B-1・C-1でWindowsとWSL2の実行先を選定した。B-2・C-2の試験専用ビルド資材は準備・Mac上のオフライン検証完了、ChatGPTレビュー待ち。両OSの実ビルド・実行・実DB比較、T14全体の判定は未実施。[環境の実測・ビルド準備・引渡し手順](stage04-t14-build.md)
 
-| 実行OS | ビルドと配布物 | 実SQL Serverと主要試験 | レビューに提出できる範囲 |
+開発指示書第10章R01・T14、第10.1節の3 OS表、第11章の提出条件に従い、判定単位を「展開した候補 × 実行OS・CPU × 実SQL Server版・認証条件」とする。[段階04試験計画](stage04-test-plan.md)
+
+| 実行OS | ビルドと配布物 | 実SQL Serverと主要試験 | 判定・次の実測 |
 | --- | --- | --- | --- |
-| macOS 26.6 ARM64 | 固定コミットからGo 1.27.4・CGO有効で作成したZIPと本体が現存 | Ubuntu 24.04.4 LTS x86_64上の17.0.5065.9 Standard Developer Edition (64-bit)、互換性170、SQL認証。起動・再起動、参照・更新・型・Rollbackと独立観測あり | 下表の同一候補・同一環境でR01の主要項目に実測あり。Macの合否判定を依頼する |
-| Windows x64 | 既設Windows 11 Homeが実行先の第一候補。PE x64候補のビルド先未確定 | 同じ専用サーバー・DB・ログインを計画。経路、証明書検証、展開・実行はいずれも未確認 | 実機での環境確認後、OS固有ZIPと全代表ケースの実測が必要 |
-| Linux x64 | x86_64のビルド先と実行先はともに未確定。ELF x86-64候補なし | 同じ専用サーバーを計画。Linuxクライアントからの接続・主要ケースは未実施 | 許可済み実行先のABI・依存・負荷・経路を確認後、同じ手順で実測する |
+| macOS 26.6 ARM64 | 固定コミットからGo 1.27.4・CGO有効で作成したZIPと本体が現存 | Ubuntu 24.04.4 LTS x86_64上の17.0.5065.9 Standard Developer Edition (64-bit)、互換性170、SQL認証。起動・再起動、参照・更新・型・Rollbackと独立観測あり | 指定環境のR01主要項目で合格。再試験不要 |
+| Windows x64 | Windows 11 Home実機を選定。windows-2025での外部ビルドが第一候補 | 同じ専用サーバー・DB・ログインを計画。経路、証明書検証、展開・実行はいずれも未確認 | 環境確認済み。配布候補と全代表ケースの実測は未取得 |
+| Linux x64 | 既設WSL2 Ubuntu 24.04.2 LTS x86_64を選定。ubuntu-24.04での外部ビルドが第一候補 | 同じ専用サーバーを計画。Linuxクライアントからの接続・主要ケースは未実施 | 実行先の共有ライブラリ・経路を確認し、WSL2での実測として判定する |
 
 SQL Server 2022、他のエディション・認証方式、顧客必須の版・構成は証跡の範囲外。Mac IntelとLinux ARM64も未評価。正式な対応表は各組合せの実機証跡と責任者の承認後に作成する。
+
+ChatGPTは `667e1cb63c3d17aebd0074b691671328d276d805` のT13総合合格記録、T13-D-01の旧進捗訂正、T14-Aの固定候補同一性・既存証跡評価・3 OS共通代表計画を追加修正要求なしで受理した。GitHub差分、固定製品とのGoソース・依存・ビルド設定の一致、主要11原本の**記録済み**ハッシュと各受理文書、T03〜T11の11資材一覧200エントリー、代表ケースの固定期待値を照合した。Windows確認用PE判定11条件・版抽出8条件はChatGPT側のLinux上のPython模擬検証で成功した。MacのGit管理外の現物・原本はCodexが直接照合し、ChatGPTはその報告を評価した。
+
+Mac合格の組合せはmacOS 26.6 ARM64、Go 1.27.4、CGO_ENABLED=1、go-mssqldb v1.12.0、固定製品 `efb9386`、Ubuntu 24.04.4 LTS x86_64上のSQL Server 17.0.5065.9 Standard Developer Edition (64-bit)、互換性170、SQL Server認証、専用CA・暗号化必須・証明書検証有効。根拠はT01・T03〜T11の受理済み実DB証跡。DMV権限によるencrypt_option直接観測の制約、既知のリンカー警告、別版・別認証等の未検証範囲を維持する。
 
 <a id="t14-package"></a>
 
 ## 固定候補と現在の製品の照合
 
-固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、組込み版は `sqlserver-test-efb9386`。今回の開発基準は `947fcb8be8b17213a57809642f403ca0fc07ee1d`。T01は空のビルド先に固定製品を展開し、Go 1.27.4、Xcode 13.3・Apple clang 13.1.6・SDK 12.3、`CGO_ENABLED=1`、`GOOS=darwin GOARCH=arm64`、releaseモードで `main.go` をビルドした。版は `-X main.buildVersion=sqlserver-test-efb9386` で付与した。対象13.0／12.3の既知のリンク警告を含む。[T01のビルド条件と配布記録](stage04-t01.md)
+固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、組込み版は `sqlserver-test-efb9386`。T14-A開始時の開発基準は `947fcb8be8b17213a57809642f403ca0fc07ee1d`。T01は空のビルド先に固定製品を展開し、Go 1.27.4、Xcode 13.3・Apple clang 13.1.6・SDK 12.3、`CGO_ENABLED=1`、`GOOS=darwin GOARCH=arm64`、releaseモードで `main.go` をビルドした。版は `-X main.buildVersion=sqlserver-test-efb9386` で付与した。対象13.0／12.3の既知のリンク警告を含む。[T01のビルド条件と配布記録](stage04-t01.md)
 
 | 読取り照合 | T14-Aで確認した結果 |
 | --- | --- |
@@ -54,7 +60,7 @@ READMEだけを差し替えた将来のZIPでも、別の配布物として全�
 
 3 OS共通で固定製品のGitオブジェクトを使い、Go 1.27.4、CGO=1、`main.go`、固定版のldflags、go.mod/go.sumを記録する。Windowsは `GOOS=windows GOARCH=amd64`、Linuxは `GOOS=linux GOARCH=amd64`。固定Go・依存キャッシュを使い、T01と同じく `GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly` を指定する。go-mssqldb v1.12.0のほか、同じ本体に入るgo-sqlite3 v1.14.29、duckdb-go/v2 v2.5.2とプラットフォーム別bindings v0.1.23、mysql v1.8.1、lib/pq v1.10.9も固定する。ビルド環境では対象用C/C++コンパイラ・リンカと適合するネイティブライブラリが必要。実行環境では本体の依存DLL・共有ライブラリの解決と、追加SQL Server用ODBCを導入せずに実接続できることを別々に確認する。[go.mod](../../go.mod) ／ [GoのCGO・クロスコンパイラの仕様](https://pkg.go.dev/cmd/cgo)
 
-[build.sh](../../build.sh)のMac・Windows行は有効、Linux行はコメント。Windows行のCCはMinGW-w64を指定するが、ツールの存在、C++側のABI、固定版の組込み、ZIP作成を保証しない。途中失敗後も末尾のechoまで進み得る。[release.yml](../../.github/workflows/release.yml)はGo版をgo.modから読み、3 OSのlatestランナーでCGOを有効化し、タグ名を組込み、Windowsではzipを追加導入し、最後に公開Releaseを作成する。T14のCI案は既に許可された**Releaseを公開せずに試験用ZIPを作れるビルド枠**を条件とする。ソース読取り・成果物受渡しに必要な権限、runnerのOS・実CPU・イメージと残り無料枠を事前照合する。[GitHubホストランナーの仕様](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+[build.sh](../../build.sh)のMac・Windows行は有効、Linux行はコメント。Windows行のCCはMinGW-w64を指定するが、ツールの存在、C++側のABI、固定版の組込み、ZIP作成を保証しない。途中失敗後も末尾のechoまで進み得る。[release.yml](../../.github/workflows/release.yml)はGo版をgo.modから読み、3 OSのlatestランナーでCGOを有効化し、タグ名を組込み、Windowsではzipを追加導入し、最後に公開Releaseを作成する。T14のCI案は公開範囲と費用をレビュー後に確認し、試験専用枠を使用する計画である。ソース読取り・成果物受渡しに必要な権限、runnerのOS・実CPU・イメージと残り無料枠を事前照合する。[GitHubホストランナーの仕様](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
 各OSで固定Gitから同じ35ファイルと対象本体を梱包する。出力ZIP名・OS・CPUと本体・全同梱物のSHA-256、ライセンス、ツール版、ビルド警告、実行権限を一覧化し、空の専用領域に移送・展開して再照合する。実行先でビルドツールが不要な場合はビルド情報と依存表を同送する。Macは対象Mach-O、WindowsはPE32+ AMD64のインポートDLL、LinuxはELF64 x86-64のインタプリタ・NEEDED・要求GLIBC/GLIBCXX版を確認する。試験用CA・資格情報・DB設定・観測器は配布ZIPとは別に用意する。
 
@@ -62,60 +68,15 @@ READMEだけを差し替えた将来のZIPでも、別の配布物として全�
 
 ### Windows x64
 
-既存実測はWindows 11 Home 26H2、ビルド26300、x64 CPU、PowerShell 5.1、可視RAM 13 GiB、空き85 GiB。OS自体のアーキテクチャ、ユーザー領域での実行許可、ツールの使用可否、実DB経路は未確認。全案の実行先にこのノートを優先する。Pro、Hyper-V、ローカルSQL Serverは不要。[T12-B-1のユーザー実測](stage04-t12-environment.md#b1-windows)
+T14-B-1でOSカーネルのPE Machineを確認し、Windows 11 Home 26H2 build 26300 x64、PowerShell 5.1のユーザー所有ノートPCを実行先に選定した。Go・C/C++はPATH上で未検出。外部ビルド後の受渡しを第一候補とする。[Windows実測とツール判定](stage04-t14-build.md#hosts)
 
-| ビルド方法 | 成立条件・利点 | 不足時の判断 |
-| --- | --- | --- |
-| 実機でネイティブ | Go 1.27.4、windows/amd64、x64向けMinGW-w64 GCC/G++等の適合する組、キャッシュ・空き領域・通常権限が既にあれば第一候補。ビルド・実行の差を小さくできる。 | ツール名だけではターゲットとABIを確定できない。新規導入が必要なら次案を優先。 |
-| 既設Windowsビルド機／許可済みCI → 実機 | PC側は専用領域への展開・実行権限だけで候補を起動できる。必要に応じて同ターゲットの観測器・SQLite確認用試験バイナリも移送。 | 利用権、無料枠、提供元、候補のハッシュとランタイムDLLの可用性が条件。CIで生成したことだけでは実機の証跡にならない。 |
-| 開発Macからクロス → 実機 | 一致するWindows x64用CC・CXX、ライブラリ／ヘッダ、Go Modules、PE依存の照合が必要。 | 過去にMinGW不足で失敗。今回も標準の探索経路に対象gcc/g++は見つからない。追加導入が必要な場合は保留。 |
-
-レビュー後の最初のユーザー作業は、次のブロックを通常権限のWindows PowerShell 5.1へ貼り付け、出力行だけを共有すること。OSカーネルのPEヘッダを読取り、ツールはPATH上の実行ファイルのメタデータだけを調べる。WindowsAppsの別名、版不明、PATH上で未発見、照会失敗を区別する。端末名・実パス等の表示、ネットワーク照会、ツール起動は不要。OS=x64かつ必要な候補・権限がそろうまで実機試験は保留する。アプリ実行ポリシー、Pythonの実働、コンパイラの対象、SSH経路・CAは別途確認する。
-
-```powershell
-& {
-  $ErrorActionPreference = 'Stop'
-  $arch = 'unknown'
-  $reader = $null
-  try {
-    $sys = if ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
-    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $env:SystemRoot "$sys\ntoskrnl.exe")))
-    if ($reader.ReadUInt16() -eq 0x5A4D) {
-      $reader.BaseStream.Position = 60
-      $offset = $reader.ReadUInt32()
-      $reader.BaseStream.Position = $offset
-      if ($reader.ReadUInt32() -eq 0x4550) {
-        $arch = switch ($reader.ReadUInt16()) { 0x8664 {'x64'} 0xAA64 {'arm64'} 0x014C {'x86'} default {'unknown'} }
-      }
-    }
-  } catch { $arch = 'unknown' } finally { if ($null -ne $reader) { $reader.Dispose() } }
-  "OS=$arch PowerShell=$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
-  foreach ($n in 'go','gcc','g++','clang','clang++','python','python3','py','ssh') {
-    try {
-      $c = Get-Command "$n.exe" -CommandType Application | Select-Object -First 1
-      $state = 'found-version-unknown'
-      if ($c.Path -match '\\WindowsApps\\') { $state = 'alias-unverified' }
-      elseif ($c.FileVersionInfo.ProductVersion -match '^(?:go)?([0-9]+(?:\.[0-9]+){1,3})(?:$|[ +,(-])') { $state = 'found-' + $Matches[1] }
-    } catch [System.Management.Automation.CommandNotFoundException] { $state = 'not-on-PATH' } catch { $state = 'unknown' }
-    "$n=$state"
-  }
-}
-```
-
-**T13-A-03の引継ぎ。** 既存の `TestT13SQLiteURI` と `TestT13SQLiteReadOnly`をWindows向けCGOビルドし、同PCの一時ドライブ領域で実行する。通常名、日本語・空白・`#`・`%`入りの実ファイルが対象。`?`はWindowsのファイル名から除く。`file:///C:/…`のauthority・fragmentは空、デコードしたパスとmodeを照合する。`rwc`で作った各DBの1行（通常名30、記号入り31）を別の`ro`接続で読み、UPDATEがSQLiteコード8で拒否され元値を保持すること、不在をroで開いて新規作成しないこと、誤ったパス／既存DB再初期化を拒否することを確認する。全ハンドルを閉じ今回作った一時領域を削除する。Go試験バイナリによるWindowsファイル操作として記録する。[A-03のMac実測・Windows引継ぎ](stage04-t13.md#t13-a-accepted)
+**T13-A-03の引継ぎ。** 試験ソースはA-03修正済みの開発コミット `3aecab62906b255ab3266e1cbdb17dc02a2e4d4e`。その `TestT13SQLiteURI` と `TestT13SQLiteReadOnly`をWindows向けCGOビルドし、同PCの一時ドライブ領域で実行する。通常名、日本語・空白・`#`・`%`入りの実ファイルが対象。`?`はWindowsのファイル名から除く。`file:///C:/…`のauthority・fragmentは空、デコードしたパスとmodeを照合する。`rwc`で作った各DBの1行（通常名30、記号入り31）を別の`ro`接続で読み、UPDATEがSQLiteコード8で拒否され元値を保持すること、不在をroで開いて新規作成しないこと、誤ったパス／既存DB再初期化を拒否することを確認する。全ハンドルを閉じ今回作った一時領域を削除する。Go試験バイナリによるWindowsファイル操作として記録する。[A-03のMac実測・Windows引継ぎ](stage04-t13.md#t13-a-accepted)
 
 <a id="t14-linux"></a>
 
 ### Linux x64
 
-| ビルド先 → 実行先（優先条件） | CPU・依存・費用 | 接続、影響、必要な権限 |
-| --- | --- | --- |
-| 既設Linux x64 → 同じ分離済み実機 | 第一候補。Go 1.27.4、CGO、既設gcc/g++、glibc・libstdc++、容量と無償利用枠を確認。 | 通常ユーザーが専用領域を使用でき、DBへの許可済み経路とTLS照合名があればよい。該当ホストは未確定。 |
-| 許可済みLinux x64 CI → 既設実行機 | クライアント機に開発環境を導入せず済む。ランナー版を固定し、実行機が満たすglibc世代でビルドする。 | ZIP・ハッシュ・依存表だけを受け渡す。CIにDB秘密情報を渡す必要はない。既存利用権・追加費用0・実行機の確保は未確認。 |
-| 別のx64環境でビルド → 既存DB用VPSで実行 | Ubuntu 24.04.4 LTS x86_64、3コア・RAM約2 GB・Swap約2 GB。サービス同居のためビルドには使用しない計画。 | 候補配置・通常権限の専用領域・空きメモリ／ディスク・負荷を管理者と確認。DBサービスへの影響、メモリ逼迫、経路／証明書名不一致なら停止。作業後は所有物だけ削除。実行許可・リソース枠は未確定。 |
-| 既設の無償Linux x64 VM／WSL2 → 同ゲスト | 既に運用中で許可があり、x86_64・ELF・依存・DB経路が成立する場合の代案。 | ゲストのOS・版と仮想化条件を明記。Windowsネイティブの試験は別に必要。新規VMを前提にしない。 |
-
-MacのLinux用muslクロス行を有効化するだけでは、DuckDBのLinux用bindingsとlibc・C++ ABIの適合やUbuntu実機での動作は未確認のまま。各案とも、SQL Serverと既存サービスに変更を加える必要が生じた時点で、別の既設クライアントを再検討する。候補・観測器・一時領域の用意は所有者の通常権限を想定。新規導入、管理者作業、有料枠が必要な案は対象・費用・代案を提示して判断を待つ。
+T14-C-1で同じノートPCに登録済みのWSL2 `Ubuntu`（24.04.2 LTS x86_64）を実行先に選定した。glibc 2.39、x86-64用libstdc++.so.6の登録を確認。外部ビルドを第一候補とし、Linux版の合否はこのWSL2での実測後に判定する。[Linux実測・ABIと依存確認](stage04-t14-build.md#hosts)
 
 <a id="t14-cases"></a>
 
@@ -141,6 +102,6 @@ MacのLinux用muslクロス行を有効化するだけでは、DuckDBのLinux用
 ### T14-Aで実施したオフライン検証
 
 - T01のZIP・展開本体・試験用ファイルの11エントリーを保管先で再計算。T03〜T11（T08はA・A/B・Cの3一覧）の11資材一覧は対象の実行記録と一致し、計200エントリーを当時のGitオブジェクトで照合した。対象原本は本節とMacの対応表に示した範囲で全件一致。
-- T05・T07の操作順と固定行、T09・T10・T11の代表型・値は固定定義と照合した。Windows確認手順は、PE形式7条件（x64・ARM64・x86・未知値・短い入力・途中欠落・署名不一致）と製品版の抽出6条件をMac上のPythonで模擬照合した。PowerShell実行環境はMacの探索経路に見つからず、PowerShell 5.1での構文・実動作はWindows実機確認まで未検証。今回の追加導入・追加費用はない。
+- T05・T07の操作順と固定行、T09・T10・T11の代表型・値は固定定義と照合した。Windows確認手順は、PE形式7条件（x64・ARM64・x86・未知値・短い入力・途中欠落・署名不一致）と製品版の抽出6条件をMac上のPythonで模擬照合した。T14-A時点ではMacの探索経路にPowerShellがなく、確認器の実動作は未検証だった。B-1ではユーザーが数値比較・MinGW検索を加えた版を実機で使用した。[T14-A提出時の確認コマンド](https://github.com/yamakawa0/NyanQL/blob/667e1cb63c3d17aebd0074b691671328d276d805/docs/sqlserver/stage04-t14.md#t14-windows)
 
-**次工程。** レビュー後、Windowsの読取り結果とLinuxの既設枠を確認し、ビルド先と実行先を選ぶ。実行前に各OSのパイプI/O、期限、EOF・子回収、パス、実行権限と独立観測器を合成対照で確認する。Mac用シェルやDarwin固有のパイプ監視を未検証のOSに流用しない。代表ケース用の起動・判定資材と候補を固定した段階で実行条件を提出する。今回の実機実行・新規ビルドは0件。T14全体、段階04全体は未判定、段階05は未着手。
+**次工程はB-2・C-2の準備レビュー。** 実機試験の前に、各OSの候補と経路、パイプ・期限・EOF・回収の合成対照、独立観測器と判定資材を固定する。両OSの実ビルド・実行試験・実DB比較は未実施・未判定。T14全体、段階04全体は未判定、段階05は未着手。[試験専用ビルド・受渡し・後日の実行手順](stage04-t14-build.md)

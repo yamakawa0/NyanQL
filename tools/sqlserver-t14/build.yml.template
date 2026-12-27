@@ -1,0 +1,60 @@
+name: T14 fixed candidate
+'on':
+  push:
+    branches: [test/sqlserver-t14-efb9386]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'yamakawa0/NyanQL' && github.event_name == 'push' && github.ref == 'refs/heads/test/sqlserver-t14-efb9386' && !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, target: windows, python: python}
+          - {runner: ubuntu-24.04, target: linux, python: python3}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CGO_ENABLED: '1'
+      GIN_MODE: release
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+      GOOS: ${{ matrix.target }}
+      GOARCH: amd64
+      CC: gcc
+      CXX: g++
+    steps:
+      - name: 試験資材をイベントのコミットから取得
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: plan
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 製品を固定コミットから取得
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: product
+          ref: efb9386a678aeb4180381e5455aa9d9f6e10e0a8
+          persist-credentials: false
+      - name: 固定Goを用意
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: 依存取得・照合後にオフラインでビルドして検査
+        run: ${{ matrix.python }} -B plan/tools/sqlserver-t14/build.py
+      - name: 検査済みZIPと照合記録を短期保存
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: T14-${{ matrix.target }}-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            delivery/NyanQL_${{ matrix.target }}-amd64.zip
+            delivery/manifest.json
+            delivery/build.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
