@@ -1,6 +1,6 @@
 # 段階04 T14-B・C　Windows／WSL2実行先と試験専用ビルドの準備
 
-**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2は指摘2件の修正・オフライン再検証完了、ChatGPT再レビュー待ち。** Windows x64とLinux x64の候補はまだ作成していない。実ビルド・実行試験・実DB比較の判定は各OSで後日行う。[Macの合格条件・3 OSの代表試験](stage04-t14.md)
+**B-1・C-1の実行先選定および外部ビルドの方式設計は受理済み。B-2・C-2の指摘2件、試験資材・オフライン検証もChatGPT再レビュー受理。初回の試験用pushは実行前に停止した。** Windows x64とLinux x64の候補はまだ作成していない。実ビルド・実行試験・実DB比較の判定は各OSで後日行う。[Macの合格条件・3 OSの代表試験](stage04-t14.md)
 
 初回準備開始時の `yamakawa0/NyanQL` のHEAD、追跡先 `origin/feature/sqlserver`、Git送信用SSHで取得したリモート先端はすべて `667e1cb63c3d17aebd0074b691671328d276d805`。作業ツリーはクリーン。デフォルトブランチはmain。開発指示書v1.0第9〜11章、[開発フロー](README.md)、[agent.md](../../agent.md)、[試験計画](stage04-test-plan.md)、[build.sh](../../build.sh)、[release.yml](../../.github/workflows/release.yml)、[T01の配布記録](stage04-t01.md)を基準にした。
 
@@ -31,7 +31,7 @@ PATH外のインストール状況、Python・SSHの実働と版、候補の展�
 
 Linuxも外部ビルドを優先する。WSL2で得る合否の適用範囲はこのゲスト・カーネル・利用した経路まで。DBホストのUbuntu 24.04.4 LTSや通常のLinuxサーバー上での製品実行には別の証跡が要る。
 
-## ビルドの選択肢とGitHubの利用条件
+## 準備時のビルド選択肢とGitHubの利用条件
 
 | 方法 | 費用・作業量 | 取得可能な人・既存環境への影響 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Linuxも外部ビルドを優先する。WSL2で得る合否の適用範囲は�
 
 Actions cacheはArtifactと別の枠。既定10 GB/リポジトリ、通常7日未アクセスで削除、既定上限超過時には古いものから退避・削除される。上限を引き上げて10 GB超を使用すると追加課金の対象。本案はsetup-goのcache=false、cache Actionなし。Goのモジュール・ビルドキャッシュはジョブの一時領域に限定し、次回へ保存しない。ランナーに固定Goがなければsetup-goが取得する。取得不能時は失敗として残す。[依存キャッシュの制限](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
 
-固定製品の35同梱物は公開Gitの原本と同一で、追跡済みの `ssl/localhost.key`・証明書と `config.json` の既定認証値も含む。公開Artifactは、未判定の実行可能バイナリをこれらと一緒に第三者に配れる状態にする。**この公開範囲を許容するかはレビュー後に所有者が判断する。** 無断で同梱物を抜くと候補の同一性が崩れる。公開を許容しない場合は非公開の受渡しを選ぶ。試験用CA・パスワード・SSH鍵・顧客データ・独立観測器をCIに渡す用途はない。[T01の同梱物に関する記録](stage04-t01.md)
+固定製品の35同梱物は公開Gitの原本と同一で、追跡済みの `ssl/localhost.key`・証明書と `config.json` の既定認証値も含む。公開Artifactは、未判定の実行可能バイナリをこれらと一緒に第三者に配れる状態にする。所有者は今回、追加費用なし・標準2ランナー・Artifact保存1日の条件でこの公開範囲を承認した。[初回の実施条件と結果](#first-build) 無断で同梱物を抜くと候補の同一性が崩れる。公開を許容しない場合は非公開の受渡しを選ぶ。試験用CA・パスワード・SSH鍵・顧客データ・独立観測器をCIに渡す用途はない。[T01の同梱物に関する記録](stage04-t01.md)
 
 ## 起動案とビルドの境界
 
@@ -114,7 +114,7 @@ WSL2はLinux側でPython 3の実働・パイプ・EOF・期限・終了回収を
 
 ## T14-BC2-01・02　レビュー結果と修正後の再検証
 
-再検証の開始時、HEAD・追跡先origin/feature/sqlserver・公開リモート先端はすべて `ca5434599da1388572c4df03557cc5c52c6c17fa`、作業ツリーはクリーン。ChatGPTはこのコミットのT14-A受理記録、macOS ARM64指定範囲の総合合格記録、Windows 11 Home x64と既設WSL2 Ubuntu 24.04.2 LTS x86_64の選定、GitHub Actionsによる外部ビルド方式、固定製品・ビルド条件・依存の照合方式、既存Releaseとの分離方針を追加修正要求なしで受理した。**実ビルドの起動とArtifactの公開は、試験資材の再レビュー後にユーザーが判断する。**
+再検証の開始時、HEAD・追跡先origin/feature/sqlserver・公開リモート先端はすべて `ca5434599da1388572c4df03557cc5c52c6c17fa`、作業ツリーはクリーン。ChatGPTはこのコミットのT14-A受理記録、macOS ARM64指定範囲の総合合格記録、Windows 11 Home x64と既設WSL2 Ubuntu 24.04.2 LTS x86_64の選定、GitHub Actionsによる外部ビルド方式、固定製品・ビルド条件・依存の照合方式、既存Releaseとの分離方針を追加修正要求なしで受理した。この時点では、実ビルドの起動とArtifactの公開を試験資材の再レビュー後のユーザー判断としていた。
 
 ChatGPT側のLinux独立検証ではRuby未導入のためYAML読取りのみPyYAMLに置き換え、従来5群成功。両OSの模擬ZIPのバイト数・SHA-256は上記のMac記録と一致した。以下の修正前後の結果はCodexが開発Mac（macOS 26.6 ARM64・Python 3.12.4）で、固定Gitの35ファイルと160バイトの模擬本体を使って測定した。
 
@@ -148,8 +148,44 @@ ChatGPT側のLinux独立検証ではRuby未導入のためYAML読取りのみPyY
 
 **再検証結果。** `python3 -B tools/sqlserver-t14/test_offline.py` で従来5群と追加3群が成功、Windows PowerShell 5.1実行用の追加1群は環境がなくスキップした。PS1は型判定・絶対端を指定した正規表現・OrdinalIgnoreCaseによる文字列比較・ハッシュ検査順・固定パス・一覧検査を静的確認した。Windows向けの異常値の実行結果はMacのPython対照によるもの。PowerShellの実行・5.1パーサーによる構文検証は未実施。
 
-固定SHA・Go・CGO・GOOS/GOARCH・依存・模擬PE/ELF、欠落／追加／重複／CRLF、ビルド終了23で後続検査・配送0、YAMLの起動条件・固定Action SHA・既存Release分離も再照合した。模擬ZIPはWindows **77,999** バイト、Linux **77,985** バイトで、SHA-256も上記の初回値と完全一致。実候補ビルド・実機起動・実DB比較は両OSとも未実施。試験資材はChatGPT再レビュー待ち。[回帰試験](../../tools/sqlserver-t14/test_offline.py) ／ [資材ハッシュ](../../tools/sqlserver-t14/assets.sha256)
+固定SHA・Go・CGO・GOOS/GOARCH・依存・模擬PE/ELF、欠落／追加／重複／CRLF、ビルド終了23で後続検査・配送0、YAMLの起動条件・固定Action SHA・既存Release分離も再照合した。模擬ZIPはWindows **77,999** バイト、Linux **77,985** バイトで、SHA-256も上記の初回値と完全一致。実候補ビルド・実機起動・実DB比較は両OSとも未実施。この検証結果を再レビューに提出した。[回帰試験](../../tools/sqlserver-t14/test_offline.py) ／ [資材ハッシュ](../../tools/sqlserver-t14/assets.sha256)
 
 自己レビューでは試験資材一覧5件を再計算し、一覧自体のSHA-256は `be742f6a7219843ce725a3a724129f4b5a16cc85eedd8fc4eb7133373c5e140a`。変更4文書のローカルリンク169件（アンカー98件）、Python構文、差分の空白を照合した。変更は文書4件と試験専用資材5件で、製品・正式Release・受理済み代表ケース・過去の試験資材との差分はない。秘密鍵・証明書本文や実トークン形式の追加も検出しなかった。
 
 段階03、T08〜T11およびT13全体の指定範囲合格、T14-A受理・Mac指定範囲合格を維持する。Windows・Linux実機、T14全体、段階04全体は未判定。T02-Bの保留、T12の残件、製品Goソースの1ファイル化の要否・時期の保留を継続し、段階05は未着手。
+
+<a id="first-build"></a>
+
+## 初回実ビルドの記録　試験用pushの実行前に停止
+
+**Windows・Linuxとも未起動。run 0件、ジョブ0件、Artifact 0件。** 開発開始は `7974e0d70b55ee7a825dac2d9457324c471d0e90`。HEAD・追跡先・リモート先端が一致し、作業ツリーはクリーンだった。固定製品は `efb9386a678aeb4180381e5455aa9d9f6e10e0a8`、組込み版は `sqlserver-test-efb9386`。
+
+### 7974e0dの再レビュー受理
+
+ChatGPTはT14-BC2-01（P2、Linux展開後の権限）、T14-BC2-02（P3、本体SHA-256の整合性）、Windows／Linux試験専用ビルド資材およびオフライン検証結果を、追加修正要求なしで受理した。
+
+| 検証元 | 結果 |
+| --- | --- |
+| ChatGPTのLinux独立検証 | 従来5群＋追加4群の9群で成功8・失敗0・PowerShell 5.1環境不足によるスキップ1。Ruby未導入のためYAML解析だけPyYAMLを使用。Linux実ファイルで権限異常16条件を全件拒否。setuid 04700・setgid 02700の実モードは旧検査器で終了0、修正後は終了1。全47エントリーに個別にグループ書込みを付けた47件もすべて拒否した。 |
+| 同レビューのハッシュ照合 | binary_sha256の欠落、64桁の0、本体とfilesだけ変更の3条件は修正前終了0・修正後終了1。追加の両OS計56異常を全件拒否。模擬ZIPはWindows 77,999バイト、Linux 77,985バイトで、両SHA-256が上記Mac記録と一致。資材5件、文書リンク169件（アンカー98件）、git diff --checkを確認した。 |
+| Codexの開発Macでの起動前再確認 | 同じ9群で成功8・失敗0・PowerShell 5.1スキップ1。Ruby/Psychを使用。Macの一時領域で保持されないsetuid/setgidの2条件は前節記載のlstat模擬対照。PowerShell 5.1上の受取検査は未実施。 |
+
+### 公開範囲・費用・開始条件
+
+ユーザーは、公開fork `yamakawa0/NyanQL` の標準 `windows-2025` と `ubuntu-24.04` による初回1回の試験と、Artifactを1日保存することを承認した。GitHubにサインインした第三者が未判定の実行ファイルを取得可能になること、固定製品の公開済み既定鍵 `ssl/localhost.key`、証明書、既定認証値を同梱することも明示承認の対象。ユーザー確認時の表示はGitHub Free・Public、Allow all actions and reusable workflows、Artifact/logの既定90日、Workflow permissionsはcontents/packages読取り、請求0 USD、ストレージ0 GB / 0.5 GB。予算・超過制限は未確認。公開リポジトリの標準ランナーは無料。今回はジョブ実行・Artifact保存による追加利用0。課金設定やActionsの有効化設定の変更は行っていない。[GitHubの料金条件](https://docs.github.com/en/actions/concepts/billing-and-usage)
+
+GitHub連携は対象リポジトリのpublic、認証済みのread/push権限、Actionsの実行履歴とArtifact一覧の読取りを確認した。既存workflowはrelease.ymlのみactive、Actionsタブに実行一覧があり、起動前のrun・Artifactはともに0件。ghはPATHで未検出。runと両ジョブの監視、ジョブログとArtifact ZIP取得には既存のGitHub連携を選定した。既存Artifactがなく、実ZIPのダウンロード自体は未実測。Macの段階04領域に専用ディレクトリを新設し、事前の空き容量は約11 GiBだった。
+
+### 専用コミット・停止位置・保全
+
+| 項目 | 実測・状態 |
+| --- | --- |
+| 専用ブランチ | `test/sqlserver-t14-efb9386`。開始時はローカル・リモートとも未作成。今回作成したローカルworktreeは `/private/tmp/nyanql-t14-worktree-VtEzAD8X`。ローカルコミット `bc1b91148a2ed96204f8d160b6267e1b3c407b19` の親は上記開発開始SHA。専用worktreeは保持。 |
+| 変更と最終検査 | 差分は `.github/workflows/sqlserver-t14.yml` の追加1件。テンプレートとコピーのバイト一致、コミット内のSHA-256 `9eb26042634501936a17d33e4f27bd315d9a1eeb7ab9ffa48ff1d75b33508abf`、資材5件と一覧SHA-256 `be742f6a7219843ce725a3a724129f4b5a16cc85eedd8fc4eb7133373c5e140a` が指定値に一致。release.ymlは固定製品と一致。 |
+| 起動予定条件 | `T14 fixed candidate`、専用refのpushのみ。対象repo・削除除外、標準2ラベル、各45分、contents: read、完全SHAのAction、checkoutの資格情報保持なし、setup-goのcache無効、Go 1.27.4・amd64・CGO=1・固定製品、1日保存の3ファイルを照合した。 |
+| 最初の停止点 | Git送信用SSHによるdry-runは新規ブランチとして成功。続く通常pushに対し、自動承認レビューが「既定鍵・既定認証値を含む公開Artifactへの掲載について具体的許可が不足」として**コマンド実行前に拒否**した。依頼第3項にはこの公開への明示許可がある。GitHubへ専用refは送信されず、追加push・再実行は0件。再開にはこの公開内容を対象とするpushが承認される必要がある。 |
+| 停止後の照合 | 2026-12-27 18:52:04 UTC（12-28 03:52:04 JST）、専用リモートrefなし、対象SHAのpush run 0件、リポジトリのArtifact 0件。run URL・ID・attempt、両ジョブのID・開始／終了時刻・ログはいずれも未生成。 |
+| OS別の判定 | Windows・Linuxともビルド未実施。ランナー実版、Go・CC/CXX・リンカ、依存取得・リンク、警告／エラーは未観測。PEのDLL、ELFのインタプリタ・NEEDED・GLIBC/GLIBCXX/CXXABI、WSL2のglibc 2.39との適合性は未判定。 |
+| 保存物 | Git管理外の `~/NyanQL-stage04-efb9386/t14-build-4m1AZOul/` にworkflows.json、initial-runs.json、artifacts.json、remote-refs.txt、preflight.jsonとSHA256SUMSを保存。SHA256SUMSのSHA-256は `a2121482ed0ac4490185073e084ace2f582aba1c1a92843eb542ce49a3aef7e2`。 |
+
+外側Artifact・内側ZIP・本体・manifest.json・build.jsonは両OSとも未生成で、サイズ・ダイジェスト・36ファイル／11ディレクトリの実候補照合は未取得。後続工程で実候補を取得した時点で、各ジョブ末尾の3ハッシュとの独立照合・固定35同梱物の照合を行い、Windowsノートへ渡す一覧を確定する。PowerShell 5.1での受取、WSL2展開後のモード・共有ライブラリ解決、製品起動・実DB試験は未実施。T14全体と段階04全体は未判定、段階05は未着手。
